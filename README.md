@@ -169,17 +169,17 @@ A secure, high-performance Android SSH & SFTP client with hardware-backed encryp
   - Touch drag-selection with long-press activation, plus desktop mouse direct drag-selection, double-click word selection (`TerminalSelectionLogic.findWordBounds` / `selectWord`), triple-click line selection (`TerminalSelectionLogic.selectLine`), `Shift`+drag bypass during mouse tracking, and `SelectionController.onSelectRange` range callbacks.
   - Plain-text extraction with ANSI sequence stripping and scrollback boundary support.
 - **ANSI & Modern Terminal Standards**:
-  - 16 standard/bright ANSI colors, 256 indexed colors, 24-bit TrueColor RGB.
-  - Cursor movement, scrolling regions (DECSTBM), alternate screen buffer (`altBuffer` for vim/htop/less).
+  - 16 standard/bright ANSI colors, 256 indexed colors, 24-bit TrueColor RGB, plus full SGR text attribute rendering (`bold`, `dim`, `italic`, `underline`, `blink`, `reverse`, `strikethrough`, `overline`, `conceal`).
+  - Cursor movement (`CUU`/`CUD`/`CUF`/`CUB`/`CNL`/`CPL`/`HPA`/`HPR`/`VPR`/`VPB`), programmable tab stops (`HTS`/`TBC`/`CHT`/`CBT` honoring `TerminalConfig.tabStopInterval`), scrolling regions (DECSTBM), alternate screen buffer (`altBuffer` for vim/htop/less without leaking into primary scrollback), and `CSI 3 J` scrollback clearing (`ScreenBuffer.clearScrollback()`).
   - Extended Underline Styles & Colors (SGR 4:x / 21 / 58:2): ITU-T T.416 sub-parameter styled underlines (`4:0` none, `4:1` single, `4:2`/`21` double, `4:3` curly, `4:4` dotted, `4:5` dashed) with 24-bit TrueColor underline coloring (`58:2::r:g:b` / `58:5:c` and reset `59`).
-  - Dynamic Cursor Shapes (DECSCUSR `\e[ q`): Dynamic cursor shape switching between blinking/steady block, underline, and beam shapes (`CursorShape.BLOCK`, `CursorShape.UNDERLINE`, `CursorShape.BEAM`).
+  - Dynamic Cursor Shapes & Blinking (DECSCUSR `\e[ q`): Dynamic cursor shape switching (`CursorShape.BLOCK`, `CursorShape.UNDERLINE`, `CursorShape.BEAM`), configurable blink animation (`TerminalCursorConfig.blink`, `blinkRateMs`, `lockStyle`), and hollow block cursor rendering when unfocused.
   - Synchronized Output (DEC Mode 2026 `\e[?2026h` / `\e[?2026l`): Atomic screen updates eliminating tearing and flickering during high-frequency frame rendering in modern CLI and TUI apps.
   - Focus Reporting (DEC Mode 1004 `\e[?1004h` / `\e[?1004l`): Emits `\e[I` on terminal window/input focus gain and `\e[O` on focus loss.
-  - Terminal Capabilities & Query Modes: Primary & Secondary Device Attributes (DA1 / DA2 `\e[>c`), Terminal Version reporting (XTVERSION `\e[>0q`), and DEC Request Mode (DECRQM `\e[?<mode>$p`).
+  - Terminal Capabilities & Query Modes: Primary & Secondary Device Attributes (DA1 / DA2 `\e[>c`), Device Status Reports (`DSR 5`/`6`), Terminal Version reporting (XTVERSION `\e[>0q` -> `TerminalEmulator.TERMINAL_VERSION`), Soft Reset (`DECSTR`), and DEC Request Mode (DECRQM `\e[?<mode>$p`).
   - SGR Mouse Tracking (1006) and legacy xterm mouse tracking via `PointerMouseEvent` and `MouseButton` (`LEFT`, `MIDDLE`, `RIGHT`, `NONE`) with `encode(sgrMode)` supporting press, release, drag, wheel, and Shift/Alt/Ctrl modifiers.
-  - OSC 52 clipboard integration with configurable security policies (`ASK`, `ALWAYS_ALLOW`, `ALWAYS_DENY`).
+  - Bracketed paste sanitization (`TerminalEmulator.formatPaste`) stripping embedded paste-terminator escape sequences, plus OSC 52 clipboard integration with configurable security policies (`ASK`, `ALWAYS_ALLOW`, `ALWAYS_DENY`).
   - Independent deep state cloning (`TerminalEmulator.copy()`) for headless sessions and speculative execution (e.g. Mosh).
-  - Soft-wrap row querying (`ScreenBuffer.isRowWrapped(row)`).
+  - Soft-wrap row querying (`ScreenBuffer.isRowWrapped(row)`), preserved across scrollback and `packGridToBuffer` / `packViewportCells`.
 - **OSC Dynamic Color Overrides & DCS Queries**:
   - **OSC 4 / 10 / 11 / 12 Color Queries & Overrides**: Dynamic query and override of foreground (`OSC 10`), background (`OSC 11`), cursor (`OSC 12`), and 256-color palette slots (`OSC 4 ; <idx>`) using X11 color specifications (`#RGB`, `#RRGGBB`, `#RRRRGGGGBBBB`, and `rgb:r/g/b`, `rgb:rr/gg/bb`, `rgb:rrrr/gggg/bbbb`), formatting 16-bit RGB query responses (`\e]10;rgb:rrrr/gggg/bbbb\e\`).
   - **OSC 104 / 110 / 111 / 112 Color Resets**: Restores original palette definitions dynamically for indexed colors (`OSC 104 [; <idx>]`), foreground (`OSC 110`), background (`OSC 111`), and cursor (`OSC 112`).

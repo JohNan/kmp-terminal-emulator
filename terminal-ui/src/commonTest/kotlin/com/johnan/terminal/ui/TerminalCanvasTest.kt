@@ -209,6 +209,101 @@ class TerminalCanvasTest {
     }
 
     @Test
+    fun testResolveBatchColorsScalesAlphaWhenDimIsTrue() {
+        val ansiColors = Array(16) { if (it == 2) Color.Green else Color.Black }
+        val baseTextStyle = TextStyle(color = Color.White)
+        val terminalBackgroundColor = Color.Black
+
+        val batch = RenderBatch(
+            startCol = 0,
+            length = 1,
+            text = "D",
+            fgColor = TerminalColor.Standard(2),
+            bgColor = TerminalColor.Default,
+            bold = false,
+            underline = true,
+            reverse = false,
+            strikethrough = false,
+            overline = false,
+            conceal = false,
+            dim = true,
+        )
+
+        resolveBatchColors(batch, ansiColors, baseTextStyle, terminalBackgroundColor, null, true)
+
+        assertEquals(Color.Green.copy(alpha = 0.6f), batch.resolvedFg)
+        assertEquals(Color.Transparent, batch.resolvedBg)
+        assertEquals(Color.Green.copy(alpha = 0.6f), batch.resolvedUnderlineColor)
+    }
+
+    @Test
+    fun testResolveBatchColorsAppliesDynamicPaletteOverridesForPalette256() {
+        val ansiColors = Array(16) { if (it == 1) Color.Red else Color.Black }
+        val baseTextStyle = TextStyle(color = Color.White)
+        val terminalBackgroundColor = Color.Black
+        val overrides = mapOf(
+            42 to 0x112233,
+            99 to 0x445566,
+            150 to 0xAABBCC,
+        )
+
+        val batch = RenderBatch(
+            startCol = 0,
+            length = 1,
+            text = "P",
+            fgColor = TerminalColor.Palette256(42),
+            bgColor = TerminalColor.Palette256(99),
+            bold = false,
+            underline = true,
+            reverse = false,
+            strikethrough = false,
+            overline = false,
+            conceal = false,
+            underlineColor = TerminalColor.Palette256(150),
+        )
+
+        resolveBatchColors(
+            batch = batch,
+            ansiColors = ansiColors,
+            baseTextStyle = baseTextStyle,
+            terminalBackgroundColor = terminalBackgroundColor,
+            colorScheme = null,
+            isDark = true,
+            dynamicPaletteOverrides = overrides,
+        )
+
+        assertEquals(Color(0xFF112233), batch.resolvedFg)
+        assertEquals(Color(0xFF445566), batch.resolvedBg)
+        assertEquals(Color(0xFFAABBCC), batch.resolvedUnderlineColor)
+
+        val standardBatch = RenderBatch(
+            startCol = 0,
+            length = 1,
+            text = "S",
+            fgColor = TerminalColor.Standard(1),
+            bgColor = TerminalColor.Default,
+            bold = false,
+            underline = false,
+            reverse = false,
+            strikethrough = false,
+            overline = false,
+            conceal = false,
+        )
+
+        resolveBatchColors(
+            batch = standardBatch,
+            ansiColors = ansiColors,
+            baseTextStyle = baseTextStyle,
+            terminalBackgroundColor = terminalBackgroundColor,
+            colorScheme = null,
+            isDark = true,
+            dynamicPaletteOverrides = mapOf(1 to 0x123456),
+        )
+
+        assertEquals(Color.Red, standardBatch.resolvedFg)
+    }
+
+    @Test
     fun testConsumeWheelStepsUpwardSwipeDoesNotDoubleExponentially() {
         val threshold = 35f
         var accumulatedDeltaY = 0f

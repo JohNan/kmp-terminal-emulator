@@ -53,7 +53,14 @@ class TerminalEmulator(
         get() = config.osc52Policy
 
     private var screenBuffer =
-        ScreenBuffer(config.initialRows, config.initialCols, config.maxScrollback, config.maxImageMemoryBytes)
+        ScreenBuffer(
+            initialRows = config.initialRows,
+            initialCols = config.initialCols,
+            maxScrollback = config.maxScrollback,
+            maxImageMemoryBytes = config.maxImageMemoryBytes,
+            autoWrapDefault = config.autoWrapDefault,
+            tabStopInterval = config.tabStopInterval,
+        )
 
     var applicationCursorKeysEnabled = false
         internal set
@@ -76,7 +83,13 @@ class TerminalEmulator(
     private var cachedPlacements: List<TerminalImagePlacement> = emptyList()
     private var cachedGraphicsVersion: Long = -1
 
-    private val _screenState = MutableStateFlow(TerminalScreenState.from(screenBuffer))
+    private val _screenState =
+        MutableStateFlow(
+            TerminalScreenState.from(
+                buffer = screenBuffer,
+                cursorBlinking = config.cursorBlinkingDefault,
+            ),
+        )
     val screenState: StateFlow<TerminalScreenState> = _screenState.asStateFlow()
 
     private val _windowTitle = MutableStateFlow<String?>(null)
@@ -96,7 +109,13 @@ class TerminalEmulator(
     val kittyKeyboardFlags: Int
         get() = screenBuffer.kittyKeyboardFlags
 
-    var cursorBlinking = false
+    var cursorBlinking = config.cursorBlinkingDefault
+        internal set
+
+    var cursorBlinkingOverride: Boolean? = null
+        internal set
+
+    var cursorShapeOverridden: Boolean = false
         internal set
 
     var invertScreenColors = false
@@ -239,6 +258,7 @@ class TerminalEmulator(
         internal set
 
     internal fun triggerBell() {
+        if (config.bellBehavior == BellBehavior.IGNORE) return
         bellCount++
         _bellEvents.tryEmit(Unit)
         _attentionEvents.tryEmit(AttentionEvent.Bell())
@@ -380,6 +400,8 @@ class TerminalEmulator(
         clone.originModeEnabled = originModeEnabled
         clone.bracketedPasteModeEnabled = bracketedPasteModeEnabled
         clone.cursorBlinking = cursorBlinking
+        clone.cursorBlinkingOverride = cursorBlinkingOverride
+        clone.cursorShapeOverridden = cursorShapeOverridden
         clone.invertScreenColors = invertScreenColors
         clone.mouseTrackingMode = mouseTrackingMode
         clone.sgrMouseModeEnabled = sgrMouseModeEnabled
@@ -527,7 +549,25 @@ class TerminalEmulator(
             dynamicBackgroundRgb = dynamicBackgroundRgb,
             dynamicCursorRgb = dynamicCursorRgb,
             promptMarks = screenBuffer.getPromptMarks(),
+            cursorBlinking = cursorBlinking,
+            cursorBlinkingOverride = cursorBlinkingOverride,
+            cursorShapeOverridden = cursorShapeOverridden,
+            dynamicPaletteOverrides = buildDynamicPaletteOverridesSnapshot(),
         )
+    }
+
+    private fun buildDynamicPaletteOverridesSnapshot(): Map<Int, Int> {
+        var map: LinkedHashMap<Int, Int>? = null
+        for (i in dynamicPaletteOverrides.indices) {
+            val rgb = dynamicPaletteOverrides[i]
+            if (rgb != -1) {
+                if (map == null) {
+                    map = LinkedHashMap()
+                }
+                map[i] = rgb
+            }
+        }
+        return map ?: emptyMap()
     }
 
     /**
@@ -579,16 +619,20 @@ class TerminalEmulator(
     fun resetSync() {
         screenBuffer.clearScreen()
         screenBuffer.setCursorPosition(0, 0)
+        screenBuffer.resetSavedCursor()
         screenBuffer.resetTextAttributes()
         screenBuffer.setHyperlinkUrl(null)
         screenBuffer.clearPromptMarks()
+        screenBuffer.resetTabStops()
         _currentWorkingDirectory.value = null
         _lastExitCode.value = null
         _isCommandRunning.value = false
         synchronizedOutputEnabled = false
         focusReportingEnabled = false
         cursorShape = CursorShape.BLOCK
+        cursorShapeOverridden = false
         cursorBlinking = config.cursorBlinkingDefault
+        cursorBlinkingOverride = null
         screenBuffer.resetKittyKeyboardFlags()
         resetAllDynamicColors()
         updateScreenState()
@@ -687,7 +731,7 @@ class TerminalEmulator(
             val isWrapped: Boolean
             if (lineIdx < sbSize) {
                 rowCells = screenBuffer.getScrollbackRow(lineIdx)
-                isWrapped = false
+                isWrapped = screenBuffer.isScrollbackRowWrapped(lineIdx)
             } else {
                 val termRow = screenBuffer.getTerminalRow(lineIdx - sbSize)
                 rowCells = termRow.cells
@@ -700,12 +744,22 @@ class TerminalEmulator(
                 val fgRgb = if (palette == null) {
                     TerminalColor.toRawColorInt(cell.foregroundColor)
                 } else {
-                    TerminalColor.toRgbInt(cell.getEffectiveForegroundColor(), palette, isDark, false)
+                    resolveDynamicColorRgb(
+                        color = cell.getEffectiveForegroundColor(),
+                        palette = palette,
+                        isDark = isDark,
+                        isBackground = cell.reverse,
+                    )
                 }
                 val bgRgb = if (palette == null) {
                     TerminalColor.toRawColorInt(cell.backgroundColor)
                 } else {
-                    TerminalColor.toRgbInt(cell.getEffectiveBackgroundColor(), palette, isDark, true)
+                    resolveDynamicColorRgb(
+                        color = cell.getEffectiveBackgroundColor(),
+                        palette = palette,
+                        isDark = isDark,
+                        isBackground = !cell.reverse,
+                    )
                 }
                 var attrs = wrappedBit
                 if (cell.bold) attrs = attrs or ATTR_BOLD
@@ -731,17 +785,38 @@ class TerminalEmulator(
         return cellsWritten
     }
 
+    internal fun resolveDynamicColorRgb(
+        color: TerminalColor,
+        palette: TerminalPalette,
+        isDark: Boolean,
+        isBackground: Boolean,
+    ): Int = when (color) {
+        is TerminalColor.Default -> {
+            val dynamic = if (isBackground) dynamicBackgroundRgb else dynamicForegroundRgb
+            dynamic ?: TerminalColor.toRgbInt(color, palette, isDark, isBackground)
+        }
+        is TerminalColor.Standard -> {
+            getDynamicPaletteColor(color.code) ?: TerminalColor.toRgbInt(color, palette, isDark, isBackground)
+        }
+        is TerminalColor.Palette256 -> {
+            getDynamicPaletteColor(color.code) ?: TerminalColor.toRgbInt(color, palette, isDark, isBackground)
+        }
+        is TerminalColor.Rgb -> TerminalColor.toRgbInt(color, palette, isDark, isBackground)
+    }
+
     /**
      * Formats pasted text with bracketed paste escape sequences if enabled in config and requested by the terminal.
      */
     fun formatPaste(text: String): String =
         if (config.bracketedPasteEnabled && bracketedPasteModeEnabled) {
-            "\u001B[200~$text\u001B[201~"
+            val safeText = text.replace("\u001B[201~", "").replace("\u001B[200~", "")
+            "\u001B[200~$safeText\u001B[201~"
         } else {
             text
         }
 
     companion object {
+        const val TERMINAL_VERSION: String = "1.1.0"
         const val PACKED_CELL_INTS: Int = 4
         const val ATTR_BOLD: Int = 1 shl 0
         const val ATTR_ITALIC: Int = 1 shl 1
@@ -788,6 +863,10 @@ data class TerminalScreenState(
     val dynamicBackgroundRgb: Int? = null,
     val dynamicCursorRgb: Int? = null,
     val promptMarks: List<PromptMark> = emptyList(),
+    val cursorBlinking: Boolean = false,
+    val cursorBlinkingOverride: Boolean? = null,
+    val cursorShapeOverridden: Boolean = false,
+    val dynamicPaletteOverrides: Map<Int, Int> = emptyMap(),
 ) {
     companion object {
         fun from(
@@ -806,6 +885,10 @@ data class TerminalScreenState(
             dynamicBackgroundRgb: Int? = null,
             dynamicCursorRgb: Int? = null,
             promptMarks: List<PromptMark> = buffer.getPromptMarks(),
+            cursorBlinking: Boolean = false,
+            cursorBlinkingOverride: Boolean? = null,
+            cursorShapeOverridden: Boolean = false,
+            dynamicPaletteOverrides: Map<Int, Int> = emptyMap(),
         ): TerminalScreenState {
             var contentHeight = 0
             for (i in 0 until buffer.rows) {
@@ -839,6 +922,10 @@ data class TerminalScreenState(
                 dynamicBackgroundRgb = dynamicBackgroundRgb,
                 dynamicCursorRgb = dynamicCursorRgb,
                 promptMarks = promptMarks,
+                cursorBlinking = cursorBlinking,
+                cursorBlinkingOverride = cursorBlinkingOverride,
+                cursorShapeOverridden = cursorShapeOverridden,
+                dynamicPaletteOverrides = dynamicPaletteOverrides,
             )
         }
     }

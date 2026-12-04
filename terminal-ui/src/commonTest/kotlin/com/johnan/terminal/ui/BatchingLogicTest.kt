@@ -5,6 +5,7 @@ import com.johnan.terminal.core.TerminalColor
 import com.johnan.terminal.core.UnderlineStyle
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class BatchingLogicTest {
@@ -262,5 +263,77 @@ class BatchingLogicTest {
         )
         assertEquals(UnderlineStyle.SINGLE, batchUnderline.underlineStyle)
         assertEquals(TerminalColor.Default, batchUnderline.underlineColor)
+        assertFalse(batchUnderline.italic)
+        assertFalse(batchUnderline.dim)
+        assertFalse(batchUnderline.blink)
+    }
+
+    @Test
+    fun splitsBatchesWhenItalicDimOrBlinkChanges() {
+        val row = arrayOf(
+            TerminalCell(char = 'A', italic = true),
+            TerminalCell(char = 'B', italic = true),
+            TerminalCell(char = 'C', dim = true),
+            TerminalCell(char = 'D', blink = true),
+            TerminalCell(char = 'E', italic = true, dim = true, blink = true),
+        )
+
+        val sb = StringBuilder()
+        val batches = ArrayList<RenderBatch>()
+        calculateBatches(row, sb, batches)
+
+        assertEquals(4, batches.size)
+
+        assertEquals("AB", batches[0].text)
+        assertTrue(batches[0].italic)
+        assertFalse(batches[0].dim)
+        assertFalse(batches[0].blink)
+
+        assertEquals("C", batches[1].text)
+        assertFalse(batches[1].italic)
+        assertTrue(batches[1].dim)
+        assertFalse(batches[1].blink)
+
+        assertEquals("D", batches[2].text)
+        assertFalse(batches[2].italic)
+        assertFalse(batches[2].dim)
+        assertTrue(batches[2].blink)
+
+        assertEquals("E", batches[3].text)
+        assertTrue(batches[3].italic)
+        assertTrue(batches[3].dim)
+        assertTrue(batches[3].blink)
+    }
+
+    @Test
+    fun splitsPathBAndEmptyBatchesOnItalicDimAndBlink() {
+        val row = arrayOf(
+            TerminalCell(char = ' ', underline = true, dim = true),
+            TerminalCell(char = ' ', underline = true, blink = true),
+            TerminalCell(char = ' ', italic = true),
+            TerminalCell(char = 'X', italic = true),
+        )
+
+        val sb = StringBuilder()
+        val batches = ArrayList<RenderBatch>()
+        calculateBatches(row, sb, batches)
+
+        assertEquals(3, batches.size)
+
+        assertEquals("", batches[0].text)
+        assertEquals(1, batches[0].length)
+        assertTrue(batches[0].underline)
+        assertTrue(batches[0].dim)
+        assertFalse(batches[0].blink)
+
+        assertEquals("", batches[1].text)
+        assertEquals(1, batches[1].length)
+        assertTrue(batches[1].underline)
+        assertFalse(batches[1].dim)
+        assertTrue(batches[1].blink)
+
+        assertEquals(" X", batches[2].text)
+        assertEquals(2, batches[2].length)
+        assertTrue(batches[2].italic)
     }
 }

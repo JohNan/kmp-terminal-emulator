@@ -1,5 +1,6 @@
 package com.johnan.terminal.tui
 
+import com.johnan.terminal.core.CursorShape
 import com.johnan.terminal.core.ScreenBuffer
 import com.johnan.terminal.core.TerminalColor
 import com.johnan.terminal.core.TerminalPalette
@@ -249,5 +250,147 @@ class TuiSurfaceTest {
         assertEquals(UnderlineStyle.CURLY, TuiCellStyle.getUnderlineStyle(style))
         assertEquals(0xFF5050, surface.getUnderlineRgb(0, 0))
         assertEquals("https://example.com", surface.getHyperlink(0, 0))
+    }
+
+    @Test
+    fun testBlitScreenStateReverseVideoNoDoubleInversion() {
+        val buffer = ScreenBuffer(initialRows = 1, initialCols = 4)
+        buffer.setTextAttributes(
+            foreground = TerminalColor.Standard(1),
+            background = TerminalColor.Standard(4),
+            reverse = true,
+        )
+        buffer.writeText("R")
+        buffer.setTextAttributes(
+            foreground = TerminalColor.Default,
+            background = TerminalColor.Default,
+            reverse = true,
+        )
+        buffer.writeText("D")
+
+        val state = TerminalScreenState.from(buffer)
+        val surface = TuiSurface(rows = 1, cols = 4)
+        surface.blitScreenState(
+            state = state,
+            destRow = 0,
+            destCol = 0,
+            height = 1,
+            width = 4,
+            palette = TerminalPalette.DEFAULT,
+        )
+
+        assertEquals(TerminalPalette.DEFAULT.blue, surface.getFgRgb(0, 0))
+        assertEquals(TerminalPalette.DEFAULT.red, surface.getBgRgb(0, 0))
+        assertEquals(0, surface.getStyle(0, 0) and TuiCellStyle.REVERSE)
+
+        assertEquals(TerminalPalette.DEFAULT.background, surface.getFgRgb(0, 1))
+        assertEquals(TerminalPalette.DEFAULT.foreground, surface.getBgRgb(0, 1))
+        assertEquals(0, surface.getStyle(0, 1) and TuiCellStyle.REVERSE)
+    }
+
+    @Test
+    fun testBlitScreenStateDynamicOverrides() {
+        val buffer = ScreenBuffer(initialRows = 1, initialCols = 4)
+        buffer.writeText("A")
+        buffer.setTextAttributes(
+            foreground = TerminalColor.Standard(1),
+            background = TerminalColor.Standard(2),
+        )
+        buffer.writeText("B")
+        buffer.setTextAttributes(
+            foreground = TerminalColor.Palette256(196),
+            background = TerminalColor.Palette256(232),
+        )
+        buffer.writeText("C")
+
+        val state = TerminalScreenState.from(buffer).copy(
+            dynamicForegroundRgb = 0x123456,
+            dynamicBackgroundRgb = 0x654321,
+            dynamicPaletteOverrides = mapOf(
+                1 to 0xAA0000,
+                196 to 0x00BB00,
+            ),
+        )
+        val surface = TuiSurface(rows = 1, cols = 4)
+        surface.blitScreenState(
+            state = state,
+            destRow = 0,
+            destCol = 0,
+            height = 1,
+            width = 4,
+            palette = TerminalPalette.DEFAULT,
+        )
+
+        assertEquals(0x123456, surface.getFgRgb(0, 0))
+        assertEquals(0x654321, surface.getBgRgb(0, 0))
+
+        assertEquals(0xAA0000, surface.getFgRgb(0, 1))
+        assertEquals(TerminalPalette.DEFAULT.green, surface.getBgRgb(0, 1))
+
+        assertEquals(0x00BB00, surface.getFgRgb(0, 2))
+        assertEquals(
+            TerminalColor.toRgbInt(
+                TerminalColor.Palette256(232),
+                TerminalPalette.DEFAULT,
+                isDark = true,
+                isBackground = true
+            ),
+            surface.getBgRgb(0, 2),
+        )
+    }
+
+    @Test
+    fun testDrawTextWideCharClippingAndSurrogateEmoji() {
+        val surface = TuiSurface(rows = 3, cols = 6)
+
+        // CJK wide char + trailing ASCII
+        surface.drawText(row = 0, col = 0, text = "中A", fgRgb = 0xFFFFFF, bgRgb = 0x000000)
+        assertEquals('中', surface.getChar(0, 0))
+        assertEquals('中'.code, surface.getCodepoint(0, 0))
+        assertEquals(' ', surface.getChar(0, 1))
+        assertEquals(0, surface.getCodepoint(0, 1))
+        assertEquals('A', surface.getChar(0, 2))
+
+        // Right-edge clipping: wide char at col 5 of 6-col surface must not be written
+        surface.drawText(row = 0, col = 5, text = "中", fgRgb = 0xFFFFFF, bgRgb = 0x000000)
+        assertEquals(' ', surface.getChar(0, 5))
+        assertEquals(' '.code, surface.getCodepoint(0, 5))
+
+        // maxWidth clipping before a wide char
+        surface.drawText(row = 1, col = 0, text = "A中B", fgRgb = 0xFFFFFF, bgRgb = 0x000000, maxWidth = 2)
+        assertEquals('A', surface.getChar(1, 0))
+        assertEquals(' ', surface.getChar(1, 1))
+        assertEquals(' '.code, surface.getCodepoint(1, 1))
+
+        // Surrogate emoji (U+1F680 🚀, width 2) + '!'
+        surface.drawText(row = 2, col = 0, text = "\uD83D\uDE80!", fgRgb = 0xFFFFFF, bgRgb = 0x000000)
+        assertEquals(' ', surface.getChar(2, 0))
+        assertEquals(0x1F680, surface.getCodepoint(2, 0))
+        assertEquals(' ', surface.getChar(2, 1))
+        assertEquals(0, surface.getCodepoint(2, 1))
+        assertEquals('!', surface.getChar(2, 2))
+        assertEquals('!'.code, surface.getCodepoint(2, 2))
+    }
+
+    @Test
+    fun testCursorShapeBlitAndCopy() {
+        val buffer = ScreenBuffer(initialRows = 2, initialCols = 4)
+        val state = TerminalScreenState.from(buffer).copy(cursorShape = CursorShape.BEAM)
+
+        val surface = TuiSurface(rows = 2, cols = 4)
+        assertEquals(CursorShape.BLOCK, surface.cursorShape)
+
+        surface.blitScreenState(
+            state = state,
+            destRow = 0,
+            destCol = 0,
+            height = 2,
+            width = 4,
+        )
+        assertEquals(CursorShape.BEAM, surface.cursorShape)
+
+        val copy = TuiSurface(rows = 2, cols = 4)
+        copy.copyFrom(surface)
+        assertEquals(CursorShape.BEAM, copy.cursorShape)
     }
 }

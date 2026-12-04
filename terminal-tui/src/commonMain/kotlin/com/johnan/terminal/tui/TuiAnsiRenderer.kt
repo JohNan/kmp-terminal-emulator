@@ -1,5 +1,6 @@
 package com.johnan.terminal.tui
 
+import com.johnan.terminal.core.CursorShape
 import com.johnan.terminal.core.UnderlineStyle
 
 /**
@@ -8,6 +9,7 @@ import com.johnan.terminal.core.UnderlineStyle
  */
 class TuiAnsiRenderer {
     private var previousSurface: TuiSurface? = null
+    private var previousCursorShape: CursorShape? = null
     private val sb = StringBuilder(16384)
 
     /**
@@ -15,6 +17,7 @@ class TuiAnsiRenderer {
      */
     fun reset() {
         previousSurface = null
+        previousCursorShape = null
     }
 
     /**
@@ -38,10 +41,10 @@ class TuiAnsiRenderer {
         }
 
         val prev = previousSurface!!
-        var currentFg = -1
-        var currentBg = -1
+        var currentFg = UNSET_COLOR
+        var currentBg = UNSET_COLOR
         var currentStyle = -1
-        var currentUlRgb = -2
+        var currentUlRgb = UNSET_COLOR
         var currentHyperlink: String? = null
         var lastCursorRow = -1
         var lastCursorCol = -1
@@ -83,7 +86,17 @@ class TuiAnsiRenderer {
                     }
 
                     if (fg != currentFg || bg != currentBg || style != currentStyle || ulRgb != currentUlRgb) {
-                        appendSgr(sb, fg, bg, style, ulRgb)
+                        appendSgr(
+                            sb = sb,
+                            fg = fg,
+                            bg = bg,
+                            style = style,
+                            ulRgb = ulRgb,
+                            prevFg = currentFg,
+                            prevBg = currentBg,
+                            prevStyle = currentStyle,
+                            prevUlRgb = currentUlRgb,
+                        )
                         currentFg = fg
                         currentBg = bg
                         currentStyle = style
@@ -107,12 +120,22 @@ class TuiAnsiRenderer {
             sb.append("\u001b]8;;\u001b\\")
         }
 
-        if (currentStyle != -1 || currentFg != -1 || currentBg != -1 || currentUlRgb != -2) {
+        if (currentStyle != -1 || currentFg != UNSET_COLOR || currentBg != UNSET_COLOR || currentUlRgb != UNSET_COLOR) {
             sb.append("\u001b[0m")
         }
 
         // Position cursor (1-indexed)
         sb.append("\u001b[").append(surface.cursorRow + 1).append(';').append(surface.cursorCol + 1).append('H')
+
+        // Cursor shape (DECSCUSR)
+        if (isFull || surface.cursorShape != previousCursorShape) {
+            when (surface.cursorShape) {
+                CursorShape.BLOCK -> sb.append("\u001b[2 q")
+                CursorShape.UNDERLINE -> sb.append("\u001b[4 q")
+                CursorShape.BEAM -> sb.append("\u001b[6 q")
+            }
+            previousCursorShape = surface.cursorShape
+        }
 
         // Cursor visibility
         if (surface.cursorVisible) {
@@ -127,45 +150,134 @@ class TuiAnsiRenderer {
         return sb.toString()
     }
 
-    private fun appendSgr(sb: StringBuilder, fg: Int, bg: Int, style: Int, ulRgb: Int = -1) {
-        sb.append("\u001b[0")
-        if ((style and TuiCellStyle.BOLD) != 0) sb.append(";1")
-        if ((style and TuiCellStyle.DIM) != 0) sb.append(";2")
-        if ((style and TuiCellStyle.ITALIC) != 0) sb.append(";3")
+    private fun appendSgr(
+        sb: StringBuilder,
+        fg: Int,
+        bg: Int,
+        style: Int,
+        ulRgb: Int,
+        prevFg: Int,
+        prevBg: Int,
+        prevStyle: Int,
+        prevUlRgb: Int,
+    ) {
+        val prevFlags = if (prevStyle == -1) 0 else (prevStyle and STYLE_FLAGS_MASK)
+        val newFlags = style and STYLE_FLAGS_MASK
+        val prevUlStyle = if (prevStyle == -1) UnderlineStyle.NONE else TuiCellStyle.getUnderlineStyle(prevStyle)
+        val newUlStyle = TuiCellStyle.getUnderlineStyle(style)
 
-        val ulStyle = TuiCellStyle.getUnderlineStyle(style)
-        if (ulStyle != UnderlineStyle.NONE) {
-            if (ulStyle == UnderlineStyle.SINGLE) {
-                sb.append(";4")
-            } else {
-                sb.append(";4:").append(ulStyle.ordinal)
+        val needReset = prevStyle == -1 ||
+            (prevFlags and newFlags.inv()) != 0 ||
+            (prevUlStyle != UnderlineStyle.NONE && prevUlStyle != newUlStyle) ||
+            (prevUlRgb >= 0 && ulRgb < 0)
+
+        if (needReset) {
+            sb.append("\u001b[0")
+            if ((newFlags and TuiCellStyle.BOLD) != 0) sb.append(";1")
+            if ((newFlags and TuiCellStyle.DIM) != 0) sb.append(";2")
+            if ((newFlags and TuiCellStyle.ITALIC) != 0) sb.append(";3")
+            appendUnderlineSgr(sb, newFlags, newUlStyle, leadingSemi = true)
+            if ((newFlags and TuiCellStyle.BLINK) != 0) sb.append(";5")
+            if ((newFlags and TuiCellStyle.REVERSE) != 0) sb.append(";7")
+            if ((newFlags and TuiCellStyle.STRIKETHROUGH) != 0) sb.append(";9")
+            if ((newFlags and TuiCellStyle.OVERLINE) != 0) sb.append(";53")
+
+            sb.append(';')
+            appendColorSgr(sb, fg, isBackground = false)
+            sb.append(';')
+            appendColorSgr(sb, bg, isBackground = true)
+
+            if (ulRgb >= 0) {
+                sb.append(';')
+                appendTrueColorSgr(sb, 58, ulRgb)
             }
-        } else if ((style and TuiCellStyle.UNDERLINE) != 0) {
-            sb.append(";4")
+            sb.append('m')
+            return
         }
 
-        if ((style and TuiCellStyle.BLINK) != 0) sb.append(";5")
-        if ((style and TuiCellStyle.REVERSE) != 0) sb.append(";7")
-        if ((style and TuiCellStyle.STRIKETHROUGH) != 0) sb.append(";9")
-        if ((style and TuiCellStyle.OVERLINE) != 0) sb.append(";53")
+        val startLen = sb.length
+        sb.append("\u001b[")
+        val paramStart = sb.length
 
-        val fgR = (fg shr 16) and 0xFF
-        val fgG = (fg shr 8) and 0xFF
-        val fgB = fg and 0xFF
-        sb.append(";38;2;").append(fgR).append(';').append(fgG).append(';').append(fgB)
+        val addedFlags = newFlags and prevFlags.inv()
+        if ((addedFlags and TuiCellStyle.BOLD) != 0) appendFlagParam(sb, paramStart, "1")
+        if ((addedFlags and TuiCellStyle.DIM) != 0) appendFlagParam(sb, paramStart, "2")
+        if ((addedFlags and TuiCellStyle.ITALIC) != 0) appendFlagParam(sb, paramStart, "3")
+        if (prevUlStyle == UnderlineStyle.NONE &&
+            (newUlStyle != UnderlineStyle.NONE || (addedFlags and TuiCellStyle.UNDERLINE) != 0)
+        ) {
+            if (sb.length > paramStart) sb.append(';')
+            appendUnderlineSgr(sb, addedFlags, newUlStyle, leadingSemi = false)
+        }
+        if ((addedFlags and TuiCellStyle.BLINK) != 0) appendFlagParam(sb, paramStart, "5")
+        if ((addedFlags and TuiCellStyle.REVERSE) != 0) appendFlagParam(sb, paramStart, "7")
+        if ((addedFlags and TuiCellStyle.STRIKETHROUGH) != 0) appendFlagParam(sb, paramStart, "9")
+        if ((addedFlags and TuiCellStyle.OVERLINE) != 0) appendFlagParam(sb, paramStart, "53")
 
-        val bgR = (bg shr 16) and 0xFF
-        val bgG = (bg shr 8) and 0xFF
-        val bgB = bg and 0xFF
-        sb.append(";48;2;").append(bgR).append(';').append(bgG).append(';').append(bgB)
-
-        if (ulRgb >= 0) {
-            val ulR = (ulRgb shr 16) and 0xFF
-            val ulG = (ulRgb shr 8) and 0xFF
-            val ulB = ulRgb and 0xFF
-            sb.append(";58;2;").append(ulR).append(';').append(ulG).append(';').append(ulB)
+        if (fg != prevFg) {
+            if (sb.length > paramStart) sb.append(';')
+            appendColorSgr(sb, fg, isBackground = false)
+        }
+        if (bg != prevBg) {
+            if (sb.length > paramStart) sb.append(';')
+            appendColorSgr(sb, bg, isBackground = true)
+        }
+        if (ulRgb != prevUlRgb && ulRgb >= 0) {
+            if (sb.length > paramStart) sb.append(';')
+            appendTrueColorSgr(sb, 58, ulRgb)
         }
 
-        sb.append('m')
+        if (sb.length > paramStart) {
+            sb.append('m')
+        } else {
+            sb.setLength(startLen)
+        }
+    }
+
+    private fun appendFlagParam(sb: StringBuilder, paramStart: Int, code: String) {
+        if (sb.length > paramStart) sb.append(';')
+        sb.append(code)
+    }
+
+    private fun appendUnderlineSgr(
+        sb: StringBuilder,
+        flags: Int,
+        ulStyle: UnderlineStyle,
+        leadingSemi: Boolean,
+    ) {
+        if (ulStyle != UnderlineStyle.NONE) {
+            if (leadingSemi) sb.append(';')
+            if (ulStyle == UnderlineStyle.SINGLE) {
+                sb.append('4')
+            } else {
+                sb.append("4:").append(ulStyle.ordinal)
+            }
+        } else if ((flags and TuiCellStyle.UNDERLINE) != 0) {
+            if (leadingSemi) sb.append(';')
+            sb.append('4')
+        }
+    }
+
+    private fun appendColorSgr(sb: StringBuilder, rgb: Int, isBackground: Boolean) {
+        if (rgb < 0) {
+            sb.append(if (isBackground) "49" else "39")
+        } else {
+            appendTrueColorSgr(sb, if (isBackground) 48 else 38, rgb)
+        }
+    }
+
+    private fun appendTrueColorSgr(sb: StringBuilder, sgrPrefix: Int, rgb: Int) {
+        sb.append(sgrPrefix)
+            .append(";2;")
+            .append((rgb shr 16) and 0xFF)
+            .append(';')
+            .append((rgb shr 8) and 0xFF)
+            .append(';')
+            .append(rgb and 0xFF)
+    }
+
+    companion object {
+        private const val STYLE_FLAGS_MASK = 0xFF
+        private const val UNSET_COLOR = -2
     }
 }

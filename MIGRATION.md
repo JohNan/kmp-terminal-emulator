@@ -874,3 +874,28 @@ val lineState = TerminalSelectionLogic.selectLine(row, cols)
 - **After**: `handleHardwareKeyEvent` (and `TerminalInputCapture` across Android, JVM, WasmJS, and iOS) automatically encodes:
   - `Ctrl`/`Alt`/`Shift` + Arrow (`\u001B[1;<mod>A..D`), F1–F12 (`\u001B[1;<mod>P..S` / `\u001B[<code>;<mod>~`), Home/End (`\u001B[1;<mod>H/F`), and Insert/Delete/PageUp/PageDown via `computeXtermModifierParam`, `encodeModifiedArrowKey`, and `encodeModifiedSpecialKey`.
   - `Ctrl+Space` / `Ctrl+2` (`\u0000`), `Ctrl+Shift+Letter` passthrough, `Alt+A..Z` (preserving Shift case), `Alt+0..9`, `Shift+Tab` (`\u001B[Z`), `Alt+Tab` (`\u001B\t`), and `Alt+Shift+Tab` (`\u001B\u001B[Z`).
+
+---
+
+### Recipe 14: v1.1.x Cursor Lock/Blinking, Rendering Attributes, Tab Stops & Security Hardening
+
+#### 1. `TerminalCursorConfig.lockStyle` & `TerminalScreenState` Cursor/Palette Fields
+- `TerminalCursorConfig` adds `val lockStyle: Boolean = false`. Leave `false` (default) to allow `DECSCUSR` to override the cursor shape at runtime, or set `lockStyle = true` inside `terminalUiConfig { cursor { ... } }` to pin the configured `style`:
+```kotlin
+val uiConfig = terminalUiConfig {
+    cursor {
+        style = TerminalCursorStyle.BEAM
+        lockStyle = true // Ignore DECSCUSR runtime cursor shape changes
+        blink = true
+        blinkRateMs = 500L
+    }
+}
+```
+- `TerminalScreenState` adds defaulted fields `cursorBlinking`, `cursorBlinkingOverride`, `cursorShapeOverridden`, and `dynamicPaletteOverrides` (`Map<Int, Int>`). Existing callers passing positional or named arguments remain source-compatible.
+- `TerminalCanvas` adds `italic`, `dim`, and `blink` defaulted fields to `RenderBatch`, respects `TerminalTypographyConfig.lineHeightMultiplier`, `TerminalRenderOptimizationConfig.contentPadding` / `cacheRowBatchCapacity`, `dynamicPaletteOverrides`, cursor blinking, and draws a hollow block cursor when unfocused.
+
+#### 2. `ScreenBuffer.clearScrollback()`, Programmable Tab Stops & Paste Sanitization
+- `CSI 3 J` now clears scrollback via `screenBuffer.clearScrollback()` (updating `scrollbackVersion`, prompt mark offsets, and Kitty placement offsets).
+- `ESC H` (`HTS`), `CSI g` (`TBC`), `CSI I` (`CHT`), and `CSI Z` (`CBT`) manage tab stops initialized from `TerminalConfig.tabStopInterval`.
+- `TerminalEmulator.formatPaste(text)` strips embedded `\u001B[201~` and `\u001B[200~` sequences when bracketed paste mode is active to prevent paste-escape injection.
+- `TuiSurface` adds `var cursorShape: CursorShape = CursorShape.BLOCK`, handles wide/surrogate glyphs in `drawText`, avoids double-inverting reverse-video cells in `blitScreenState`, and `TuiAnsiRenderer` emits `DECSCUSR`, SGR `39`/`49` for negative transparent colors, and incremental SGR diffs.

@@ -1,10 +1,12 @@
 package com.johnan.terminal.tui
 
+import com.johnan.terminal.core.CursorShape
 import com.johnan.terminal.core.TerminalCell
 import com.johnan.terminal.core.TerminalColor
 import com.johnan.terminal.core.TerminalPalette
 import com.johnan.terminal.core.TerminalScreenState
 import com.johnan.terminal.core.UnderlineStyle
+import com.johnan.terminal.core.UnicodeWidth
 
 /**
  * Text styling attributes for TUI cells bitwise-OR'd together.
@@ -59,6 +61,7 @@ class TuiSurface(
     var cursorRow: Int = 0
     var cursorCol: Int = 0
     var cursorVisible: Boolean = true
+    var cursorShape: CursorShape = CursorShape.BLOCK
 
     init {
         clear()
@@ -148,6 +151,8 @@ class TuiSurface(
 
     /**
      * Draws a line of text at [row] and [col] clipped by [maxWidth] and surface boundaries.
+     * Decodes UTF-16 surrogate pairs and advances by [UnicodeWidth.wcwidth], emitting wide spacer cells
+     * (`codepoint = 0`) for double-width glyphs and skipping zero-width codepoints.
      */
     fun drawText(
         row: Int,
@@ -158,10 +163,32 @@ class TuiSurface(
         style: Int = TuiCellStyle.NONE,
         maxWidth: Int = cols - col,
     ) {
-        if (row !in 0 until rows || col >= cols) return
-        val limit = minOf(text.length, maxWidth, cols - col)
-        for (i in 0 until limit) {
-            setCell(row, col + i, text[i], fgRgb, bgRgb, style)
+        if (row !in 0 until rows || col >= cols || maxWidth <= 0) return
+        var i = 0
+        var curCol = col
+        var usedCols = 0
+        while (i < text.length) {
+            val ch = text[i]
+            val cp: Int
+            if (ch.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate()) {
+                cp = 0x10000 + ((ch.code - 0xD800) shl 10) + (text[i + 1].code - 0xDC00)
+                i += 2
+            } else {
+                cp = ch.code
+                i += 1
+            }
+
+            val w = UnicodeWidth.wcwidth(cp)
+            if (w <= 0) continue
+            if (usedCols + w > maxWidth || curCol + w > cols) break
+
+            val cellChar = if (cp <= 0xFFFF) cp.toChar() else ' '
+            setCell(row, curCol, cellChar, fgRgb, bgRgb, style, codepoint = cp)
+            if (w == 2) {
+                setCell(row, curCol + 1, ' ', fgRgb, bgRgb, style, codepoint = 0)
+            }
+            curCol += w
+            usedCols += w
         }
     }
 
@@ -239,19 +266,18 @@ class TuiSurface(
 
             for (c in 0 until renderWidth) {
                 val cell = terminalRow?.getOrNull(c) ?: TerminalCell.EMPTY
-                val fg = TerminalColor.toRgbInt(
+                val fg = resolveBlitColor(
                     cell.getEffectiveForegroundColor(),
                     palette,
-                    isDark = true,
-                    isBackground = false,
+                    state,
+                    isBackground = cell.reverse,
                 )
-                val rawBg = TerminalColor.toRgbInt(
+                val bg = resolveBlitColor(
                     cell.getEffectiveBackgroundColor(),
                     palette,
-                    isDark = true,
-                    isBackground = true,
+                    state,
+                    isBackground = !cell.reverse,
                 )
-                val bg = if (rawBg == TerminalColor.TRANSPARENT_RGB) palette.background else rawBg
 
                 var style = TuiCellStyle.NONE
                 if (cell.bold) style = style or TuiCellStyle.BOLD
@@ -259,7 +285,6 @@ class TuiSurface(
                 if (cell.italic) style = style or TuiCellStyle.ITALIC
                 if (cell.underline) style = style or TuiCellStyle.UNDERLINE
                 if (cell.blink) style = style or TuiCellStyle.BLINK
-                if (cell.reverse) style = style or TuiCellStyle.REVERSE
                 if (cell.strikethrough) style = style or TuiCellStyle.STRIKETHROUGH
                 if (cell.overline) style = style or TuiCellStyle.OVERLINE
                 if (cell.underline && cell.underlineStyle != UnderlineStyle.NONE) {
@@ -269,7 +294,7 @@ class TuiSurface(
                 val ulRgb = if (cell.underlineColor === TerminalColor.Default) {
                     -1
                 } else {
-                    TerminalColor.toRgbInt(cell.underlineColor, palette, isDark = true, isBackground = false)
+                    resolveBlitColor(cell.underlineColor, palette, state, isBackground = false)
                 }
 
                 val cp = if (cell.isWideSpacer) {
@@ -298,9 +323,43 @@ class TuiSurface(
             cursorRow = destRow + state.cursorRow
             cursorCol = destCol + state.cursorCol
             cursorVisible = true
+            cursorShape = state.cursorShape
         } else if (scrollOffset > 0) {
             cursorVisible = false
         }
+    }
+
+    private fun resolveBlitColor(
+        color: TerminalColor,
+        palette: TerminalPalette,
+        state: TerminalScreenState,
+        isBackground: Boolean,
+    ): Int {
+        val rgb = when (color) {
+            is TerminalColor.Default -> if (isBackground) {
+                state.dynamicBackgroundRgb ?: palette.background
+            } else {
+                state.dynamicForegroundRgb ?: palette.foreground
+            }
+            is TerminalColor.Standard -> {
+                state.dynamicPaletteOverrides[color.code] ?: palette.getAnsiRgb(color.code)
+            }
+            is TerminalColor.Palette256 -> {
+                state.dynamicPaletteOverrides[color.code] ?: TerminalColor.toRgbInt(
+                    color,
+                    palette,
+                    isDark = true,
+                    isBackground = isBackground,
+                )
+            }
+            is TerminalColor.Rgb -> TerminalColor.toRgbInt(
+                color,
+                palette,
+                isDark = true,
+                isBackground = isBackground,
+            )
+        }
+        return if (isBackground && rgb == TerminalColor.TRANSPARENT_RGB) palette.background else rgb
     }
 
     /**
@@ -326,5 +385,6 @@ class TuiSurface(
         cursorRow = other.cursorRow
         cursorCol = other.cursorCol
         cursorVisible = other.cursorVisible
+        cursorShape = other.cursorShape
     }
 }
