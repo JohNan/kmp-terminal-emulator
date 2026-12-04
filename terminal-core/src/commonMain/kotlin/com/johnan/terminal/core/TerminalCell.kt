@@ -320,12 +320,21 @@ sealed class TerminalColor {
                 (terminalColor.b and 0xFF)
         }
 
+        const val RAW_COLOR_DEFAULT: Int = -1
+
         fun toRawColorInt(terminalColor: TerminalColor): Int = when (terminalColor) {
-            is Default -> -1
+            is Default -> RAW_COLOR_DEFAULT
             is Standard -> 0x0100_0000 or (terminalColor.code and 0xFF)
             is Palette256 -> 0x0200_0000 or (terminalColor.code and 0xFF)
             is Rgb -> ((terminalColor.r and 0xFF) shl 16) or ((terminalColor.g and 0xFF) shl 8) or
                 (terminalColor.b and 0xFF)
+        }
+
+        fun fromRawColorInt(raw: Int): TerminalColor = when {
+            raw == RAW_COLOR_DEFAULT -> Default
+            (raw ushr 24) == 0x01 -> buildStandard(raw and 0xFF)
+            (raw ushr 24) == 0x02 -> buildPalette256(raw and 0xFF)
+            else -> Rgb((raw ushr 16) and 0xFF, (raw ushr 8) and 0xFF, raw and 0xFF)
         }
 
         fun red(rgb: Int): Int = (rgb shr 16) and 0xFF
@@ -334,7 +343,7 @@ sealed class TerminalColor {
 
         fun blue(rgb: Int): Int = rgb and 0xFF
 
-        private fun getStandardRgb(code: Int, isDark: Boolean): Int = if (code in 0..15) {
+        internal fun getStandardRgb(code: Int, isDark: Boolean): Int = if (code in 0..15) {
             if (isDark) STANDARD_DARK_CACHE[code] else STANDARD_LIGHT_CACHE[code]
         } else {
             if (isDark) 0xE0E0E0 else 0x000000
@@ -360,7 +369,7 @@ sealed class TerminalColor {
             else -> if (isDark) 0xE0E0E0 else 0x000000
         }
 
-        private fun get256Rgb(code: Int): Int = if (code in 0..255) PALETTE_256_CACHE[code] else 0xE0E0E0
+        internal fun get256Rgb(code: Int): Int = if (code in 0..255) PALETTE_256_CACHE[code] else 0xE0E0E0
 
         private fun compute256Rgb(code: Int): Int = when {
             code < 16 -> computeStandardRgb(code, true)

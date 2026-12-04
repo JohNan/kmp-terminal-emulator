@@ -33,10 +33,12 @@ class ScreenBuffer(
     var scrollBottom: Int = rows - 1
         internal set
 
-    private val scrollback: ArrayDeque<Array<TerminalCell>> = ArrayDeque()
-    private val scrollbackWrapped: ArrayDeque<Boolean> = ArrayDeque()
+    private val scrollback: ArrayDeque<TerminalRow> = ArrayDeque()
 
     var scrollbackVersion: Long = 0
+        private set
+
+    var promptMarksVersion: Long = 0
         private set
 
     var graphicsVersion: Long = 0
@@ -92,7 +94,7 @@ class ScreenBuffer(
      * saved cursor, scroll region, wrap state and current text attributes.
      *
      * Scrollback rows are shared by reference because they are immutable once inserted: every insertion
-     * stores a fresh `copyOf()` and nothing mutates a stored array afterwards, including during reflow.
+     * stores a fresh `copy()` and nothing mutates a stored row afterwards, including during reflow.
      */
     fun copy(): ScreenBuffer {
         val clone = ScreenBuffer(
@@ -110,8 +112,8 @@ class ScreenBuffer(
         clone.scrollTop = scrollTop
         clone.scrollBottom = scrollBottom
         clone.scrollback.addAll(scrollback)
-        clone.scrollbackWrapped.addAll(scrollbackWrapped)
         clone.scrollbackVersion = scrollbackVersion
+        clone.promptMarksVersion = promptMarksVersion
         clone.graphicsVersion = graphicsVersion
         clone.cursorRow = cursorRow
         clone.cursorCol = cursorCol
@@ -195,16 +197,13 @@ class ScreenBuffer(
     internal fun getTerminalRow(row: Int): TerminalRow = buffer[row]
 
     /**
-     * Returns a snapshot list of rows currently in scrollback history.
+     * Returns a lazily materialized snapshot list of rows currently in scrollback history.
      */
     fun getScrollback(): List<Array<TerminalCell>> {
-        val size = scrollback.size
-        if (size == 0) return emptyList()
-        val list = ArrayList<Array<TerminalCell>>(size)
-        for (i in 0 until size) {
-            list.add(scrollback[i])
-        }
-        return list
+        if (scrollback.isEmpty()) return emptyList()
+        val snapshotRows = ArrayList<TerminalRow>(scrollback.size)
+        snapshotRows.addAll(scrollback)
+        return LazyScrollbackList(snapshotRows)
     }
 
     val scrollbackSize: Int get() = scrollback.size
@@ -326,18 +325,19 @@ class ScreenBuffer(
         graphicsVersion++
     }
 
-    internal fun getScrollbackRow(index: Int): Array<TerminalCell> = scrollback[index]
+    internal fun getScrollbackRow(index: Int): Array<TerminalCell> = scrollback[index].copyOf()
 
-    internal fun isScrollbackRowWrapped(index: Int): Boolean = scrollbackWrapped.getOrNull(index) ?: false
+    internal fun getScrollbackTerminalRow(index: Int): TerminalRow = scrollback[index]
+
+    internal fun isScrollbackRowWrapped(index: Int): Boolean = scrollback.getOrNull(index)?.isWrapped ?: false
 
     private fun cleanPairedHalf(row: TerminalRow, col: Int) {
         if (col < 0 || col >= cols) return
-        val cell = row[col]
-        if (cell.isWideSpacer && col > 0) {
-            row.setCell(col - 1, TerminalCell.EMPTY)
+        if (row.isWideSpacerAt(col) && col > 0) {
+            row.clearCells(col - 1, col)
         }
-        if (cell.width == 2 && col + 1 < cols) {
-            row.setCell(col + 1, TerminalCell.EMPTY)
+        if (row.widthAt(col) == 2 && col + 1 < cols) {
+            row.clearCells(col + 1, col + 2)
         }
     }
 
@@ -352,17 +352,16 @@ class ScreenBuffer(
             if (diagIdx >= 0 && cursorRow in 0 until rows) {
                 val targetCol = if (pendingWrap) cursorCol else cursorCol - 1
                 if (targetCol in 0 until cols) {
-                    val prevCell = buffer[cursorRow][targetCol]
-                    if (prevCell.codepoint == KITTY_PLACEHOLDER_CODEPOINT &&
-                        KittyUnicodePlaceholders.getDiacriticCount(prevCell.kittyPlaceholderInfo) < 3
-                    ) {
-                        buffer[cursorRow][targetCol] = prevCell.copy(
-                            kittyPlaceholderInfo = KittyUnicodePlaceholders.appendDiacriticIndex(
-                                prevCell.kittyPlaceholderInfo,
-                                diagIdx,
-                            ),
-                        )
-                        buffer[cursorRow].incrementVersion()
+                    val targetRow = buffer[cursorRow]
+                    if (targetRow.codepoints[targetCol] == KITTY_PLACEHOLDER_CODEPOINT) {
+                        val prevInfo = targetRow.getKittyPlaceholderInfo(targetCol)
+                        if (KittyUnicodePlaceholders.getDiacriticCount(prevInfo) < 3) {
+                            targetRow.setKittyPlaceholderInfo(
+                                targetCol,
+                                KittyUnicodePlaceholders.appendDiacriticIndex(prevInfo, diagIdx),
+                            )
+                            targetRow.incrementVersion()
+                        }
                     }
                 }
             }
@@ -385,7 +384,7 @@ class ScreenBuffer(
         if (w == 2 && cursorCol == cols - 1 && cols >= 2) {
             if (autoWrapMode) {
                 val row = buffer[cursorRow]
-                if (row.setCell(cursorCol, TerminalCell.EMPTY)) {
+                if (row.clearCells(cursorCol, cursorCol + 1)) {
                     row.incrementVersion()
                 }
                 row.isWrapped = true
@@ -409,10 +408,10 @@ class ScreenBuffer(
                 cleanPairedHalf(row, cursorCol + 1)
             }
 
-            val primaryCell = TerminalCell.createCodepoint(
-                codepoint = codepoint,
-                foregroundColor = currentForeground,
-                backgroundColor = currentBackground,
+            val fgRawColor = TerminalColor.toRawColorInt(currentForeground)
+            val bgRawColor = TerminalColor.toRawColorInt(currentBackground)
+            val ucRawColor = TerminalColor.toRawColorInt(currentUnderlineColor)
+            val primaryAttrs = TerminalRow.packAttrs(
                 bold = currentBold,
                 italic = currentItalic,
                 underline = currentUnderline,
@@ -424,17 +423,20 @@ class ScreenBuffer(
                 conceal = currentConceal,
                 width = w,
                 isWideSpacer = false,
-                underlineColor = currentUnderlineColor,
                 underlineStyle = currentUnderlineStyle,
+            )
+            var changed = row.setPrimitiveCell(
+                index = cursorCol,
+                codepoint = codepoint,
+                fgRawColor = fgRawColor,
+                bgRawColor = bgRawColor,
+                packedAttrs = primaryAttrs,
+                underlineColorRaw = ucRawColor,
                 hyperlinkUrl = currentHyperlinkUrl,
             )
-            var changed = row.setCell(cursorCol, primaryCell)
 
             if (w == 2 && cursorCol + 1 < cols) {
-                val spacerCell = TerminalCell.createCodepoint(
-                    codepoint = ' '.code,
-                    foregroundColor = currentForeground,
-                    backgroundColor = currentBackground,
+                val spacerAttrs = TerminalRow.packAttrs(
                     bold = currentBold,
                     italic = currentItalic,
                     underline = currentUnderline,
@@ -446,11 +448,18 @@ class ScreenBuffer(
                     conceal = currentConceal,
                     width = 0,
                     isWideSpacer = true,
-                    underlineColor = currentUnderlineColor,
                     underlineStyle = currentUnderlineStyle,
-                    hyperlinkUrl = currentHyperlinkUrl,
                 )
-                if (row.setCell(cursorCol + 1, spacerCell)) {
+                if (row.setPrimitiveCell(
+                        index = cursorCol + 1,
+                        codepoint = ' '.code,
+                        fgRawColor = fgRawColor,
+                        bgRawColor = bgRawColor,
+                        packedAttrs = spacerAttrs,
+                        underlineColorRaw = ucRawColor,
+                        hyperlinkUrl = currentHyperlinkUrl,
+                    )
+                ) {
                     changed = true
                 }
             }
@@ -539,65 +548,40 @@ class ScreenBuffer(
             val remaining = len - i
             val count = minOf(space, remaining)
 
-            val fg = currentForeground
-            val bg = currentBackground
-            val b = currentBold
-            val it = currentItalic
-            val u = currentUnderline
-            val us = currentUnderlineStyle
-            val r = currentReverse
-            val d = currentDim
-            val bl = currentBlink
-            val st = currentStrikethrough
-            val ov = currentOverline
-            val co = currentConceal
-            val uc = currentUnderlineColor
+            val fgRawColor = TerminalColor.toRawColorInt(currentForeground)
+            val bgRawColor = TerminalColor.toRawColorInt(currentBackground)
+            val ucRawColor = TerminalColor.toRawColorInt(currentUnderlineColor)
             val hl = currentHyperlinkUrl
-
-            val isDefault =
-                fg === TerminalColor.Default &&
-                    bg === TerminalColor.Default &&
-                    uc === TerminalColor.Default &&
-                    !b &&
-                    !it &&
-                    !u &&
-                    us == UnderlineStyle.NONE &&
-                    !r &&
-                    !d &&
-                    !bl &&
-                    !st &&
-                    !ov &&
-                    !co &&
-                    hl == null
+            val packedAttrs = TerminalRow.packAttrs(
+                bold = currentBold,
+                italic = currentItalic,
+                underline = currentUnderline,
+                reverse = currentReverse,
+                dim = currentDim,
+                blink = currentBlink,
+                strikethrough = currentStrikethrough,
+                overline = currentOverline,
+                conceal = currentConceal,
+                width = 1,
+                isWideSpacer = false,
+                underlineStyle = currentUnderlineStyle,
+            )
 
             val currentRow = buffer[cursorRow]
             var changed = false
             for (k in 0 until count) {
-                val c = text[i + k]
-                cleanPairedHalf(currentRow, cursorCol + k)
-                val cell =
-                    if (isDefault && c.code in 0..127) {
-                        TerminalCell.getCachedAscii(c.code)
-                    } else {
-                        TerminalCell.create(
-                            c,
-                            fg,
-                            bg,
-                            b,
-                            it,
-                            u,
-                            r,
-                            d,
-                            bl,
-                            st,
-                            ov,
-                            co,
-                            underlineColor = uc,
-                            underlineStyle = us,
-                            hyperlinkUrl = hl,
-                        )
-                    }
-                if (currentRow.setCell(cursorCol + k, cell)) {
+                val col = cursorCol + k
+                cleanPairedHalf(currentRow, col)
+                if (currentRow.setPrimitiveCell(
+                        index = col,
+                        codepoint = text[i + k].code,
+                        fgRawColor = fgRawColor,
+                        bgRawColor = bgRawColor,
+                        packedAttrs = packedAttrs,
+                        underlineColorRaw = ucRawColor,
+                        hyperlinkUrl = hl,
+                    )
+                ) {
                     changed = true
                 }
             }
@@ -693,7 +677,6 @@ class ScreenBuffer(
         if (scrollback.isEmpty()) return
         val removed = scrollback.size
         scrollback.clear()
-        scrollbackWrapped.clear()
         scrollbackVersion++
         if (primaryPlacements.isNotEmpty()) {
             val iter = primaryPlacements.listIterator()
@@ -718,6 +701,7 @@ class ScreenBuffer(
                     markIter.set(m.copy(absLine = m.absLine - removed))
                 }
             }
+            promptMarksVersion++
         }
     }
 
@@ -838,16 +822,13 @@ class ScreenBuffer(
                             markIter.set(m.copy(absLine = m.absLine - 1))
                         }
                     }
+                    promptMarksVersion++
                 }
                 if (maxScrollback > 0) {
                     if (scrollback.size >= maxScrollback) {
                         scrollback.removeFirst()
-                        if (scrollbackWrapped.isNotEmpty()) {
-                            scrollbackWrapped.removeFirst()
-                        }
                     }
-                    scrollback.addLast(buffer[scrollTop].copyOf())
-                    scrollbackWrapped.addLast(buffer[scrollTop].isWrapped)
+                    scrollback.addLast(buffer[scrollTop].copy())
                     scrollbackVersion++
                 }
             }
@@ -1227,7 +1208,7 @@ class ScreenBuffer(
         var changed = false
 
         for (col in cursorCol until (cols - deleteCount)) {
-            if (currentRow.setCell(col, currentRow[col + deleteCount])) {
+            if (currentRow.copyCellFrom(col, currentRow, col + deleteCount)) {
                 changed = true
             }
         }
@@ -1252,7 +1233,7 @@ class ScreenBuffer(
         var changed = false
 
         for (col in (cols - 1) downTo (cursorCol + insertCount)) {
-            if (currentRow.setCell(col, currentRow[col - insertCount])) {
+            if (currentRow.copyCellFrom(col, currentRow, col - insertCount)) {
                 changed = true
             }
         }
@@ -1300,12 +1281,16 @@ class ScreenBuffer(
             promptMarks.removeAt(0)
         }
         promptMarks.add(PromptMark(type = type, absLine = absLine, col = cursorCol, exitCode = exitCode))
+        promptMarksVersion++
     }
 
     fun getPromptMarks(): List<PromptMark> = if (promptMarks.isEmpty()) emptyList() else promptMarks.toList()
 
     fun clearPromptMarks() {
-        promptMarks.clear()
+        if (promptMarks.isNotEmpty()) {
+            promptMarks.clear()
+            promptMarksVersion++
+        }
     }
 
     fun findPreviousPromptLine(fromAbsLine: Int): Int? =
@@ -1335,19 +1320,16 @@ class ScreenBuffer(
 
         val lines = ArrayList<String>()
         for (absIdx in startLine..endLine) {
-            val rowCells = if (absIdx < scrollback.size) {
+            val termRow = if (absIdx < scrollback.size) {
                 scrollback[absIdx]
             } else {
-                buffer[absIdx - scrollback.size].cells
+                buffer[absIdx - scrollback.size]
             }
-            val fromCol = if (absIdx == startLine) startCol.coerceIn(0, rowCells.size) else 0
-            val toCol = if (absIdx == endLine) endCol.coerceIn(fromCol, rowCells.size) else rowCells.size
+            val fromCol = if (absIdx == startLine) startCol.coerceIn(0, termRow.cols) else 0
+            val toCol = if (absIdx == endLine) endCol.coerceIn(fromCol, termRow.cols) else termRow.cols
             val sb = StringBuilder()
             for (c in fromCol until toCol) {
-                val cell = rowCells[c]
-                if (!cell.isWideSpacer) {
-                    sb.append(cell.glyphString())
-                }
+                termRow.appendGlyphTo(c, sb)
             }
             lines.add(sb.toString().trimEnd())
         }
@@ -1480,6 +1462,36 @@ class ScreenBuffer(
         }
     }
 
+    private class LazyScrollbackList(
+        private val rows: List<TerminalRow>,
+        private val maxCachedRows: Int = 256,
+    ) : AbstractList<Array<TerminalCell>>(),
+        RandomAccess {
+        private val materialized = LinkedHashMap<Int, Array<TerminalCell>>()
+
+        override val size: Int
+            get() = rows.size
+
+        override fun get(index: Int): Array<TerminalCell> {
+            val cached = materialized.remove(index)
+            if (cached != null) {
+                materialized[index] = cached
+                return cached
+            }
+
+            val rowSnapshot = rows[index].copyOf()
+            if (materialized.size >= maxCachedRows) {
+                val iter = materialized.entries.iterator()
+                if (iter.hasNext()) {
+                    iter.next()
+                    iter.remove()
+                }
+            }
+            materialized[index] = rowSnapshot
+            return rowSnapshot
+        }
+    }
+
     /**
      * Searches all visible and scrollback rows for the specified query string.
      */
@@ -1490,17 +1502,19 @@ class ScreenBuffer(
         if (query.isEmpty()) return emptyList()
 
         val matches = mutableListOf<TerminalMatch>()
-
-        for (i in 0 until scrollback.size) {
-            searchRow(i, scrollback[i], query, ignoreCase, matches)
-        }
-
         val scrollbackSize = scrollback.size
         val isQueryOnlySpaces = query.all { it == ' ' }
+
+        for (i in 0 until scrollbackSize) {
+            val sbRow = scrollback[i]
+            if (sbRow.isEmpty() && !isQueryOnlySpaces) continue
+            searchRow(i, sbRow, query, ignoreCase, matches)
+        }
+
         for (i in 0 until rows) {
             val terminalRow = buffer[i]
             if (terminalRow.isEmpty() && !isQueryOnlySpaces) continue
-            searchRow(scrollbackSize + i, terminalRow.cells, query, ignoreCase, matches)
+            searchRow(scrollbackSize + i, terminalRow, query, ignoreCase, matches)
         }
 
         return matches
@@ -1508,18 +1522,18 @@ class ScreenBuffer(
 
     private fun searchRow(
         rowIndex: Int,
-        row: Array<TerminalCell>,
+        row: TerminalRow,
         query: String,
         ignoreCase: Boolean,
         matches: MutableList<TerminalMatch>,
     ) {
-        if (row.isEmpty()) return
+        if (row.cols == 0) return
 
         val queryLen = query.length
         var searchStart = 0
 
         while (true) {
-            val foundAt = row.indexOf(query, searchStart, ignoreCase)
+            val foundAt = row.indexOfQuery(query, searchStart, ignoreCase)
             if (foundAt < 0) break
 
             matches.add(
@@ -1534,18 +1548,18 @@ class ScreenBuffer(
         }
     }
 
-    private fun Array<TerminalCell>.indexOf(query: String, startIndex: Int, ignoreCase: Boolean): Int {
-        val maxStart = size - query.length
+    private fun TerminalRow.indexOfQuery(query: String, startIndex: Int, ignoreCase: Boolean): Int {
+        val maxStart = cols - query.length
         if (startIndex > maxStart) return -1
 
         val firstChar = query[0]
         val queryLen = query.length
 
         for (i in startIndex..maxStart) {
-            if (this[i].char.equals(firstChar, ignoreCase)) {
+            if (charMatches(i, firstChar, ignoreCase)) {
                 var match = true
                 for (j in 1 until queryLen) {
-                    if (!this[i + j].char.equals(query[j], ignoreCase)) {
+                    if (!charMatches(i + j, query[j], ignoreCase)) {
                         match = false
                         break
                     }
@@ -1581,8 +1595,7 @@ class ScreenBuffer(
                     if (i < rowsToCopy) {
                         val oldRow = primaryBuffer[i]
                         if (!oldRow.isEmpty()) {
-                            oldRow.copyInto(newRow.cells, 0, 0, colsToCopy)
-                            newRow.recalculateNonDefaultCells()
+                            newRow.copyRangeFrom(0, oldRow, 0, colsToCopy)
                         }
                     }
                     newRow
@@ -1594,8 +1607,7 @@ class ScreenBuffer(
                     if (i < rowsToCopy) {
                         val oldRow = alternateBuffer[i]
                         if (!oldRow.isEmpty()) {
-                            oldRow.copyInto(newRow.cells, 0, 0, colsToCopy)
-                            newRow.recalculateNonDefaultCells()
+                            newRow.copyRangeFrom(0, oldRow, 0, colsToCopy)
                         }
                     }
                     newRow
@@ -1624,8 +1636,7 @@ class ScreenBuffer(
                 if (i < rowsToCopy) {
                     val oldRow = alternateBuffer[i]
                     if (!oldRow.isEmpty()) {
-                        oldRow.copyInto(newRow.cells, 0, 0, colsToCopy)
-                        newRow.recalculateNonDefaultCells()
+                        newRow.copyRangeFrom(0, oldRow, 0, colsToCopy)
                     }
                 }
                 newRow
@@ -1704,20 +1715,20 @@ class ScreenBuffer(
 
                 if (rowObj.isWrapped && r < maxActiveRow) {
                     for (c in 0 until cols) {
-                        lineCells.add(rowObj.cells[c])
+                        lineCells.add(rowObj[c])
                     }
                     r++
                 } else {
                     var lastUsed = -1
                     for (c in cols - 1 downTo 0) {
-                        if (!rowObj.cells[c].isDefault()) {
+                        if (!rowObj.isCellDefault(c)) {
                             lastUsed = c
                             break
                         }
                     }
                     val count = lastUsed + 1
                     for (c in 0 until count) {
-                        lineCells.add(rowObj.cells[c])
+                        lineCells.add(rowObj[c])
                     }
                     r++
                     break
@@ -1755,7 +1766,6 @@ class ScreenBuffer(
                     for (c in startIdx until endIdx) {
                         row.setCell(c - startIdx, line.cells[c])
                     }
-                    row.recalculateNonDefaultCells()
                     row.incrementVersion()
                     if (chunkIdx < numRowsForLine - 1) {
                         row.isWrapped = true
@@ -1789,12 +1799,8 @@ class ScreenBuffer(
             if (maxScrollback == 0) break
             if (scrollback.size >= maxScrollback) {
                 scrollback.removeFirst()
-                if (scrollbackWrapped.isNotEmpty()) {
-                    scrollbackWrapped.removeFirst()
-                }
             }
-            scrollback.addLast(reflowedRows[i].copyOf())
-            scrollbackWrapped.addLast(reflowedRows[i].isWrapped)
+            scrollback.addLast(reflowedRows[i])
             scrollbackVersion++
         }
 

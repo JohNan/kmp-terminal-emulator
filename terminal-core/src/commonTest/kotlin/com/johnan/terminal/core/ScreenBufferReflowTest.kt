@@ -12,7 +12,7 @@ class ScreenBufferReflowTest {
         buffer.writeText("0123456789X")
         assertTrue(buffer.getTerminalRow(0).isWrapped, "Row 0 should be marked as wrapped")
         assertFalse(buffer.getTerminalRow(1).isWrapped, "Row 1 should not be wrapped")
-        assertEquals('X', buffer.getTerminalRow(1).cells[0].char)
+        assertEquals('X', buffer.getTerminalRow(1)[0].char)
     }
 
     @Test
@@ -39,14 +39,14 @@ class ScreenBufferReflowTest {
         assertTrue(row0.isWrapped, "Row 0 should be marked as wrapped")
         assertFalse(row1.isWrapped, "Row 1 should not be marked as wrapped")
 
-        val row0Text = row0.cells.take(30).map { it.char }.joinToString("")
-        val row1Text = row1.cells.take(30).map { it.char }.joinToString("")
+        val row0Text = (0 until 30).map { row0[it].char }.joinToString("")
+        val row1Text = (0 until 30).map { row1[it].char }.joinToString("")
         assertEquals("A".repeat(30), row0Text)
         assertEquals("A".repeat(30), row1Text)
 
         for (i in 0 until 30) {
-            assertTrue(row0.cells[i].bold, "Row 0 cell $i should preserve bold attribute")
-            assertTrue(row1.cells[i].bold, "Row 1 cell $i should preserve bold attribute")
+            assertTrue(row0[i].bold, "Row 0 cell $i should preserve bold attribute")
+            assertTrue(row1[i].bold, "Row 1 cell $i should preserve bold attribute")
         }
     }
 
@@ -63,7 +63,7 @@ class ScreenBufferReflowTest {
 
         val row0 = buffer.getTerminalRow(0)
         assertFalse(row0.isWrapped, "Row 0 should unwrap and not be marked as wrapped")
-        val unwrappedText = row0.cells.take(60).map { it.char }.joinToString("")
+        val unwrappedText = (0 until 60).map { row0[it].char }.joinToString("")
         assertEquals(text, unwrappedText, "Text should unwrap into a single row of 60 chars")
     }
 
@@ -122,7 +122,7 @@ class ScreenBufferReflowTest {
 
         val row0 = buffer.getTerminalRow(0)
         assertFalse(row0.isWrapped, "Alternate buffer should not wrap rows")
-        val visibleText = row0.cells.take(11).map { it.char }.joinToString("")
+        val visibleText = (0 until 11).map { row0[it].char }.joinToString("")
         assertEquals("GRID-HEADER", visibleText)
         val row1 = buffer.getTerminalRow(1)
         assertTrue(row1.isEmpty(), "Row 1 should remain empty without reflow")

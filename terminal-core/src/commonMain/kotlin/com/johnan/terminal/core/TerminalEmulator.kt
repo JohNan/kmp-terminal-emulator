@@ -79,6 +79,8 @@ class TerminalEmulator(
 
     private var cachedScrollback: List<Array<TerminalCell>> = emptyList()
     private var cachedScrollbackVersion: Long = -1
+    private var cachedPromptMarks: List<PromptMark> = emptyList()
+    private var cachedPromptMarksVersion: Long = -1
     private var cachedImages: Map<Int, TerminalImage> = emptyMap()
     private var cachedPlacements: List<TerminalImagePlacement> = emptyList()
     private var cachedGraphicsVersion: Long = -1
@@ -524,6 +526,16 @@ class TerminalEmulator(
             }
         }
 
+        val currentPromptMarksVersion = screenBuffer.promptMarksVersion
+        val promptMarks = if (currentPromptMarksVersion == cachedPromptMarksVersion) {
+            cachedPromptMarks
+        } else {
+            val list = screenBuffer.getPromptMarks()
+            cachedPromptMarks = list
+            cachedPromptMarksVersion = currentPromptMarksVersion
+            list
+        }
+
         return TerminalScreenState(
             rows = rows,
             cols = screenBuffer.cols,
@@ -548,7 +560,7 @@ class TerminalEmulator(
             dynamicForegroundRgb = dynamicForegroundRgb,
             dynamicBackgroundRgb = dynamicBackgroundRgb,
             dynamicCursorRgb = dynamicCursorRgb,
-            promptMarks = screenBuffer.getPromptMarks(),
+            promptMarks = promptMarks,
             cursorBlinking = cursorBlinking,
             cursorBlinkingOverride = cursorBlinkingOverride,
             cursorShapeOverridden = cursorShapeOverridden,
@@ -727,57 +739,48 @@ class TerminalEmulator(
         var outOffset = 0
         for (r in 0 until totalRows) {
             val lineIdx = startLine + r
-            val rowCells: Array<TerminalCell>
-            val isWrapped: Boolean
-            if (lineIdx < sbSize) {
-                rowCells = screenBuffer.getScrollbackRow(lineIdx)
-                isWrapped = screenBuffer.isScrollbackRowWrapped(lineIdx)
+            val termRow = if (lineIdx < sbSize) {
+                screenBuffer.getScrollbackTerminalRow(lineIdx)
             } else {
-                val termRow = screenBuffer.getTerminalRow(lineIdx - sbSize)
-                rowCells = termRow.cells
-                isWrapped = termRow.isWrapped
+                screenBuffer.getTerminalRow(lineIdx - sbSize)
             }
-            val wrappedBit = if (isWrapped) ATTR_ROW_WRAPPED else 0
+            val wrappedBit = if (termRow.isWrapped) ATTR_ROW_WRAPPED else 0
+            val rowCols = termRow.cols
+            val codepoints = termRow.codepoints
+            val fgRawArr = termRow.fgRaw
+            val bgRawArr = termRow.bgRaw
+            val rowAttrs = termRow.attrs
             for (c in 0 until totalCols) {
                 if (cellsWritten >= maxCells) return cellsWritten
-                val cell = rowCells[c]
+                val inBounds = c < rowCols
+                val codepoint = if (inBounds) codepoints[c] else ' '.code
+                val rawFg = if (inBounds) fgRawArr[c] else TerminalColor.RAW_COLOR_DEFAULT
+                val rawBg = if (inBounds) bgRawArr[c] else TerminalColor.RAW_COLOR_DEFAULT
+                val cellAttrs = if (inBounds) rowAttrs[c] else 0
+                val isReverse = (cellAttrs and ATTR_REVERSE) != 0
                 val fgRgb = if (palette == null) {
-                    TerminalColor.toRawColorInt(cell.foregroundColor)
+                    rawFg
                 } else {
-                    resolveDynamicColorRgb(
-                        color = cell.getEffectiveForegroundColor(),
+                    val effFg = if (isReverse) rawBg else rawFg
+                    resolveDynamicRawColorRgb(
+                        rawColor = effFg,
                         palette = palette,
                         isDark = isDark,
-                        isBackground = cell.reverse,
+                        isBackground = isReverse,
                     )
                 }
                 val bgRgb = if (palette == null) {
-                    TerminalColor.toRawColorInt(cell.backgroundColor)
+                    rawBg
                 } else {
-                    resolveDynamicColorRgb(
-                        color = cell.getEffectiveBackgroundColor(),
+                    val effBg = if (isReverse) rawFg else rawBg
+                    resolveDynamicRawColorRgb(
+                        rawColor = effBg,
                         palette = palette,
                         isDark = isDark,
-                        isBackground = !cell.reverse,
+                        isBackground = !isReverse,
                     )
                 }
-                var attrs = wrappedBit
-                if (cell.bold) attrs = attrs or ATTR_BOLD
-                if (cell.italic) attrs = attrs or ATTR_ITALIC
-                if (cell.underline) attrs = attrs or ATTR_UNDERLINE
-                if (cell.reverse) attrs = attrs or ATTR_REVERSE
-                if (cell.dim) attrs = attrs or ATTR_DIM
-                if (cell.blink) attrs = attrs or ATTR_BLINK
-                if (cell.strikethrough) attrs = attrs or ATTR_STRIKETHROUGH
-                if (cell.overline) attrs = attrs or ATTR_OVERLINE
-                if (cell.conceal) attrs = attrs or ATTR_CONCEAL
-                if (cell.width == 2) attrs = attrs or ATTR_WIDE_CHAR
-                if (cell.isWideSpacer) attrs = attrs or ATTR_WIDE_SPACER
-                if (cell.underlineStyle != UnderlineStyle.NONE) {
-                    attrs = attrs or ((cell.underlineStyle.ordinal and 0x7) shl ATTR_UNDERLINE_STYLE_SHIFT)
-                }
-
-                writeCell(outOffset, cell.codepoint, fgRgb, bgRgb, attrs)
+                writeCell(outOffset, codepoint, fgRgb, bgRgb, cellAttrs or wrappedBit)
                 outOffset += PACKED_CELL_INTS
                 cellsWritten++
             }
@@ -785,23 +788,25 @@ class TerminalEmulator(
         return cellsWritten
     }
 
-    internal fun resolveDynamicColorRgb(
-        color: TerminalColor,
+    internal fun resolveDynamicRawColorRgb(
+        rawColor: Int,
         palette: TerminalPalette,
         isDark: Boolean,
         isBackground: Boolean,
-    ): Int = when (color) {
-        is TerminalColor.Default -> {
+    ): Int = when {
+        rawColor == TerminalColor.RAW_COLOR_DEFAULT -> {
             val dynamic = if (isBackground) dynamicBackgroundRgb else dynamicForegroundRgb
-            dynamic ?: TerminalColor.toRgbInt(color, palette, isDark, isBackground)
+            dynamic ?: TerminalColor.toRgbInt(TerminalColor.Default, palette, isDark, isBackground)
         }
-        is TerminalColor.Standard -> {
-            getDynamicPaletteColor(color.code) ?: TerminalColor.toRgbInt(color, palette, isDark, isBackground)
+        (rawColor ushr 24) == 0x01 -> {
+            val code = rawColor and 0xFF
+            getDynamicPaletteColor(code) ?: palette.getAnsiRgb(code) ?: TerminalColor.getStandardRgb(code, isDark)
         }
-        is TerminalColor.Palette256 -> {
-            getDynamicPaletteColor(color.code) ?: TerminalColor.toRgbInt(color, palette, isDark, isBackground)
+        (rawColor ushr 24) == 0x02 -> {
+            val code = rawColor and 0xFF
+            getDynamicPaletteColor(code) ?: TerminalColor.get256Rgb(code)
         }
-        is TerminalColor.Rgb -> TerminalColor.toRgbInt(color, palette, isDark, isBackground)
+        else -> rawColor and 0x00FF_FFFF
     }
 
     /**

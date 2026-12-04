@@ -73,9 +73,9 @@ class TerminalRowOptimizationTest {
     fun `recalculateNonDefaultCells should correct count after bulk operations`() {
         val row = TerminalRow(80)
 
-        // Simulate external modification (e.g. array copy)
-        row.cells[0] = TerminalCell(char = 'E')
-        row.cells[1] = TerminalCell(char = 'F')
+        // Simulate external bulk modification bypassing set/setCell
+        row.codepoints[0] = 'E'.code
+        row.codepoints[1] = 'F'.code
 
         // Count is still 0 because we bypassed set/setCell
         assertEquals(0, row.nonDefaultCells)

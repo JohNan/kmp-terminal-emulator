@@ -907,3 +907,11 @@ val uiConfig = terminalUiConfig {
 - `TerminalCanvas` now caches measured glyph layouts in a shared bounded LRU `TerminalGlyphCache` (2,048 entries) and `TextStyle` variants in `TerminalStyleCache` (256 entries), eliminating per-batch `TextLayoutResult` duplication and per-frame `TextStyle.copy` / `TextDecoration` list allocations.
 - `TerminalRenderer` memoizes `"0".repeat(80)` cell metric measurement across recompositions.
 - `TerminalCanvas.kt` is decomposed into `TerminalGlyphCache.kt`, `BoxDrawingRenderer.kt` (adding vector Powerline `U+E0B0–U+E0B3` and Braille `U+2800–U+28FF` drawing), `KittyGraphicsRenderer.kt`, `TerminalBatchRenderer.kt`, and `TerminalPointerInput.kt` while keeping all public `com.johnan.terminal.ui` symbols (`TerminalCanvas`, `RenderBatch`, `RowRenderData`, `calculateBatches`, `resolveBatchColors`, `calculateVisibleRowRange`) source-compatible.
+
+---
+
+### Recipe 16: Compact SoA `TerminalRow` Storage & `promptMarksVersion` Caching (Track 2B)
+
+- `ScreenBuffer` now exposes `val promptMarksVersion: Long` alongside `scrollbackVersion` and `graphicsVersion`; `TerminalEmulator.createScreenState()` caches `promptMarks` by version so frames without OSC 133 updates reuse the existing list reference.
+- Internal `TerminalRow` storage uses Struct-of-Arrays (SoA) primitive `IntArray` buffers (`codepoints`, `fgRaw`, `bgRaw`, `attrs`) with lazy sparse side-tables for `underlineColor`, `kittyPlaceholderInfo`, and `hyperlinkUrl`, and `TerminalColor` adds `RAW_COLOR_DEFAULT` / `fromRawColorInt(raw)` for zero-allocation round-tripping in `ScreenBuffer.writeText`, `writeCodepoint`, `search`, and `TerminalEmulator.packViewportCells`.
+- `ScreenBuffer.getScrollback()` returns a lazily materialized, bounded snapshot `List<Array<TerminalCell>>` (256-row LRU cache) over immutable `TerminalRow` entries, maintaining full public API compatibility for callers reading `TerminalScreenState.scrollback`.

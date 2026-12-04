@@ -179,7 +179,8 @@ A secure, high-performance Android SSH & SFTP client with hardware-backed encryp
   - SGR Mouse Tracking (1006) and legacy xterm mouse tracking via `PointerMouseEvent` and `MouseButton` (`LEFT`, `MIDDLE`, `RIGHT`, `NONE`) with `encode(sgrMode)` supporting press, release, drag, wheel, and Shift/Alt/Ctrl modifiers.
   - Bracketed paste sanitization (`TerminalEmulator.formatPaste`) stripping embedded paste-terminator escape sequences, plus OSC 52 clipboard integration with configurable security policies (`ASK`, `ALWAYS_ALLOW`, `ALWAYS_DENY`).
   - Independent deep state cloning (`TerminalEmulator.copy()`) for headless sessions and speculative execution (e.g. Mosh).
-  - Soft-wrap row querying (`ScreenBuffer.isRowWrapped(row)`), preserved across scrollback and `packGridToBuffer` / `packViewportCells`.
+  - Soft-wrap row querying (`ScreenBuffer.isRowWrapped(row)`), preserved across compact Struct-of-Arrays (SoA) scrollback rows (`LazyScrollbackList`) and `packGridToBuffer` / `packViewportCells`.
+  - Version-gated `ScreenBuffer.promptMarksVersion` caching and zero-allocation primitive cell storage (`IntArray` codepoints, raw colors, packed attributes, and lazy sparse side-tables for underline colors, Kitty placeholders, and OSC 8 hyperlinks).
 - **OSC Dynamic Color Overrides & DCS Queries**:
   - **OSC 4 / 10 / 11 / 12 Color Queries & Overrides**: Dynamic query and override of foreground (`OSC 10`), background (`OSC 11`), cursor (`OSC 12`), and 256-color palette slots (`OSC 4 ; <idx>`) using X11 color specifications (`#RGB`, `#RRGGBB`, `#RRRRGGGGBBBB`, and `rgb:r/g/b`, `rgb:rr/gg/bb`, `rgb:rrrr/gggg/bbbb`), formatting 16-bit RGB query responses (`\e]10;rgb:rrrr/gggg/bbbb\e\`).
   - **OSC 104 / 110 / 111 / 112 Color Resets**: Restores original palette definitions dynamically for indexed colors (`OSC 104 [; <idx>]`), foreground (`OSC 110`), background (`OSC 111`), and cursor (`OSC 112`).
