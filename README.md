@@ -205,8 +205,8 @@ A secure, high-performance Android SSH & SFTP client with hardware-backed encryp
   - Soft keyboard modifier toggle integration (Ctrl, Alt, Shift states) and `suppressSoftKeyboardForMouse` focus-only routing so mouse clicks focus without popping up on-screen keyboards.
   - Desktop mouse ergonomics: `enableMouseDirectSelection`, `mouseWheelLinesPerStep` wheel forwarding, `Ctrl`+wheel zoom passthrough, right/middle-click parent bubbling when tracking is off, and dynamic URL hover cursor (`PointerIcon.Hand` over URLs, `PointerIcon.Text` over text).
   - Enhanced hardware keyboard handling: xterm modifier sequences (`computeXtermModifierParam`, `encodeModifiedArrowKey`, `encodeModifiedSpecialKey`) for Ctrl/Alt+Arrow, F1–F12, Home/End/Insert/Delete/PageUp/PageDown, `Ctrl+Space`/`Ctrl+2` (`NUL`), `Alt+A..Z`/`Alt+0..9`, `Shift+Tab` (`\e[Z`), and `Alt+Tab`.
-  - Monospace cell measurement with sub-pixel precision to eliminate column drift.
-  - Low-allocation batching render loop with LRU cache.
+  - Monospace cell measurement memoized across recompositions with sub-pixel precision to eliminate column drift.
+  - Modular low-allocation rendering pipeline (`TerminalGlyphCache`, `TerminalStyleCache`, `TerminalBatchRenderer`, `BoxDrawingRenderer`, `KittyGraphicsRenderer`, `TerminalPointerInput`) with crisp vector rendering for Box Drawing (`U+2500–U+257F`), Block Elements (`U+2580–U+259F`), Braille Patterns (`U+2800–U+28FF`), and Powerline glyphs (`U+E0B0–U+E0B3`).
   - Touch-scroll disambiguation (`touchScrollSendsWheelOnly`) to send mouse wheel events on mobile drag gestures in tmux and vim.
 - **Multiplatform Target Support**:
   - WebAssembly (`wasmJs`)

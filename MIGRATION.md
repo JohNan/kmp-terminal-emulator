@@ -899,3 +899,11 @@ val uiConfig = terminalUiConfig {
 - `ESC H` (`HTS`), `CSI g` (`TBC`), `CSI I` (`CHT`), and `CSI Z` (`CBT`) manage tab stops initialized from `TerminalConfig.tabStopInterval`.
 - `TerminalEmulator.formatPaste(text)` strips embedded `\u001B[201~` and `\u001B[200~` sequences when bracketed paste mode is active to prevent paste-escape injection.
 - `TuiSurface` adds `var cursorShape: CursorShape = CursorShape.BLOCK`, handles wide/surrogate glyphs in `drawText`, avoids double-inverting reverse-video cells in `blitScreenState`, and `TuiAnsiRenderer` emits `DECSCUSR`, SGR `39`/`49` for negative transparent colors, and incremental SGR diffs.
+
+---
+
+### Recipe 15: Modular `terminal-ui` Renderer, Shared Glyph LRU Cache & Vector Glyphs (Track 2A)
+
+- `TerminalCanvas` now caches measured glyph layouts in a shared bounded LRU `TerminalGlyphCache` (2,048 entries) and `TextStyle` variants in `TerminalStyleCache` (256 entries), eliminating per-batch `TextLayoutResult` duplication and per-frame `TextStyle.copy` / `TextDecoration` list allocations.
+- `TerminalRenderer` memoizes `"0".repeat(80)` cell metric measurement across recompositions.
+- `TerminalCanvas.kt` is decomposed into `TerminalGlyphCache.kt`, `BoxDrawingRenderer.kt` (adding vector Powerline `U+E0B0–U+E0B3` and Braille `U+2800–U+28FF` drawing), `KittyGraphicsRenderer.kt`, `TerminalBatchRenderer.kt`, and `TerminalPointerInput.kt` while keeping all public `com.johnan.terminal.ui` symbols (`TerminalCanvas`, `RenderBatch`, `RowRenderData`, `calculateBatches`, `resolveBatchColors`, `calculateVisibleRowRange`) source-compatible.
