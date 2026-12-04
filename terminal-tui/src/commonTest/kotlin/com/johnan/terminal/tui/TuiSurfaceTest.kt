@@ -9,6 +9,7 @@ import com.johnan.terminal.core.UnderlineStyle
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class TuiSurfaceTest {
@@ -392,5 +393,123 @@ class TuiSurfaceTest {
         val copy = TuiSurface(rows = 2, cols = 4)
         copy.copyFrom(surface)
         assertEquals(CursorShape.BEAM, copy.cursorShape)
+    }
+
+    @Test
+    fun testDrawTextGraphemeClustersAndExtractRowText() {
+        val surface = TuiSurface(rows = 6, cols = 12)
+
+        // Decomposed combining accent: "cafe\u0301"
+        surface.drawText(row = 0, col = 0, text = "cafe\u0301", fgRgb = 0xFFFFFF, bgRgb = 0x000000)
+        assertEquals('e'.code, surface.getCodepoint(0, 3))
+        assertEquals("\u0301", surface.getExtraCluster(0, 3))
+        assertEquals("e\u0301", surface.getGlyphString(0, 3))
+        assertEquals(" ", surface.getGlyphString(0, 4))
+        assertEquals("cafe\u0301        ", surface.extractRowText(0))
+
+        // ZWJ family emoji: 👨‍👩‍👧‍👦 (width 2)
+        val zwjEmoji = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
+        surface.drawText(row = 1, col = 0, text = "${zwjEmoji}X", fgRgb = 0xFFFFFF, bgRgb = 0x000000)
+        assertEquals(0x1F468, surface.getCodepoint(1, 0))
+        assertEquals("\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66", surface.getExtraCluster(1, 0))
+        assertEquals(zwjEmoji, surface.getGlyphString(1, 0))
+        assertEquals(0, surface.getCodepoint(1, 1))
+        assertNull(surface.getExtraCluster(1, 1))
+        assertEquals("", surface.getGlyphString(1, 1))
+        assertEquals("X", surface.getGlyphString(1, 2))
+        assertEquals("${zwjEmoji}X         ", surface.extractRowText(1))
+
+        // Skin-tone modifier: 👍🏽 (width 2)
+        val thumbsUpTone = "\uD83D\uDC4D\uD83C\uDFFD"
+        surface.drawText(row = 2, col = 0, text = thumbsUpTone, fgRgb = 0xFFFFFF, bgRgb = 0x000000)
+        assertEquals(0x1F44D, surface.getCodepoint(2, 0))
+        assertEquals("\uD83C\uDFFD", surface.getExtraCluster(2, 0))
+        assertEquals(thumbsUpTone, surface.getGlyphString(2, 0))
+        assertEquals(0, surface.getCodepoint(2, 1))
+
+        // VS16 width promotion: ⚠️ (width 2)
+        val warningEmoji = "\u26A0\uFE0F"
+        surface.drawText(row = 3, col = 0, text = warningEmoji, fgRgb = 0xFFFFFF, bgRgb = 0x000000)
+        assertEquals(0x26A0, surface.getCodepoint(3, 0))
+        assertEquals("\uFE0F", surface.getExtraCluster(3, 0))
+        assertEquals(warningEmoji, surface.getGlyphString(3, 0))
+        assertEquals(0, surface.getCodepoint(3, 1))
+
+        // Regional indicator flag: 🇸🇪 (width 2)
+        val flagEmoji = "\uD83C\uDDF8\uD83C\uDDEA"
+        surface.drawText(row = 4, col = 0, text = flagEmoji, fgRgb = 0xFFFFFF, bgRgb = 0x000000)
+        assertEquals(0x1F1F8, surface.getCodepoint(4, 0))
+        assertEquals("\uD83C\uDDEA", surface.getExtraCluster(4, 0))
+        assertEquals(flagEmoji, surface.getGlyphString(4, 0))
+        assertEquals(0, surface.getCodepoint(4, 1))
+        assertEquals("$flagEmoji          ", surface.extractRowText(4))
+
+        // maxWidth clipping must stop before splitting a wide cluster
+        surface.drawText(row = 5, col = 0, text = "A${zwjEmoji}B", fgRgb = 0xFFFFFF, bgRgb = 0x000000, maxWidth = 2)
+        assertEquals("A", surface.getGlyphString(5, 0))
+        assertEquals(" ", surface.getGlyphString(5, 1))
+        assertNull(surface.getExtraCluster(5, 1))
+        assertEquals("", surface.getGlyphString(-1, 0))
+        assertNull(surface.getExtraCluster(99, 99))
+    }
+
+    @Test
+    fun testBlitScreenStateAndCopyFromPreserveExtraCluster() {
+        val buffer = ScreenBuffer(initialRows = 2, initialCols = 10)
+        val flagEmoji = "\uD83C\uDDF8\uD83C\uDDEA"
+        buffer.writeText("cafe\u0301 $flagEmoji")
+
+        val state = TerminalScreenState.from(buffer)
+        val surface = TuiSurface(rows = 2, cols = 10)
+        surface.blitScreenState(
+            state = state,
+            destRow = 0,
+            destCol = 0,
+            height = 2,
+            width = 10,
+        )
+
+        assertEquals("\u0301", surface.getExtraCluster(0, 3))
+        assertEquals("e\u0301", surface.getGlyphString(0, 3))
+        assertEquals(0x1F1F8, surface.getCodepoint(0, 5))
+        assertEquals("\uD83C\uDDEA", surface.getExtraCluster(0, 5))
+        assertEquals(flagEmoji, surface.getGlyphString(0, 5))
+        assertEquals(0, surface.getCodepoint(0, 6))
+        assertNull(surface.getExtraCluster(0, 6))
+        assertEquals("", surface.getGlyphString(0, 6))
+
+        val copy = TuiSurface(rows = 2, cols = 10)
+        copy.copyFrom(surface)
+        assertEquals("\u0301", copy.getExtraCluster(0, 3))
+        assertEquals("e\u0301", copy.getGlyphString(0, 3))
+        assertEquals(flagEmoji, copy.getGlyphString(0, 5))
+
+        copy.clear()
+        assertNull(copy.getExtraCluster(0, 3))
+        assertEquals(" ", copy.getGlyphString(0, 3))
+    }
+
+    @Test
+    fun testDrawBoxWithWideAndClusterTitleClipsCleanly() {
+        val surface = TuiSurface(rows = 3, cols = 7)
+        val flagEmoji = "\uD83C\uDDF8\uD83C\uDDEA"
+        // width=7 -> maxTitleWidth=3; titleText=" A🇸🇪 " -> " "(1) + "A"(1) fit; 🇸🇪(2) clipped cleanly
+        surface.drawBox(
+            row = 0,
+            col = 0,
+            height = 3,
+            width = 7,
+            title = "A$flagEmoji",
+            borderFgRgb = 0xAAAAAA,
+            bgRgb = 0x111111,
+        )
+
+        assertEquals('╭', surface.getChar(0, 0))
+        assertEquals('─', surface.getChar(0, 1))
+        assertEquals(' ', surface.getChar(0, 2))
+        assertEquals('A', surface.getChar(0, 3))
+        assertEquals('─', surface.getChar(0, 4))
+        assertNull(surface.getExtraCluster(0, 4))
+        assertEquals('╮', surface.getChar(0, 6))
     }
 }

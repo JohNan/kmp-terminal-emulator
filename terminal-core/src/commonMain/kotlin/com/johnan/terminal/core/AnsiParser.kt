@@ -417,6 +417,7 @@ class AnsiParser(
                 terminalEmulator.cursorShapeOverridden = false
                 terminalEmulator.cursorBlinking = terminalEmulator.config.cursorBlinkingDefault
                 terminalEmulator.cursorBlinkingOverride = null
+                screenBuffer.setGraphemeClusteringEnabled(terminalEmulator.config.graphemeClusteringDefault)
                 screenBuffer.resetKittyKeyboardFlags()
                 terminalEmulator.resetAllDynamicColors()
                 state = State.NORMAL
@@ -785,6 +786,7 @@ class AnsiParser(
                     terminalEmulator.cursorShapeOverridden = false
                     terminalEmulator.cursorBlinking = terminalEmulator.config.cursorBlinkingDefault
                     terminalEmulator.cursorBlinkingOverride = null
+                    screenBuffer.setGraphemeClusteringEnabled(terminalEmulator.config.graphemeClusteringDefault)
                 } else if (paramBuffer.startsWith("?") && paramBuffer.endsWith("$")) {
                     val mode = parseParam(0, 0)
                     log("DECRQM") { "mode=$mode" }
@@ -803,6 +805,7 @@ class AnsiParser(
                         1006 -> if (terminalEmulator.sgrMouseModeEnabled) 1 else 2
                         2004 -> if (terminalEmulator.bracketedPasteModeEnabled) 1 else 2
                         2026 -> if (terminalEmulator.synchronizedOutputEnabled) 1 else 2
+                        2027 -> if (screenBuffer.graphemeClusteringEnabled) 1 else 2
                         else -> 0
                     }
                     terminalEmulator.sendResponse("\u001B[?$mode;${status}\$y")
@@ -1759,6 +1762,10 @@ class AnsiParser(
                         log("SynchronizedOutput", "Enabled (2026)")
                         terminalEmulator.synchronizedOutputEnabled = true
                     }
+                    2027 -> {
+                        log("GraphemeClustering", "Enabled (2027)")
+                        screenBuffer.setGraphemeClusteringEnabled(true)
+                    }
                     else -> log("UNKNOWN_DEC_SET") { "mode=$mode" }
                 }
             }
@@ -1830,6 +1837,10 @@ class AnsiParser(
                     2026 -> {
                         log("SynchronizedOutput", "Disabled (2026)")
                         terminalEmulator.synchronizedOutputEnabled = false
+                    }
+                    2027 -> {
+                        log("GraphemeClustering", "Disabled (2027)")
+                        screenBuffer.setGraphemeClusteringEnabled(false)
                     }
                     else -> log("UNKNOWN_DEC_RESET") { "mode=$mode" }
                 }

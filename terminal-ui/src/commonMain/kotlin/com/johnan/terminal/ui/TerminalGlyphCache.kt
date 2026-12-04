@@ -8,6 +8,12 @@ internal data class GlyphCacheKey(
     val styleFlags: Int,
 )
 
+internal data class ClusterGlyphKey(
+    val cluster: String,
+    val colorArgb: Int,
+    val styleFlags: Int,
+)
+
 internal object GlyphStyleFlags {
     const val BOLD = 1 shl 0
     const val ITALIC = 1 shl 1
@@ -31,9 +37,11 @@ internal object GlyphStyleFlags {
 
 internal class TerminalGlyphCache<T>(
     val maxEntries: Int = DEFAULT_CAPACITY,
+    val maxClusterEntries: Int = DEFAULT_CLUSTER_CAPACITY,
 ) {
     companion object {
         const val DEFAULT_CAPACITY = 2048
+        const val DEFAULT_CLUSTER_CAPACITY = 512
         private const val VALID_KEY_BIT = 1L shl 31
         private const val FAST_MASK = 2047
 
@@ -53,13 +61,22 @@ internal class TerminalGlyphCache<T>(
     private val fastValues = arrayOfNulls<Any?>(FAST_MASK + 1)
     private var mruKey: Long = 0L
     private var mruValue: T? = null
+    private var clusterMap: LinkedHashMap<ClusterGlyphKey, T>? = null
+    private var mruClusterText: String? = null
+    private var mruClusterColor: Int = 0
+    private var mruClusterStyle: Int = 0
+    private var mruClusterValue: T? = null
 
     init {
         require(maxEntries > 0)
+        require(maxClusterEntries > 0)
     }
 
     val size: Int
         get() = map.size
+
+    val clusterSize: Int
+        get() = clusterMap?.size ?: 0
 
     private fun fastSlot(packed: Long): Int =
         ((packed xor (packed ushr 32)).toInt() * 0x9E3779B9.toInt() ushr 21) and FAST_MASK
@@ -151,12 +168,85 @@ internal class TerminalGlyphCache<T>(
         create: () -> T,
     ): T = getOrPut(key.codepoint, key.colorArgb, key.styleFlags, create)
 
+    fun getCluster(
+        cluster: String,
+        colorArgb: Int,
+        styleFlags: Int,
+    ): T? {
+        if (mruClusterColor == colorArgb &&
+            mruClusterStyle == styleFlags &&
+            mruClusterText == cluster
+        ) {
+            return mruClusterValue
+        }
+        val clusters = clusterMap ?: return null
+        val key = ClusterGlyphKey(cluster, colorArgb, styleFlags)
+        val value = clusters.remove(key) ?: return null
+        clusters[key] = value
+        mruClusterText = cluster
+        mruClusterColor = colorArgb
+        mruClusterStyle = styleFlags
+        mruClusterValue = value
+        return value
+    }
+
+    fun putCluster(
+        cluster: String,
+        colorArgb: Int,
+        styleFlags: Int,
+        value: T,
+    ) {
+        val clusters = clusterMap ?: LinkedHashMap<ClusterGlyphKey, T>(16).also { clusterMap = it }
+        val key = ClusterGlyphKey(cluster, colorArgb, styleFlags)
+        if (clusters.containsKey(key)) {
+            clusters.remove(key)
+        } else {
+            while (clusters.size >= maxClusterEntries) {
+                val evictedKey = clusters.keys.first()
+                clusters.remove(evictedKey)
+                if (mruClusterColor == evictedKey.colorArgb &&
+                    mruClusterStyle == evictedKey.styleFlags &&
+                    mruClusterText == evictedKey.cluster
+                ) {
+                    mruClusterText = null
+                    mruClusterColor = 0
+                    mruClusterStyle = 0
+                    mruClusterValue = null
+                }
+            }
+        }
+        clusters[key] = value
+        mruClusterText = cluster
+        mruClusterColor = colorArgb
+        mruClusterStyle = styleFlags
+        mruClusterValue = value
+    }
+
+    inline fun getOrPutCluster(
+        cluster: String,
+        colorArgb: Int,
+        styleFlags: Int,
+        create: () -> T,
+    ): T {
+        val existing = getCluster(cluster, colorArgb, styleFlags)
+        if (existing != null) return existing
+        val created = create()
+        putCluster(cluster, colorArgb, styleFlags, created)
+        return created
+    }
+
     fun clear() {
         map.clear()
         fastKeys.fill(0L)
         fastValues.fill(null)
         mruKey = 0L
         mruValue = null
+        clusterMap?.clear()
+        clusterMap = null
+        mruClusterText = null
+        mruClusterColor = 0
+        mruClusterStyle = 0
+        mruClusterValue = null
     }
 }
 

@@ -19,6 +19,7 @@ This document provides explicit, recipe-driven before-and-after migration instru
 11. **`:terminal-ui` Protocol Visual Binding & Enhanced Keyboard Handling**: Added `showPromptMarks` to `TerminalRenderOptimizationConfig`, dynamic DECSCUSR cursor shape rendering (`CursorShape.BLOCK`, `UNDERLINE`, `BEAM`), OSC 10/11/12 dynamic canvas background and cursor color binding, and `kittyKeyboardFlags` parameter to `applyModifierToChar` and `handleHardwareKeyEvent`.
 12. **`:terminal-tui` Protocol Parity & Full C-ABI / Rust FFI Bindings**: Extended `:terminal-tui` with `UnderlineStyle` (SGR `4:x`), 24-bit underline RGB (SGR `58;2;r;g;b`), `OVERLINE` (SGR `53`), and `OSC 8` explicit hyperlinks in `TuiSurface` and `TuiAnsiRenderer`. Expanded native C-ABI exports and safe Rust crate (`kmp-terminal-rs`) to full protocol parity (`CursorShape`, `UnderlineStyle`, `drain_response`, `kitty_keyboard_flags`, `encode_key_event`, `working_directory`, `last_exit_code`, `is_command_running`, `extract_last_command_output`).
 13. **Desktop Mouse Ergonomics, Multi-Button Pointer Tracking & Enhanced Hardware Keyboard**: Added `PointerMouseEvent` and `MouseButton` (`LEFT`, `MIDDLE`, `RIGHT`, `NONE`) in `:terminal-core`, `TerminalSelectionLogic.findWordBounds` / `selectWord` / `selectLine`, `SelectionController.onSelectRange`, desktop mouse drag/double-click/triple-click selection, `Shift`+drag bypass during mouse tracking, wheel forwarding with `Ctrl`+wheel zoom passthrough, URL hover `PointerIcon.Hand`/`Text`, `TerminalGestureConfig` desktop options (`enableMouseDirectSelection`, `suppressSoftKeyboardForMouse`, `mouseWheelLinesPerStep`), `TerminalInputCapture` focus-only routing (`focusOnlySignal`, `suppressSoftKeyboardForMouse`, `kittyKeyboardFlags`), and xterm-modified hardware keyboard dispatch (`computeXtermModifierParam`, `encodeModifiedArrowKey`, `encodeModifiedSpecialKey`).
+14. **Unicode Grapheme Cluster Support & DEC Mode 2027**: Added UAX #29 grapheme cluster segmentation and width calculation in `UnicodeWidth` (`forEachGraphemeCluster`, `clusterWidth`), `TerminalConfig.graphemeClusteringDefault`, `TerminalCell.extraCluster` / `glyphString()`, DEC Mode 2027 (`\e[?2027h`/`\e[?2027l` + DECRQM) tracked via `ScreenBuffer.graphemeClusteringEnabled` / `TerminalEmulator.graphemeClusteringEnabled` / `TerminalScreenState.graphemeClusteringEnabled`, cluster-aware `TerminalGlyphCache` LRU & `TerminalBatchRenderer` in `:terminal-ui`, and full grapheme cluster storage/rendering in `TuiSurface` (`extraCluster`, `getExtraCluster`, `getGlyphString`) and `TuiAnsiRenderer`.
 
 ---
 
@@ -915,3 +916,67 @@ val uiConfig = terminalUiConfig {
 - `ScreenBuffer` now exposes `val promptMarksVersion: Long` alongside `scrollbackVersion` and `graphicsVersion`; `TerminalEmulator.createScreenState()` caches `promptMarks` by version so frames without OSC 133 updates reuse the existing list reference.
 - Internal `TerminalRow` storage uses Struct-of-Arrays (SoA) primitive `IntArray` buffers (`codepoints`, `fgRaw`, `bgRaw`, `attrs`) with lazy sparse side-tables for `underlineColor`, `kittyPlaceholderInfo`, and `hyperlinkUrl`, and `TerminalColor` adds `RAW_COLOR_DEFAULT` / `fromRawColorInt(raw)` for zero-allocation round-tripping in `ScreenBuffer.writeText`, `writeCodepoint`, `search`, and `TerminalEmulator.packViewportCells`.
 - `ScreenBuffer.getScrollback()` returns a lazily materialized, bounded snapshot `List<Array<TerminalCell>>` (256-row LRU cache) over immutable `TerminalRow` entries, maintaining full public API compatibility for callers reading `TerminalScreenState.scrollback`.
+
+---
+
+### Recipe 17: Unicode Grapheme Clusters & DEC Mode 2027
+
+#### 1. Configuration, Cell Model & `UnicodeWidth` Segmentation
+
+##### Before
+```kotlin
+// Single-codepoint cells only; combining marks, ZWJ emoji, VS16, and flags could split across cells
+val config = terminalConfig {
+    initialRows = 24
+    initialCols = 80
+}
+val cp = cell.codepoint
+val ch = cell.char
+```
+
+##### After
+```kotlin
+import com.johnan.terminal.core.TerminalCell
+import com.johnan.terminal.core.UnicodeWidth
+import com.johnan.terminal.core.terminalConfig
+
+val config = terminalConfig {
+    initialRows = 24
+    initialCols = 80
+    graphemeClusteringDefault = true // Default: true; set false for legacy single-codepoint cells
+}
+
+// Inspect full cluster text (base codepoint + extraCluster combining/ZWJ/modifier/VS tail)
+val extra: String? = cell.extraCluster
+val glyph: String = cell.glyphString()
+
+// Segment and measure UAX #29 clusters (combining marks, ZWJ, skin tones, VS15/VS16, flags, tags)
+val width = UnicodeWidth.clusterWidth("cafe\u0301") // 4
+UnicodeWidth.forEachGraphemeCluster("\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67") { cp, tail, w ->
+    // cp = 0x1F468, tail = "\u200D\uD83D\uDC69\u200D\uD83D\uDC67", w = 2
+    true
+}
+```
+
+#### 2. DEC Mode 2027 Runtime Control & `:terminal-tui` Clusters
+
+##### Before
+```kotlin
+// TuiSurface.drawText advanced codepoint-by-codepoint and dropped zero-width combining/ZWJ tails
+surface.drawText(0, 0, "cafe\u0301", fgRgb = 0xFFFFFF, bgRgb = 0x000000)
+val ch = surface.getChar(0, 3) // 'e' without '\u0301'
+```
+
+##### After
+```kotlin
+// Toggle grapheme clustering at runtime via DEC Mode 2027 (and query via \u001B[?2027$p)
+emulator.processOutputSync("\u001B[?2027h")
+val enabled = emulator.graphemeClusteringEnabled // mirrors screenState.value.graphemeClusteringEnabled
+
+// TuiSurface & TuiAnsiRenderer preserve full grapheme clusters across drawText, drawBox, blitScreenState & render
+surface.drawText(0, 0, "cafe\u0301 \uD83C\uDDF8\uD83C\uDDEA", fgRgb = 0xFFFFFF, bgRgb = 0x000000)
+val cluster = surface.getGlyphString(0, 3)     // "e\u0301"
+val tail = surface.getExtraCluster(0, 3)       // "\u0301"
+val rowText = surface.extractRowText(0)        // Reconstructs clusters and omits wide spacer cells
+val ansi = TuiAnsiRenderer().render(surface)   // Emits base codepoint + extraCluster on change
+```

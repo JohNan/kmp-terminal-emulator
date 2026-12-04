@@ -40,6 +40,7 @@ data class RenderBatch(
     val italic: Boolean = false,
     val dim: Boolean = false,
     val blink: Boolean = false,
+    val clusterGlyphs: Map<Int, String>? = null,
 ) {
     var textLayoutResult: TextLayoutResult? = null
     var charLayoutResults: Array<TextLayoutResult?>? = null
@@ -74,7 +75,7 @@ internal fun calculateAnsiColors(
 }
 
 private fun isBlankCell(cell: TerminalCell): Boolean =
-    cell.isWideSpacer || cell.codepoint == 32 || cell.codepoint == 0
+    cell.isWideSpacer || (cell.extraCluster == null && (cell.codepoint == 32 || cell.codepoint == 0))
 
 private fun appendCellGlyph(
     sb: StringBuilder,
@@ -144,6 +145,12 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
             // Path A: Content Start - optimized loop for content-heavy batches
             sb.setLength(0)
             appendCellGlyph(sb, cell)
+            var clusterMap: HashMap<Int, String>? = null
+            if (!cell.isWideSpacer && cell.codepoint != KITTY_PLACEHOLDER_CODEPOINT && cell.extraCluster != null) {
+                clusterMap = HashMap<Int, String>(4).apply {
+                    this[0] = cell.glyphString()
+                }
+            }
 
             while (k < rowSize) {
                 val nextCell = row[k]
@@ -151,6 +158,13 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
                     break
                 }
                 appendCellGlyph(sb, nextCell)
+                if (!nextCell.isWideSpacer &&
+                    nextCell.codepoint != KITTY_PLACEHOLDER_CODEPOINT &&
+                    nextCell.extraCluster != null
+                ) {
+                    (clusterMap ?: HashMap<Int, String>(4).also { clusterMap = it })[k - startCol] =
+                        nextCell.glyphString()
+                }
                 k++
             }
 
@@ -172,6 +186,7 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
                     italic = currentItalic,
                     dim = currentDim,
                     blink = currentBlink,
+                    clusterGlyphs = clusterMap,
                 )
             )
         } else {
@@ -204,6 +219,7 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
                     remaining -= chunk
                 }
 
+                var clusterMap: HashMap<Int, String>? = null
                 // Continue building from k
                 while (k < rowSize) {
                     val nextCell = row[k]
@@ -211,6 +227,13 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
                         break
                     }
                     appendCellGlyph(sb, nextCell)
+                    if (!nextCell.isWideSpacer &&
+                        nextCell.codepoint != KITTY_PLACEHOLDER_CODEPOINT &&
+                        nextCell.extraCluster != null
+                    ) {
+                        (clusterMap ?: HashMap<Int, String>(4).also { clusterMap = it })[k - startCol] =
+                            nextCell.glyphString()
+                    }
                     k++
                 }
 
@@ -232,6 +255,7 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
                         italic = currentItalic,
                         dim = currentDim,
                         blink = currentBlink,
+                        clusterGlyphs = clusterMap,
                     )
                 )
             } else {
@@ -535,58 +559,76 @@ internal fun DrawScope.drawBatchGlyphs(
         }
         val charX = x + colIdx * cellWidth
 
-        when {
-            codepoint in 0x2500..0x257F -> {
-                drawBoxDrawing(
-                    c = c,
-                    x = charX,
-                    y = y,
-                    cellWidth = cellWidth,
-                    cellHeight = cellHeight,
-                    color = textColor,
-                    strokeWidthLight = strokeWidthLight,
-                    strokeWidthHeavy = strokeWidthHeavy,
+        val clusterText = if (codepoint == KITTY_PLACEHOLDER_CODEPOINT) null else batch.clusterGlyphs?.get(colIdx)
+        if (clusterText != null) {
+            val clusterLayout = glyphCache.getOrPutCluster(
+                cluster = clusterText,
+                colorArgb = colorArgb,
+                styleFlags = styleFlags,
+            ) {
+                textMeasurer.measure(
+                    text = clusterText,
+                    style = textStyle,
                 )
             }
-            codepoint in 0x2580..0x259F -> {
-                drawBlockElement(c, charX, y, cellWidth, cellHeight, textColor)
-            }
-            codepoint in 0x2800..0x28FF -> {
-                drawBraillePattern(c, charX, y, cellWidth, cellHeight, textColor)
-            }
-            codepoint in 0xE0B0..0xE0B3 -> {
-                drawPowerlineGlyph(
-                    c = c,
-                    x = charX,
-                    y = y,
-                    cellWidth = cellWidth,
-                    cellHeight = cellHeight,
-                    color = textColor,
-                    strokeWidth = strokeWidthLight,
-                    path = reusablePath,
-                )
-            }
-            codepoint == KITTY_PLACEHOLDER_CODEPOINT -> Unit
-            codepoint != 32 -> {
-                val charLayout = glyphCache.getOrPut(
-                    codepoint = codepoint,
-                    colorArgb = colorArgb,
-                    styleFlags = styleFlags,
-                ) {
-                    val glyphText = if (hasLow) {
-                        batch.text.substring(charIdx, charIdx + 2)
-                    } else {
-                        c.toString()
-                    }
-                    textMeasurer.measure(
-                        text = glyphText,
-                        style = textStyle,
+            drawText(
+                textLayoutResult = clusterLayout,
+                topLeft = Offset(charX, y),
+            )
+        } else {
+            when {
+                codepoint in 0x2500..0x257F -> {
+                    drawBoxDrawing(
+                        c = c,
+                        x = charX,
+                        y = y,
+                        cellWidth = cellWidth,
+                        cellHeight = cellHeight,
+                        color = textColor,
+                        strokeWidthLight = strokeWidthLight,
+                        strokeWidthHeavy = strokeWidthHeavy,
                     )
                 }
-                drawText(
-                    textLayoutResult = charLayout,
-                    topLeft = Offset(charX, y),
-                )
+                codepoint in 0x2580..0x259F -> {
+                    drawBlockElement(c, charX, y, cellWidth, cellHeight, textColor)
+                }
+                codepoint in 0x2800..0x28FF -> {
+                    drawBraillePattern(c, charX, y, cellWidth, cellHeight, textColor)
+                }
+                codepoint in 0xE0B0..0xE0B3 -> {
+                    drawPowerlineGlyph(
+                        c = c,
+                        x = charX,
+                        y = y,
+                        cellWidth = cellWidth,
+                        cellHeight = cellHeight,
+                        color = textColor,
+                        strokeWidth = strokeWidthLight,
+                        path = reusablePath,
+                    )
+                }
+                codepoint == KITTY_PLACEHOLDER_CODEPOINT -> Unit
+                codepoint != 32 -> {
+                    val charLayout = glyphCache.getOrPut(
+                        codepoint = codepoint,
+                        colorArgb = colorArgb,
+                        styleFlags = styleFlags,
+                    ) {
+                        val glyphText = if (hasLow) {
+                            batch.text.substring(charIdx, charIdx + 2)
+                        } else {
+                            c.toString()
+                        }
+                        textMeasurer.measure(
+                            text = glyphText,
+                            style = textStyle,
+                        )
+                    }
+                    drawText(
+                        textLayoutResult = charLayout,
+                        topLeft = Offset(charX, y),
+                    )
+                }
             }
         }
         charIdx += if (hasLow) 2 else 1

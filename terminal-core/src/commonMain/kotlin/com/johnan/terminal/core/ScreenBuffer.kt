@@ -10,6 +10,7 @@ class ScreenBuffer(
     private val maxImageMemoryBytes: Int = 32 * 1024 * 1024,
     private val autoWrapDefault: Boolean = true,
     private val tabStopInterval: Int = 8,
+    private val graphemeClusteringDefault: Boolean = true,
 ) {
     var rows: Int = initialRows
         private set
@@ -53,8 +54,31 @@ class ScreenBuffer(
 
     var autoWrapMode: Boolean = autoWrapDefault
         private set
+    var graphemeClusteringEnabled: Boolean = graphemeClusteringDefault
+        private set
     private var pendingWrap: Boolean = false
     private var tabStops: BooleanArray = createDefaultTabStops(initialCols, tabStopInterval)
+
+    private var lastClusterRow: Int = -1
+    private var lastClusterCol: Int = -1
+    private var lastSignificantCodepoint: Int = 0
+    private var lastClusterState: Int = CLUSTER_NONE
+    private var lastClusterCanAcceptSkinTone: Boolean = false
+
+    fun setGraphemeClusteringEnabled(enabled: Boolean) {
+        graphemeClusteringEnabled = enabled
+        if (!enabled) {
+            resetGraphemeState()
+        }
+    }
+
+    private fun resetGraphemeState() {
+        lastClusterRow = -1
+        lastClusterCol = -1
+        lastSignificantCodepoint = 0
+        lastClusterState = CLUSTER_NONE
+        lastClusterCanAcceptSkinTone = false
+    }
 
     private var currentForeground: TerminalColor = TerminalColor.Default
     private var currentBackground: TerminalColor = TerminalColor.Default
@@ -104,6 +128,7 @@ class ScreenBuffer(
             maxImageMemoryBytes,
             autoWrapDefault,
             tabStopInterval,
+            graphemeClusteringDefault,
         )
         clone.primaryBuffer = Array(primaryBuffer.size) { primaryBuffer[it].copy() }
         clone.alternateBuffer = Array(alternateBuffer.size) { alternateBuffer[it].copy() }
@@ -119,7 +144,13 @@ class ScreenBuffer(
         clone.cursorCol = cursorCol
         clone.cursorVisible = cursorVisible
         clone.autoWrapMode = autoWrapMode
+        clone.graphemeClusteringEnabled = graphemeClusteringEnabled
         clone.pendingWrap = pendingWrap
+        clone.lastClusterRow = lastClusterRow
+        clone.lastClusterCol = lastClusterCol
+        clone.lastSignificantCodepoint = lastSignificantCodepoint
+        clone.lastClusterState = lastClusterState
+        clone.lastClusterCanAcceptSkinTone = lastClusterCanAcceptSkinTone
         clone.tabStops = tabStops.copyOf()
         clone.currentForeground = currentForeground
         clone.currentBackground = currentBackground
@@ -349,10 +380,17 @@ class ScreenBuffer(
         val w = UnicodeWidth.wcwidth(codepoint)
         if (w <= 0) {
             val diagIdx = KittyUnicodePlaceholders.diacriticToIndex(codepoint)
-            if (diagIdx >= 0 && cursorRow in 0 until rows) {
-                val targetCol = if (pendingWrap) cursorCol else cursorCol - 1
-                if (targetCol in 0 until cols) {
-                    val targetRow = buffer[cursorRow]
+            if (diagIdx >= 0) {
+                val targetRowIdx = if (lastClusterRow in 0 until rows) lastClusterRow else cursorRow
+                val targetCol = if (lastClusterRow in 0 until rows && lastClusterCol in 0 until cols) {
+                    lastClusterCol
+                } else if (pendingWrap) {
+                    cursorCol
+                } else {
+                    cursorCol - 1
+                }
+                if (targetRowIdx in 0 until rows && targetCol in 0 until cols) {
+                    val targetRow = buffer[targetRowIdx]
                     if (targetRow.codepoints[targetCol] == KITTY_PLACEHOLDER_CODEPOINT) {
                         val prevInfo = targetRow.getKittyPlaceholderInfo(targetCol)
                         if (KittyUnicodePlaceholders.getDiacriticCount(prevInfo) < 3) {
@@ -362,10 +400,100 @@ class ScreenBuffer(
                             )
                             targetRow.incrementVersion()
                         }
+                        return
+                    }
+                }
+            }
+
+            if (codepoint == 0 || codepoint < 0x20 || codepoint in 0x7F..0x9F) {
+                return
+            }
+            if (lastClusterRow !in 0 until rows || lastClusterCol !in 0 until cols) {
+                return
+            }
+
+            val targetRow = buffer[lastClusterRow]
+            if (targetRow.codepoints[lastClusterCol] == KITTY_PLACEHOLDER_CODEPOINT) {
+                return
+            }
+            when (codepoint) {
+                UnicodeWidth.VS16 -> {
+                    if (targetRow.appendExtraCodepoint(lastClusterCol, codepoint)) {
+                        targetRow.incrementVersion()
+                    }
+                    val baseCp = targetRow.codepoints[lastClusterCol]
+                    if (graphemeClusteringEnabled &&
+                        targetRow.widthAt(lastClusterCol) == 1 &&
+                        UnicodeWidth.canPromoteWithVs16(baseCp)
+                    ) {
+                        promoteLastClusterToWide()
+                    }
+                    if (UnicodeWidth.isExtendedPictographic(baseCp)) {
+                        lastClusterState = CLUSTER_EXT_PICTOGRAPHIC
+                    }
+                }
+                UnicodeWidth.VS15 -> {
+                    val hadNoExtra = targetRow.getExtraCluster(lastClusterCol) == null
+                    if (targetRow.appendExtraCodepoint(lastClusterCol, codepoint)) {
+                        targetRow.incrementVersion()
+                    }
+                    val baseCp = targetRow.codepoints[lastClusterCol]
+                    if (hadNoExtra &&
+                        graphemeClusteringEnabled &&
+                        targetRow.widthAt(lastClusterCol) == 2 &&
+                        UnicodeWidth.canDemoteWithVs15(baseCp)
+                    ) {
+                        demoteLastClusterToNarrow()
+                    }
+                }
+                UnicodeWidth.ZWJ -> {
+                    if (targetRow.appendExtraCodepoint(lastClusterCol, codepoint)) {
+                        targetRow.incrementVersion()
+                    }
+                    if (graphemeClusteringEnabled && lastClusterState == CLUSTER_EXT_PICTOGRAPHIC) {
+                        lastClusterState = CLUSTER_EXT_PICTOGRAPHIC_ZWJ
+                    }
+                }
+                else -> {
+                    if (targetRow.appendExtraCodepoint(lastClusterCol, codepoint)) {
+                        targetRow.incrementVersion()
                     }
                 }
             }
             return
+        }
+
+        if (graphemeClusteringEnabled && lastClusterRow in 0 until rows && lastClusterCol in 0 until cols) {
+            val clusterRow = buffer[lastClusterRow]
+            if (lastClusterState == CLUSTER_EXT_PICTOGRAPHIC_ZWJ && UnicodeWidth.isExtendedPictographic(codepoint)) {
+                if (clusterRow.appendExtraCodepoint(lastClusterCol, codepoint)) {
+                    clusterRow.incrementVersion()
+                }
+                if (clusterRow.widthAt(lastClusterCol) == 1) {
+                    promoteLastClusterToWide()
+                }
+                lastSignificantCodepoint = codepoint
+                lastClusterState = CLUSTER_EXT_PICTOGRAPHIC
+                lastClusterCanAcceptSkinTone = UnicodeWidth.isEmojiModifierBase(codepoint)
+                return
+            }
+            if (UnicodeWidth.isEmojiModifier(codepoint) && lastClusterCanAcceptSkinTone) {
+                if (clusterRow.appendExtraCodepoint(lastClusterCol, codepoint)) {
+                    clusterRow.incrementVersion()
+                }
+                if (clusterRow.widthAt(lastClusterCol) == 1) {
+                    promoteLastClusterToWide()
+                }
+                lastClusterCanAcceptSkinTone = false
+                return
+            }
+            if (lastClusterState == CLUSTER_REGIONAL_INDICATOR_ODD && UnicodeWidth.isRegionalIndicator(codepoint)) {
+                if (clusterRow.appendExtraCodepoint(lastClusterCol, codepoint)) {
+                    clusterRow.incrementVersion()
+                }
+                lastClusterState = CLUSTER_NORMAL
+                return
+            }
         }
 
         if (pendingWrap) {
@@ -388,6 +516,7 @@ class ScreenBuffer(
                     row.incrementVersion()
                 }
                 row.isWrapped = true
+                row.wrappedForWideChar = true
                 cursorCol = 0
                 cursorRow++
                 if (cursorRow > scrollBottom) {
@@ -402,10 +531,11 @@ class ScreenBuffer(
         }
 
         if (cursorRow in 0 until rows && cursorCol in 0 until cols) {
+            val writtenCol = cursorCol
             val row = buffer[cursorRow]
-            cleanPairedHalf(row, cursorCol)
-            if (w == 2 && cursorCol + 1 < cols) {
-                cleanPairedHalf(row, cursorCol + 1)
+            cleanPairedHalf(row, writtenCol)
+            if (w == 2 && writtenCol + 1 < cols) {
+                cleanPairedHalf(row, writtenCol + 1)
             }
 
             val fgRawColor = TerminalColor.toRawColorInt(currentForeground)
@@ -426,7 +556,7 @@ class ScreenBuffer(
                 underlineStyle = currentUnderlineStyle,
             )
             var changed = row.setPrimitiveCell(
-                index = cursorCol,
+                index = writtenCol,
                 codepoint = codepoint,
                 fgRawColor = fgRawColor,
                 bgRawColor = bgRawColor,
@@ -435,7 +565,7 @@ class ScreenBuffer(
                 hyperlinkUrl = currentHyperlinkUrl,
             )
 
-            if (w == 2 && cursorCol + 1 < cols) {
+            if (w == 2 && writtenCol + 1 < cols) {
                 val spacerAttrs = TerminalRow.packAttrs(
                     bold = currentBold,
                     italic = currentItalic,
@@ -451,7 +581,7 @@ class ScreenBuffer(
                     underlineStyle = currentUnderlineStyle,
                 )
                 if (row.setPrimitiveCell(
-                        index = cursorCol + 1,
+                        index = writtenCol + 1,
                         codepoint = ' '.code,
                         fgRawColor = fgRawColor,
                         bgRawColor = bgRawColor,
@@ -467,6 +597,16 @@ class ScreenBuffer(
             if (changed) {
                 row.incrementVersion()
             }
+
+            lastClusterRow = cursorRow
+            lastClusterCol = writtenCol
+            lastSignificantCodepoint = codepoint
+            lastClusterCanAcceptSkinTone = UnicodeWidth.isEmojiModifierBase(codepoint)
+            lastClusterState = when {
+                UnicodeWidth.isRegionalIndicator(codepoint) -> CLUSTER_REGIONAL_INDICATOR_ODD
+                UnicodeWidth.isExtendedPictographic(codepoint) -> CLUSTER_EXT_PICTOGRAPHIC
+                else -> CLUSTER_NORMAL
+            }
         }
 
         cursorCol += w
@@ -479,6 +619,133 @@ class ScreenBuffer(
                 cursorCol = cols - 1
             }
         }
+    }
+
+    private fun promoteLastClusterToWide() {
+        val rowIdx = lastClusterRow
+        val colIdx = lastClusterCol
+        if (rowIdx !in 0 until rows || colIdx !in 0 until cols) return
+
+        if (colIdx + 1 < cols) {
+            val row = buffer[rowIdx]
+            cleanPairedHalf(row, colIdx + 1)
+            row.setWidthFlag(colIdx, wide = true)
+
+            val fg = row.fgRaw[colIdx]
+            val bg = row.bgRaw[colIdx]
+            val baseAttrs = row.attrs[colIdx]
+            val spacerAttrs = (baseAttrs and TerminalRow.ATTR_WIDE_CHAR.inv()) or TerminalRow.ATTR_WIDE_SPACER
+            val uc = row.underlineColors?.get(colIdx) ?: TerminalColor.RAW_COLOR_DEFAULT
+            val hl = row.hyperlinks?.get(colIdx)
+            row.setPrimitiveCell(
+                index = colIdx + 1,
+                codepoint = ' '.code,
+                fgRawColor = fg,
+                bgRawColor = bg,
+                packedAttrs = spacerAttrs,
+                underlineColorRaw = uc,
+                hyperlinkUrl = hl,
+                extraCluster = null,
+            )
+            row.incrementVersion()
+
+            cursorRow = rowIdx
+            if (colIdx + 2 >= cols) {
+                cursorCol = cols - 1
+                pendingWrap = autoWrapMode
+            } else {
+                cursorCol = colIdx + 2
+                pendingWrap = false
+            }
+        } else if (cols >= 2) {
+            if (!autoWrapMode) return
+            val oldRow = buffer[rowIdx]
+            val cp = oldRow.codepoints[colIdx]
+            val fg = oldRow.fgRaw[colIdx]
+            val bg = oldRow.bgRaw[colIdx]
+            val baseAttrs = (oldRow.attrs[colIdx] and TerminalRow.ATTR_WIDE_SPACER.inv()) or TerminalRow.ATTR_WIDE_CHAR
+            val uc = oldRow.underlineColors?.get(colIdx) ?: TerminalColor.RAW_COLOR_DEFAULT
+            val kitty = oldRow.getKittyPlaceholderInfo(colIdx)
+            val hl = oldRow.hyperlinks?.get(colIdx)
+            val extra = oldRow.getExtraCluster(colIdx)
+
+            val savedSigCp = lastSignificantCodepoint
+            val savedState = lastClusterState
+            val savedSkinTone = lastClusterCanAcceptSkinTone
+
+            if (oldRow.clearCells(colIdx, colIdx + 1)) {
+                oldRow.incrementVersion()
+            }
+            oldRow.isWrapped = true
+            oldRow.wrappedForWideChar = true
+
+            var newRowIdx = rowIdx + 1
+            if (newRowIdx > scrollBottom) {
+                scrollUp()
+                newRowIdx = scrollBottom
+            } else if (newRowIdx >= rows) {
+                newRowIdx = rows - 1
+            }
+
+            val newRow = buffer[newRowIdx]
+            cleanPairedHalf(newRow, 0)
+            cleanPairedHalf(newRow, 1)
+            newRow.setPrimitiveCell(
+                index = 0,
+                codepoint = cp,
+                fgRawColor = fg,
+                bgRawColor = bg,
+                packedAttrs = baseAttrs,
+                underlineColorRaw = uc,
+                kittyInfo = kitty,
+                hyperlinkUrl = hl,
+                extraCluster = extra,
+            )
+            val spacerAttrs = (baseAttrs and TerminalRow.ATTR_WIDE_CHAR.inv()) or TerminalRow.ATTR_WIDE_SPACER
+            newRow.setPrimitiveCell(
+                index = 1,
+                codepoint = ' '.code,
+                fgRawColor = fg,
+                bgRawColor = bg,
+                packedAttrs = spacerAttrs,
+                underlineColorRaw = uc,
+                hyperlinkUrl = hl,
+                extraCluster = null,
+            )
+            newRow.incrementVersion()
+
+            lastClusterRow = newRowIdx
+            lastClusterCol = 0
+            lastSignificantCodepoint = savedSigCp
+            lastClusterState = savedState
+            lastClusterCanAcceptSkinTone = savedSkinTone
+
+            cursorRow = newRowIdx
+            if (cols == 2) {
+                cursorCol = 1
+                pendingWrap = true
+            } else {
+                cursorCol = 2
+                pendingWrap = false
+            }
+        }
+    }
+
+    private fun demoteLastClusterToNarrow() {
+        val rowIdx = lastClusterRow
+        val colIdx = lastClusterCol
+        if (rowIdx !in 0 until rows || colIdx !in 0 until cols) return
+
+        val row = buffer[rowIdx]
+        row.setWidthFlag(colIdx, wide = false)
+        if (colIdx + 1 < cols && row.isWideSpacerAt(colIdx + 1)) {
+            row.clearCells(colIdx + 1, colIdx + 2)
+        }
+        row.incrementVersion()
+
+        cursorRow = rowIdx
+        cursorCol = (colIdx + 1).coerceAtMost(cols - 1)
+        pendingWrap = false
     }
 
     /**
@@ -495,16 +762,16 @@ class ScreenBuffer(
         val len = text.length
         if (len == 0) return
 
-        var hasWideOrSurrogate = false
+        var needsGraphemeOrWidePath = false
         for (k in 0 until len) {
-            val c = text[k]
-            if (c.code >= 0x1100 || c.isSurrogate()) {
-                hasWideOrSurrogate = true
+            val code = text[k].code
+            if (code < 0x20 || code >= 0x7F) {
+                needsGraphemeOrWidePath = true
                 break
             }
         }
 
-        if (hasWideOrSurrogate) {
+        if (needsGraphemeOrWidePath) {
             var idx = 0
             while (idx < len) {
                 val c = text[idx]
@@ -522,6 +789,8 @@ class ScreenBuffer(
             return
         }
 
+        var lastWrittenRow = -1
+        var lastWrittenCol = -1
         var i = 0
         while (i < len) {
             if (pendingWrap) {
@@ -589,6 +858,11 @@ class ScreenBuffer(
                 currentRow.incrementVersion()
             }
 
+            if (count > 0) {
+                lastWrittenRow = cursorRow
+                lastWrittenCol = cursorCol + count - 1
+            }
+
             cursorCol += count
             i += count
 
@@ -601,6 +875,14 @@ class ScreenBuffer(
                 }
             }
         }
+
+        if (lastWrittenRow in 0 until rows && lastWrittenCol in 0 until cols) {
+            lastClusterRow = lastWrittenRow
+            lastClusterCol = lastWrittenCol
+            lastSignificantCodepoint = text[len - 1].code
+            lastClusterState = CLUSTER_NORMAL
+            lastClusterCanAcceptSkinTone = false
+        }
     }
 
     /**
@@ -612,6 +894,7 @@ class ScreenBuffer(
         originMode: Boolean = false,
     ) {
         pendingWrap = false
+        resetGraphemeState()
         val finalRow =
             if (originMode) {
                 (scrollTop + row).coerceIn(scrollTop, scrollBottom)
@@ -627,17 +910,20 @@ class ScreenBuffer(
         deltaCol: Int,
     ) {
         pendingWrap = false
+        resetGraphemeState()
         cursorRow = (cursorRow + deltaRow).coerceIn(0, rows - 1)
         cursorCol = (cursorCol + deltaCol).coerceIn(0, cols - 1)
     }
 
     fun carriageReturn() {
         pendingWrap = false
+        resetGraphemeState()
         cursorCol = 0
     }
 
     fun lineFeed() {
         pendingWrap = false
+        resetGraphemeState()
         cursorRow++
         if (cursorRow >= scrollTop && cursorRow > scrollBottom) {
             scrollUp()
@@ -649,6 +935,7 @@ class ScreenBuffer(
 
     fun cursorUp(count: Int = 1) {
         pendingWrap = false
+        resetGraphemeState()
         val newRow = cursorRow - count
         if (cursorRow >= scrollTop && newRow < scrollTop) {
             scrollDown()
@@ -660,20 +947,24 @@ class ScreenBuffer(
 
     fun cursorDown(count: Int = 1) {
         pendingWrap = false
+        resetGraphemeState()
         cursorRow = (cursorRow + count).coerceAtMost(rows - 1)
     }
 
     fun cursorForward(count: Int = 1) {
         pendingWrap = false
+        resetGraphemeState()
         cursorCol = (cursorCol + count).coerceAtMost(cols - 1)
     }
 
     fun cursorBackward(count: Int = 1) {
         pendingWrap = false
+        resetGraphemeState()
         cursorCol = (cursorCol - count).coerceAtLeast(0)
     }
 
     fun clearScrollback() {
+        resetGraphemeState()
         if (scrollback.isEmpty()) return
         val removed = scrollback.size
         scrollback.clear()
@@ -707,6 +998,7 @@ class ScreenBuffer(
 
     fun clearScreen() {
         pendingWrap = false
+        resetGraphemeState()
         val activePlacements = if (isAlternateScreen) alternatePlacements else primaryPlacements
         if (activePlacements.removeAll { !it.isVirtual }) {
             graphicsVersion++
@@ -721,6 +1013,7 @@ class ScreenBuffer(
 
     fun clearToEndOfScreen() {
         pendingWrap = false
+        resetGraphemeState()
         val currentRow = buffer[cursorRow]
         cleanPairedHalf(currentRow, cursorCol)
         if (currentRow.clearCells(cursorCol, cols)) {
@@ -737,6 +1030,7 @@ class ScreenBuffer(
 
     fun clearToStartOfScreen() {
         pendingWrap = false
+        resetGraphemeState()
         for (row in 0 until cursorRow) {
             val terminalRow = buffer[row]
             if (terminalRow.clearCells(0, cols)) {
@@ -752,6 +1046,7 @@ class ScreenBuffer(
 
     fun clearLine() {
         pendingWrap = false
+        resetGraphemeState()
         val currentRow = buffer[cursorRow]
         if (currentRow.clearCells(0, cols)) {
             currentRow.incrementVersion()
@@ -760,6 +1055,7 @@ class ScreenBuffer(
 
     fun clearToEndOfLine() {
         pendingWrap = false
+        resetGraphemeState()
         val currentRow = buffer[cursorRow]
         cleanPairedHalf(currentRow, cursorCol)
         if (currentRow.clearCells(cursorCol, cols)) {
@@ -769,6 +1065,7 @@ class ScreenBuffer(
 
     fun clearToStartOfLine() {
         pendingWrap = false
+        resetGraphemeState()
         val currentRow = buffer[cursorRow]
         cleanPairedHalf(currentRow, cursorCol)
         if (currentRow.clearCells(0, cursorCol + 1)) {
@@ -782,6 +1079,7 @@ class ScreenBuffer(
     }
 
     private fun scrollUp() {
+        resetGraphemeState()
         if (scrollTop == 0 && scrollBottom == rows - 1) {
             if (isAlternateScreen) {
                 if (alternatePlacements.isNotEmpty()) {
@@ -851,6 +1149,7 @@ class ScreenBuffer(
     }
 
     fun scrollDown() {
+        resetGraphemeState()
         val bottomRow = buffer[scrollBottom]
         for (row in scrollBottom downTo scrollTop + 1) {
             buffer[row] = buffer[row - 1]
@@ -995,6 +1294,7 @@ class ScreenBuffer(
     fun nextTabStop(count: Int = 1) {
         if (cols <= 0) return
         pendingWrap = false
+        resetGraphemeState()
         val steps = count.coerceAtLeast(1)
         var col = cursorCol
         repeat(steps) {
@@ -1013,6 +1313,7 @@ class ScreenBuffer(
     fun previousTabStop(count: Int = 1) {
         if (cols <= 0) return
         pendingWrap = false
+        resetGraphemeState()
         val steps = count.coerceAtLeast(1)
         var col = cursorCol
         repeat(steps) {
@@ -1060,6 +1361,8 @@ class ScreenBuffer(
     }
 
     fun restoreCursor() {
+        pendingWrap = false
+        resetGraphemeState()
         cursorRow = savedCursorRow
         cursorCol = savedCursorCol
     }
@@ -1071,6 +1374,7 @@ class ScreenBuffer(
 
     fun useAlternateScreen() {
         if (!isAlternateScreen) {
+            resetGraphemeState()
             saveCursor()
             buffer = alternateBuffer
             isAlternateScreen = true
@@ -1086,6 +1390,7 @@ class ScreenBuffer(
 
     fun usePrimaryScreen() {
         if (isAlternateScreen) {
+            resetGraphemeState()
             buffer = primaryBuffer
             isAlternateScreen = false
             graphicsVersion++
@@ -1165,6 +1470,7 @@ class ScreenBuffer(
 
     fun insertLines(count: Int = 1) {
         pendingWrap = false
+        resetGraphemeState()
         if (cursorRow < scrollTop || cursorRow > scrollBottom) return
 
         val linesToInsert = count.coerceIn(1, scrollBottom - cursorRow + 1)
@@ -1182,6 +1488,7 @@ class ScreenBuffer(
 
     fun deleteLines(count: Int = 1) {
         pendingWrap = false
+        resetGraphemeState()
         if (cursorRow < scrollTop || cursorRow > scrollBottom) return
 
         val linesToDelete = count.coerceIn(1, scrollBottom - cursorRow + 1)
@@ -1199,13 +1506,19 @@ class ScreenBuffer(
 
     fun deleteCharacters(count: Int) {
         pendingWrap = false
+        resetGraphemeState()
         val deleteCount = count.coerceIn(0, cols - cursorCol)
         if (deleteCount <= 0) return
 
         val currentRow = buffer[cursorRow]
-        cleanPairedHalf(currentRow, cursorCol)
-        cleanPairedHalf(currentRow, cursorCol + deleteCount)
         var changed = false
+        if (currentRow.isWideSpacerAt(cursorCol) && cursorCol > 0) {
+            if (currentRow.clearCells(cursorCol - 1, cursorCol + 1)) changed = true
+        }
+        val rightBoundary = cursorCol + deleteCount
+        if (rightBoundary < cols && currentRow.isWideSpacerAt(rightBoundary)) {
+            if (currentRow.clearCells(rightBoundary, rightBoundary + 1)) changed = true
+        }
 
         for (col in cursorCol until (cols - deleteCount)) {
             if (currentRow.copyCellFrom(col, currentRow, col + deleteCount)) {
@@ -1224,13 +1537,19 @@ class ScreenBuffer(
 
     fun insertCharacters(count: Int) {
         pendingWrap = false
+        resetGraphemeState()
         val insertCount = count.coerceIn(0, cols - cursorCol)
         if (insertCount <= 0) return
 
         val currentRow = buffer[cursorRow]
-        cleanPairedHalf(currentRow, cursorCol)
-        cleanPairedHalf(currentRow, cols - insertCount)
         var changed = false
+        if (currentRow.isWideSpacerAt(cursorCol) && cursorCol > 0) {
+            if (currentRow.clearCells(cursorCol - 1, cursorCol + 1)) changed = true
+        }
+        val dropBoundary = cols - insertCount
+        if (dropBoundary in 1 until cols && currentRow.isWideSpacerAt(dropBoundary)) {
+            if (currentRow.clearCells(dropBoundary - 1, dropBoundary)) changed = true
+        }
 
         for (col in (cols - 1) downTo (cursorCol + insertCount)) {
             if (currentRow.copyCellFrom(col, currentRow, col - insertCount)) {
@@ -1249,6 +1568,7 @@ class ScreenBuffer(
 
     fun eraseCharacters(count: Int) {
         pendingWrap = false
+        resetGraphemeState()
         val eraseCount = count.coerceIn(0, cols - cursorCol)
         if (eraseCount <= 0) return
 
@@ -1343,6 +1663,12 @@ class ScreenBuffer(
     }
 
     companion object {
+        private const val CLUSTER_NONE = 0
+        private const val CLUSTER_NORMAL = 1
+        private const val CLUSTER_EXT_PICTOGRAPHIC = 2
+        private const val CLUSTER_EXT_PICTOGRAPHIC_ZWJ = 3
+        private const val CLUSTER_REGIONAL_INDICATOR_ODD = 4
+
         private val urlPattern = Regex("(https?://[\\w\\-\\._~:/?#\\[\\]@!$&'()*+,;=]+)")
 
         private fun createDefaultTabStops(colCount: Int, interval: Int): BooleanArray {
@@ -1504,17 +1830,18 @@ class ScreenBuffer(
         val matches = mutableListOf<TerminalMatch>()
         val scrollbackSize = scrollback.size
         val isQueryOnlySpaces = query.all { it == ' ' }
+        val isAsciiQuery = query.all { it.code < 0x80 }
 
         for (i in 0 until scrollbackSize) {
             val sbRow = scrollback[i]
             if (sbRow.isEmpty() && !isQueryOnlySpaces) continue
-            searchRow(i, sbRow, query, ignoreCase, matches)
+            searchRow(i, sbRow, query, ignoreCase, isAsciiQuery, matches)
         }
 
         for (i in 0 until rows) {
             val terminalRow = buffer[i]
             if (terminalRow.isEmpty() && !isQueryOnlySpaces) continue
-            searchRow(scrollbackSize + i, terminalRow, query, ignoreCase, matches)
+            searchRow(scrollbackSize + i, terminalRow, query, ignoreCase, isAsciiQuery, matches)
         }
 
         return matches
@@ -1525,9 +1852,15 @@ class ScreenBuffer(
         row: TerminalRow,
         query: String,
         ignoreCase: Boolean,
+        isAsciiQuery: Boolean,
         matches: MutableList<TerminalMatch>,
     ) {
         if (row.cols == 0) return
+
+        if (row.extraClusters != null || !isAsciiQuery) {
+            searchRowGrapheme(rowIndex, row, query, ignoreCase, matches)
+            return
+        }
 
         val queryLen = query.length
         var searchStart = 0
@@ -1545,6 +1878,53 @@ class ScreenBuffer(
                 ),
             )
             searchStart = foundAt + 1
+        }
+    }
+
+    private fun searchRowGrapheme(
+        rowIndex: Int,
+        row: TerminalRow,
+        query: String,
+        ignoreCase: Boolean,
+        matches: MutableList<TerminalMatch>,
+    ) {
+        val rowText = StringBuilder(row.cols * 2)
+        var colMap = IntArray(row.cols * 2)
+        for (c in 0 until row.cols) {
+            if (row.isWideSpacerAt(c)) continue
+            val before = rowText.length
+            row.appendGlyphTo(c, rowText)
+            val after = rowText.length
+            if (after > colMap.size) {
+                var newSize = colMap.size * 2
+                while (newSize < after) newSize *= 2
+                colMap = colMap.copyOf(newSize)
+            }
+            for (k in before until after) {
+                colMap[k] = c
+            }
+        }
+
+        val text = rowText.toString()
+        val queryLen = query.length
+        if (queryLen > text.length) return
+
+        var searchStart = 0
+        while (searchStart <= text.length - queryLen) {
+            val foundIdx = text.indexOf(query, searchStart, ignoreCase)
+            if (foundIdx < 0) break
+            val startCol = colMap[foundIdx]
+            val lastCol = colMap[foundIdx + queryLen - 1]
+            val endCol = lastCol + row.widthAt(lastCol).coerceAtLeast(1)
+            matches.add(
+                TerminalMatch(
+                    startRow = rowIndex,
+                    startCol = startCol,
+                    endRow = rowIndex,
+                    endCol = endCol,
+                ),
+            )
+            searchStart = foundIdx + 1
         }
     }
 
@@ -1581,6 +1961,7 @@ class ScreenBuffer(
     ): Boolean {
         if (newRows == rows && newCols == cols) return false
         if (newRows <= 0 || newCols <= 0) return false
+        resetGraphemeState()
 
         val newPrimaryBuffer: Array<TerminalRow>
         val newAlternateBuffer: Array<TerminalRow>
@@ -1596,6 +1977,10 @@ class ScreenBuffer(
                         val oldRow = primaryBuffer[i]
                         if (!oldRow.isEmpty()) {
                             newRow.copyRangeFrom(0, oldRow, 0, colsToCopy)
+                            if (newCols < cols && colsToCopy > 0 && newRow.widthAt(colsToCopy - 1) == 2) {
+                                newRow.clearCells(colsToCopy - 1, colsToCopy)
+                                newRow.recalculateNonDefaultCells()
+                            }
                         }
                     }
                     newRow
@@ -1608,6 +1993,10 @@ class ScreenBuffer(
                         val oldRow = alternateBuffer[i]
                         if (!oldRow.isEmpty()) {
                             newRow.copyRangeFrom(0, oldRow, 0, colsToCopy)
+                            if (newCols < cols && colsToCopy > 0 && newRow.widthAt(colsToCopy - 1) == 2) {
+                                newRow.clearCells(colsToCopy - 1, colsToCopy)
+                                newRow.recalculateNonDefaultCells()
+                            }
                         }
                     }
                     newRow
@@ -1637,6 +2026,10 @@ class ScreenBuffer(
                     val oldRow = alternateBuffer[i]
                     if (!oldRow.isEmpty()) {
                         newRow.copyRangeFrom(0, oldRow, 0, colsToCopy)
+                        if (newCols < cols && colsToCopy > 0 && newRow.widthAt(colsToCopy - 1) == 2) {
+                            newRow.clearCells(colsToCopy - 1, colsToCopy)
+                            newRow.recalculateNonDefaultCells()
+                        }
                     }
                 }
                 newRow
@@ -1705,17 +2098,30 @@ class ScreenBuffer(
             val lineCells = mutableListOf<TerminalCell>()
             var lineHasCursor = false
             var lineCursorOffset = -1
+            var omittedPads = 0
 
             while (r <= maxActiveRow) {
                 val rowObj = primaryBuffer[r]
+                val isWrappedWidePad =
+                    rowObj.isWrapped &&
+                        rowObj.wrappedForWideChar &&
+                        r < maxActiveRow &&
+                        cols >= 2 &&
+                        rowObj.isCellDefault(cols - 1)
+
                 if (r == cursorRow) {
                     lineHasCursor = true
-                    lineCursorOffset = (r - startR) * cols + cursorCol
+                    val clampedCol = if (isWrappedWidePad) cursorCol.coerceAtMost(cols - 2) else cursorCol
+                    lineCursorOffset = (r - startR) * cols + clampedCol - omittedPads
                 }
 
                 if (rowObj.isWrapped && r < maxActiveRow) {
-                    for (c in 0 until cols) {
+                    val endCol = if (isWrappedWidePad) cols - 1 else cols
+                    for (c in 0 until endCol) {
                         lineCells.add(rowObj[c])
+                    }
+                    if (isWrappedWidePad) {
+                        omittedPads++
                     }
                     r++
                 } else {
@@ -1758,32 +2164,90 @@ class ScreenBuffer(
                     newCursorCol = minOf(line.cursorOffset.coerceAtLeast(0), newCols - 1)
                 }
             } else {
-                val numRowsForLine = (line.cells.size + newCols - 1) / newCols
-                for (chunkIdx in 0 until numRowsForLine) {
-                    val row = TerminalRow(newCols)
-                    val startIdx = chunkIdx * newCols
-                    val endIdx = minOf(startIdx + newCols, line.cells.size)
-                    for (c in startIdx until endIdx) {
-                        row.setCell(c - startIdx, line.cells[c])
+                var currentRow = TerminalRow(newCols)
+                var destCol = 0
+                var mappedCursorRow = -1
+                var mappedCursorCol = 0
+
+                var c = 0
+                while (c < line.cells.size) {
+                    val cell = line.cells[c]
+                    val hasSpacer = cell.width == 2 && c + 1 < line.cells.size && line.cells[c + 1].isWideSpacer
+                    val unitWidth = if (cell.width == 2 && newCols >= 2) 2 else 1
+                    val step = if (hasSpacer) 2 else 1
+
+                    if (unitWidth == 2 && destCol == newCols - 1) {
+                        currentRow.isWrapped = true
+                        currentRow.wrappedForWideChar = true
+                        currentRow.incrementVersion()
+                        reflowedRows.add(currentRow)
+                        currentRow = TerminalRow(newCols)
+                        destCol = 0
+                    } else if (destCol >= newCols) {
+                        currentRow.isWrapped = true
+                        currentRow.incrementVersion()
+                        reflowedRows.add(currentRow)
+                        currentRow = TerminalRow(newCols)
+                        destCol = 0
                     }
-                    row.incrementVersion()
-                    if (chunkIdx < numRowsForLine - 1) {
-                        row.isWrapped = true
+
+                    if (line.hasCursor && (line.cursorOffset == c || (hasSpacer && line.cursorOffset == c + 1))) {
+                        mappedCursorRow = reflowedRows.size
+                        mappedCursorCol = destCol
+                    }
+
+                    if (unitWidth == 2) {
+                        currentRow.setCell(destCol, cell)
+                        val spacerCell = if (hasSpacer) {
+                            line.cells[c + 1]
+                        } else {
+                            TerminalCell.createCodepoint(
+                                codepoint = ' '.code,
+                                foregroundColor = cell.foregroundColor,
+                                backgroundColor = cell.backgroundColor,
+                                bold = cell.bold,
+                                italic = cell.italic,
+                                underline = cell.underline,
+                                reverse = cell.reverse,
+                                dim = cell.dim,
+                                blink = cell.blink,
+                                strikethrough = cell.strikethrough,
+                                overline = cell.overline,
+                                conceal = cell.conceal,
+                                width = 0,
+                                isWideSpacer = true,
+                                underlineColor = cell.underlineColor,
+                                underlineStyle = cell.underlineStyle,
+                                hyperlinkUrl = cell.hyperlinkUrl,
+                            )
+                        }
+                        currentRow.setCell(destCol + 1, spacerCell)
+                        destCol += 2
                     } else {
-                        row.isWrapped = false
+                        if (cell.width == 2 && newCols == 1) {
+                            currentRow.setCell(destCol, cell.copy(width = 1))
+                        } else {
+                            currentRow.setCell(destCol, cell)
+                        }
+                        destCol += 1
                     }
-                    reflowedRows.add(row)
+
+                    c += step
                 }
 
+                currentRow.isWrapped = false
+                currentRow.incrementVersion()
+                reflowedRows.add(currentRow)
+
                 if (line.hasCursor) {
-                    val targetChunk = line.cursorOffset / newCols
-                    val targetCol = line.cursorOffset % newCols
-                    if (targetChunk < numRowsForLine) {
-                        newCursorRow = lineStartRowIndex + targetChunk
-                        newCursorCol = targetCol
+                    if (mappedCursorRow >= 0) {
+                        newCursorRow = mappedCursorRow
+                        newCursorCol = mappedCursorCol
                     } else {
-                        newCursorRow = lineStartRowIndex + numRowsForLine - 1
-                        newCursorCol = minOf(targetCol, newCols - 1)
+                        val extra = (line.cursorOffset - line.cells.size).coerceAtLeast(0)
+                        val endPos = destCol + extra
+                        newCursorRow = reflowedRows.size - 1
+                        newCursorCol = endPos.coerceAtMost(newCols - 1).coerceAtLeast(0)
                     }
                 }
             }

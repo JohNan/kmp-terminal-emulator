@@ -3,6 +3,7 @@ package com.johnan.terminal.ui
 import androidx.compose.ui.text.style.TextDecoration
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
@@ -213,5 +214,90 @@ class TerminalGlyphCacheTest {
         assertEquals(0x01, decodeBrailleDotMask('\u2801'))
         assertEquals(0xC0, decodeBrailleDotMask('\u28C0'))
         assertEquals(0xFF, decodeBrailleDotMask('\u28FF'))
+    }
+
+    @Test
+    fun testClusterCacheGetPutAndGetOrPut() {
+        val cache = TerminalGlyphCache<String>(maxEntries = 4, maxClusterEntries = 4)
+        val white = 0xFFFFFFFF.toInt()
+        val green = 0xFF00FF00.toInt()
+
+        assertEquals(0, cache.clusterSize)
+        cache.put('A'.code, white, 0, "single-A")
+        assertEquals(0, cache.clusterSize)
+
+        cache.putCluster("e\u0301", white, 0, "accented-e")
+        assertEquals(1, cache.clusterSize)
+        assertEquals("accented-e", cache.getCluster("e\u0301", white, 0))
+        assertNull(cache.getCluster("e\u0301", green, 0))
+        assertNull(cache.getCluster("e\u0301", white, GlyphStyleFlags.BOLD))
+
+        var creations = 0
+        val first = cache.getOrPutCluster("\uD83D\uDC68\u200D\uD83D\uDC69", green, GlyphStyleFlags.BOLD) {
+            creations++
+            "couple"
+        }
+        val second = cache.getOrPutCluster("\uD83D\uDC68\u200D\uD83D\uDC69", green, GlyphStyleFlags.BOLD) {
+            creations++
+            "should-not-recompute"
+        }
+
+        assertEquals("couple", first)
+        assertEquals("couple", second)
+        assertEquals(1, creations)
+        assertEquals(2, cache.clusterSize)
+    }
+
+    @Test
+    fun testClusterCacheLruPromotionAndEviction() {
+        val cache = TerminalGlyphCache<String>(maxEntries = 4, maxClusterEntries = 3)
+        val color = 0xFFFFFFFF.toInt()
+
+        cache.putCluster("e\u0301", color, 0, "c1")
+        cache.putCluster("a\u0308", color, 0, "c2")
+        cache.putCluster("o\u0302", color, 0, "c3")
+        assertEquals(3, cache.clusterSize)
+
+        // Promote c1 to MRU; c2 becomes LRU
+        assertEquals("c1", cache.getCluster("e\u0301", color, 0))
+
+        // Adding c4 should evict c2
+        cache.putCluster("u\u0300", color, 0, "c4")
+        assertEquals(3, cache.clusterSize)
+        assertNull(cache.getCluster("a\u0308", color, 0))
+        assertEquals("c1", cache.getCluster("e\u0301", color, 0))
+        assertEquals("c3", cache.getCluster("o\u0302", color, 0))
+        assertEquals("c4", cache.getCluster("u\u0300", color, 0))
+    }
+
+    @Test
+    fun testClusterCacheMruFastPathConsistencyAndClear() {
+        val color = 0xFF112233.toInt()
+        val singleCapCache = TerminalGlyphCache<String>(maxEntries = 2, maxClusterEntries = 1)
+        singleCapCache.putCluster("e\u0301", color, 0, "c1")
+        assertEquals("c1", singleCapCache.getCluster("e\u0301", color, 0))
+        singleCapCache.putCluster("a\u0301", color, 0, "c2")
+        assertEquals(1, singleCapCache.clusterSize)
+        assertNull(singleCapCache.getCluster("e\u0301", color, 0))
+        assertEquals("c2", singleCapCache.getCluster("a\u0301", color, 0))
+
+        val cache = TerminalGlyphCache<String>(maxEntries = 2, maxClusterEntries = 2)
+        cache.putCluster("e\u0301", color, 0, "c1")
+        assertEquals("c1", cache.getCluster("e\u0301", color, 0))
+        cache.putCluster("a\u0301", color, 0, "c2")
+        cache.putCluster("o\u0301", color, 0, "c3")
+        assertEquals(2, cache.clusterSize)
+        assertNull(cache.getCluster("e\u0301", color, 0))
+        assertEquals("c2", cache.getCluster("a\u0301", color, 0))
+        assertEquals("c3", cache.getCluster("o\u0301", color, 0))
+
+        cache.clear()
+        assertEquals(0, cache.clusterSize)
+        assertNull(cache.getCluster("a\u0301", color, 0))
+        assertNull(cache.getCluster("o\u0301", color, 0))
+
+        assertFailsWith<IllegalArgumentException> {
+            TerminalGlyphCache<String>(maxEntries = 4, maxClusterEntries = 0)
+        }
     }
 }

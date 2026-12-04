@@ -53,6 +53,7 @@ class TuiAnsiRenderer {
             for (c in 0 until surface.cols) {
                 val char = surface.getChar(r, c)
                 val cp = surface.getCodepoint(r, c)
+                val extra = surface.getExtraCluster(r, c)
                 val fg = surface.getFgRgb(r, c)
                 val bg = surface.getBgRgb(r, c)
                 val style = surface.getStyle(r, c)
@@ -62,6 +63,7 @@ class TuiAnsiRenderer {
                 val changed = isFull ||
                     char != prev.getChar(r, c) ||
                     cp != prev.getCodepoint(r, c) ||
+                    extra != prev.getExtraCluster(r, c) ||
                     fg != prev.getFgRgb(r, c) ||
                     bg != prev.getBgRgb(r, c) ||
                     style != prev.getStyle(r, c) ||
@@ -109,6 +111,9 @@ class TuiAnsiRenderer {
                         val high = ((cp - 0x10000) shr 10) + 0xD800
                         val low = ((cp - 0x10000) and 0x3FF) + 0xDC00
                         sb.append(high.toChar()).append(low.toChar())
+                    }
+                    if (extra != null) {
+                        sb.append(extra)
                     }
                     val advance = if (c + 1 < surface.cols && surface.getCodepoint(r, c + 1) == 0) 2 else 1
                     lastCursorCol += advance

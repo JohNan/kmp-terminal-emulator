@@ -15,6 +15,7 @@ internal class TerminalRow(
     internal var underlineColors: MutableMap<Int, Int>? = null
     internal var kittyPlaceholderInfos: MutableMap<Int, Int>? = null
     internal var hyperlinks: MutableMap<Int, String>? = null
+    internal var extraClusters: MutableMap<Int, String>? = null
 
     var version: Long = 0
         private set
@@ -23,6 +24,7 @@ internal class TerminalRow(
         private set
 
     var isWrapped: Boolean = false
+    var wrappedForWideChar: Boolean = false
 
     var cachedSnapshot: Array<TerminalCell>? = null
     var cachedSnapshotVersion: Long = -1
@@ -37,6 +39,7 @@ internal class TerminalRow(
         if (underlineColors?.containsKey(index) == true) return false
         if (kittyPlaceholderInfos?.containsKey(index) == true) return false
         if (hyperlinks?.containsKey(index) == true) return false
+        if (extraClusters?.containsKey(index) == true) return false
         return true
     }
 
@@ -73,17 +76,69 @@ internal class TerminalRow(
         return true
     }
 
+    internal fun getExtraCluster(index: Int): String? = extraClusters?.get(index)
+
+    internal fun setExtraCluster(index: Int, extra: String?): Boolean {
+        val normalized = extra?.takeIf { it.isNotEmpty() }
+        val prev = extraClusters?.get(index)
+        if (prev == normalized) return false
+        val oldIsDefault = isCellDefault(index)
+        if (normalized == null) {
+            extraClusters?.let { map ->
+                map.remove(index)
+                if (map.isEmpty()) extraClusters = null
+            }
+        } else {
+            val map = extraClusters ?: HashMap<Int, String>(4).also { extraClusters = it }
+            map[index] = normalized
+        }
+        val newIsDefault = isCellDefault(index)
+        if (oldIsDefault != newIsDefault) {
+            if (newIsDefault) nonDefaultCells-- else nonDefaultCells++
+        }
+        return true
+    }
+
+    internal fun appendExtraCodepoint(index: Int, codepoint: Int): Boolean {
+        val existing = extraClusters?.get(index) ?: ""
+        val needed = if (codepoint <= 0xFFFF) 1 else 2
+        if (existing.length + needed > UnicodeWidth.MAX_EXTRA_CLUSTER_CHARS) {
+            return false
+        }
+        val sb = StringBuilder(existing.length + needed)
+        sb.append(existing)
+        UnicodeWidth.appendCodepoint(sb, codepoint)
+        val oldIsDefault = isCellDefault(index)
+        val map = extraClusters ?: HashMap<Int, String>(4).also { extraClusters = it }
+        map[index] = sb.toString()
+        val newIsDefault = isCellDefault(index)
+        if (oldIsDefault != newIsDefault) {
+            if (newIsDefault) nonDefaultCells-- else nonDefaultCells++
+        }
+        return true
+    }
+
+    internal fun setWidthFlag(index: Int, wide: Boolean): Boolean {
+        val oldAttrs = attrs[index]
+        val newAttrs = if (wide) {
+            (oldAttrs and ATTR_WIDE_SPACER.inv()) or ATTR_WIDE_CHAR
+        } else {
+            oldAttrs and ATTR_WIDE_CHAR.inv()
+        }
+        if (oldAttrs == newAttrs) return false
+        val oldIsDefault = isCellDefault(index)
+        attrs[index] = newAttrs
+        val newIsDefault = isCellDefault(index)
+        if (oldIsDefault != newIsDefault) {
+            if (newIsDefault) nonDefaultCells-- else nonDefaultCells++
+        }
+        return true
+    }
+
     internal fun appendGlyphTo(index: Int, sb: StringBuilder) {
         if (isWideSpacerAt(index)) return
-        val cp = codepoints[index]
-        if (cp <= 0xFFFF) {
-            sb.append(cp.toChar())
-        } else {
-            val high = ((cp - 0x10000) shr 10) + 0xD800
-            val low = ((cp - 0x10000) and 0x3FF) + 0xDC00
-            sb.append(high.toChar())
-            sb.append(low.toChar())
-        }
+        UnicodeWidth.appendCodepoint(sb, codepoints[index])
+        extraClusters?.get(index)?.let { sb.append(it) }
     }
 
     internal fun charMatches(index: Int, target: Char, ignoreCase: Boolean): Boolean {
@@ -100,13 +155,15 @@ internal class TerminalRow(
         val uc = underlineColors?.get(index) ?: TerminalColor.RAW_COLOR_DEFAULT
         val kitty = kittyPlaceholderInfos?.get(index) ?: 0
         val hl = hyperlinks?.get(index)
+        val extra = extraClusters?.get(index)
 
         if (a == 0 &&
             fg == TerminalColor.RAW_COLOR_DEFAULT &&
             bg == TerminalColor.RAW_COLOR_DEFAULT &&
             uc == TerminalColor.RAW_COLOR_DEFAULT &&
             kitty == 0 &&
-            hl == null
+            hl == null &&
+            extra == null
         ) {
             if (cp == ' '.code) return TerminalCell.EMPTY
             if (cp in 0..127) return TerminalCell.getCachedAscii(cp)
@@ -143,6 +200,7 @@ internal class TerminalRow(
             kittyPlaceholderInfo = kitty,
             underlineStyle = uStyle,
             hyperlinkUrl = hl,
+            extraCluster = extra,
         )
     }
 
@@ -166,6 +224,7 @@ internal class TerminalRow(
     ): Boolean {
         if (startIndex == 0 && endIndex >= cols) {
             isWrapped = false
+            wrappedForWideChar = false
         }
         if (nonDefaultCells == 0) return false
 
@@ -179,6 +238,7 @@ internal class TerminalRow(
                 underlineColors?.remove(i)
                 kittyPlaceholderInfos?.remove(i)
                 hyperlinks?.remove(i)
+                extraClusters?.remove(i)
                 nonDefaultCells--
                 changed = true
             }
@@ -201,10 +261,13 @@ internal class TerminalRow(
         underlineColorRaw: Int = TerminalColor.RAW_COLOR_DEFAULT,
         kittyInfo: Int = 0,
         hyperlinkUrl: String? = null,
+        extraCluster: String? = null,
     ): Boolean {
+        val normalizedExtra = extraCluster?.takeIf { it.isNotEmpty() }
         val oldUc = underlineColors?.get(index) ?: TerminalColor.RAW_COLOR_DEFAULT
         val oldKitty = kittyPlaceholderInfos?.get(index) ?: 0
         val oldHl = hyperlinks?.get(index)
+        val oldExtra = extraClusters?.get(index)
 
         if (codepoints[index] == codepoint &&
             fgRaw[index] == fgRawColor &&
@@ -212,7 +275,8 @@ internal class TerminalRow(
             attrs[index] == packedAttrs &&
             oldUc == underlineColorRaw &&
             oldKitty == kittyInfo &&
-            oldHl == hyperlinkUrl
+            oldHl == hyperlinkUrl &&
+            oldExtra == normalizedExtra
         ) {
             return false
         }
@@ -253,6 +317,16 @@ internal class TerminalRow(
             map[index] = hyperlinkUrl
         }
 
+        if (normalizedExtra == null) {
+            extraClusters?.let { map ->
+                map.remove(index)
+                if (map.isEmpty()) extraClusters = null
+            }
+        } else {
+            val map = extraClusters ?: HashMap<Int, String>(4).also { extraClusters = it }
+            map[index] = normalizedExtra
+        }
+
         val newIsDefault = isCellDefault(index)
         if (oldIsDefault != newIsDefault) {
             if (newIsDefault) nonDefaultCells-- else nonDefaultCells++
@@ -277,6 +351,7 @@ internal class TerminalRow(
         underlineColorRaw = sourceRow.underlineColors?.get(sourceIndex) ?: TerminalColor.RAW_COLOR_DEFAULT,
         kittyInfo = sourceRow.kittyPlaceholderInfos?.get(sourceIndex) ?: 0,
         hyperlinkUrl = sourceRow.hyperlinks?.get(sourceIndex),
+        extraCluster = sourceRow.extraClusters?.get(sourceIndex),
     )
 
     /**
@@ -300,6 +375,7 @@ internal class TerminalRow(
         clearSideTableRange(underlineColors, destOffset, destOffset + count)
         clearSideTableRange(kittyPlaceholderInfos, destOffset, destOffset + count)
         clearSideTableRange(hyperlinks, destOffset, destOffset + count)
+        clearSideTableRange(extraClusters, destOffset, destOffset + count)
 
         sourceRow.underlineColors?.let { src ->
             for ((k, v) in src) {
@@ -321,6 +397,14 @@ internal class TerminalRow(
             for ((k, v) in src) {
                 if (k in sourceStart until sourceEnd) {
                     val dst = hyperlinks ?: HashMap<Int, String>(src.size).also { hyperlinks = it }
+                    dst[k + delta] = v
+                }
+            }
+        }
+        sourceRow.extraClusters?.let { src ->
+            for ((k, v) in src) {
+                if (k in sourceStart until sourceEnd) {
+                    val dst = extraClusters ?: HashMap<Int, String>(src.size).also { extraClusters = it }
                     dst[k + delta] = v
                 }
             }
@@ -370,6 +454,7 @@ internal class TerminalRow(
             underlineColorRaw = TerminalColor.toRawColorInt(value.underlineColor),
             kittyInfo = value.kittyPlaceholderInfo,
             hyperlinkUrl = value.hyperlinkUrl,
+            extraCluster = value.extraCluster,
         )
     }
 
@@ -412,7 +497,9 @@ internal class TerminalRow(
         copy.underlineColors = underlineColors?.let { HashMap(it) }
         copy.kittyPlaceholderInfos = kittyPlaceholderInfos?.let { HashMap(it) }
         copy.hyperlinks = hyperlinks?.let { HashMap(it) }
+        copy.extraClusters = extraClusters?.let { HashMap(it) }
         copy.isWrapped = isWrapped
+        copy.wrappedForWideChar = wrappedForWideChar
         copy.nonDefaultCells = nonDefaultCells
         return copy
     }
@@ -431,6 +518,7 @@ internal class TerminalRow(
         if (underlineColors?.isEmpty() == true) underlineColors = null
         if (kittyPlaceholderInfos?.isEmpty() == true) kittyPlaceholderInfos = null
         if (hyperlinks?.isEmpty() == true) hyperlinks = null
+        if (extraClusters?.isEmpty() == true) extraClusters = null
     }
 
     companion object {
