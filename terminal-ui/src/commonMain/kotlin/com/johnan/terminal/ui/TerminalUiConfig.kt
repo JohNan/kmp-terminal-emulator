@@ -78,6 +78,7 @@ data class TerminalRenderOptimizationConfig(
     val cacheRowBatchCapacity: Int = 200,
     val contentPadding: PaddingValues = PaddingValues(0.dp),
     val showPromptMarks: Boolean = true,
+    val showProgressBar: Boolean = true,
 )
 
 /**
@@ -167,6 +168,7 @@ class TerminalUiConfigBuilder {
             cacheRowBatchCapacity = render.cacheRowBatchCapacity
             contentPadding = render.contentPadding
             showPromptMarks = render.showPromptMarks
+            showProgressBar = render.showProgressBar
         }
         builder.init()
         render = builder.build()
@@ -239,12 +241,14 @@ class TerminalRenderOptimizationConfigBuilder {
     var cacheRowBatchCapacity: Int = 200
     var contentPadding: PaddingValues = PaddingValues(0.dp)
     var showPromptMarks: Boolean = true
+    var showProgressBar: Boolean = true
 
     fun build() =
         TerminalRenderOptimizationConfig(
             cacheRowBatchCapacity = cacheRowBatchCapacity,
             contentPadding = contentPadding,
             showPromptMarks = showPromptMarks,
+            showProgressBar = showProgressBar,
         )
 }
 

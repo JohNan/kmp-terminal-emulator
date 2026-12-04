@@ -4,23 +4,40 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
@@ -31,11 +48,17 @@ import com.johnan.terminal.core.KittyKeyboardProtocol
 import com.johnan.terminal.core.MouseButton
 import com.johnan.terminal.core.MouseEvent
 import com.johnan.terminal.core.PointerMouseEvent
+import com.johnan.terminal.core.PromptMarkType
+import com.johnan.terminal.core.SearchOptions
 import com.johnan.terminal.core.SearchState
 import com.johnan.terminal.core.SelectionState
 import com.johnan.terminal.core.TerminalCell
 import com.johnan.terminal.core.TerminalColorScheme
+import com.johnan.terminal.core.TerminalMatch
+import com.johnan.terminal.core.TerminalProgressState
 import com.johnan.terminal.core.TerminalScreenState
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Main Compose terminal emulator UI component rendering character grids, cursor, scrollback, and touch/keyboard input.
@@ -76,6 +99,12 @@ fun TerminalRenderer(
     selectionController: SelectionController? = null,
     onStartDirectTouchSelection: (row: Int, col: Int) -> Unit = { _, _ -> },
     onPointerMouseEvent: ((PointerMouseEvent) -> Unit)? = null,
+    onSearch: ((query: String, options: SearchOptions) -> List<TerminalMatch>)? = null,
+    onSearchStateChange: ((SearchState) -> Unit)? = null,
+    onSearchOpen: (() -> Unit)? = null,
+    onThemeChanged: ((Boolean) -> Unit)? = null,
+    onCopyLastCommandOutput: ((String) -> Unit)? = null,
+    onPromptActionsAvailable: ((TerminalPromptActions) -> Unit)? = null,
 ) {
     val textMeasurer = rememberTextMeasurer()
     val isDark = androidx.compose.foundation.isSystemInDarkTheme()
@@ -100,6 +129,33 @@ fun TerminalRenderer(
     val density = LocalDensity.current
     val layoutDirection = LocalLayoutDirection.current
     val keyboardController = LocalSoftwareKeyboardController.current
+
+    @Suppress("DEPRECATION")
+    val clipboardManager = LocalClipboardManager.current
+    val coroutineScope = rememberCoroutineScope()
+
+    val currentTerminalState by rememberUpdatedState(terminalState)
+    val currentOnInput by rememberUpdatedState(onInput)
+    val currentOnThemeChanged by rememberUpdatedState(onThemeChanged)
+    val currentOnCopyLastCommandOutput by rememberUpdatedState(onCopyLastCommandOutput)
+
+    var themeInitialized by remember { mutableStateOf(false) }
+    var lastReportedDark by remember { mutableStateOf(isDark) }
+    LaunchedEffect(isDark) {
+        if (!themeInitialized) {
+            themeInitialized = true
+            lastReportedDark = isDark
+            currentOnThemeChanged?.invoke(isDark)
+        } else if (lastReportedDark != isDark) {
+            lastReportedDark = isDark
+            val callback = currentOnThemeChanged
+            if (callback != null) {
+                callback(isDark)
+            } else if (currentTerminalState.themeReportingEnabled) {
+                currentOnInput(if (isDark) "\u001B[?997;1n" else "\u001B[?997;2n")
+            }
+        }
+    }
 
     val baseFontSize = if (fontSize != 14f) fontSize.sp else config.typography.fontSize
     val baseTextStyle =
@@ -139,8 +195,181 @@ fun TerminalRenderer(
         contentPadding.calculateTopPadding() +
             contentPadding.calculateBottomPadding()
 
+    val currentCellHeight by rememberUpdatedState(cellHeight)
+    var autoScrollEnabled by remember { mutableStateOf(true) }
+    var isProgrammaticScroll by remember { mutableStateOf(false) }
+    var forceScrollSignal by remember { mutableIntStateOf(0) }
+    val lastHandledForceScrollSignal = remember { intArrayOf(0) }
+
+    val jumpToPromptLine: (Int) -> Unit = { targetAbsLine ->
+        val maxScroll = scrollState.maxValue
+        val targetPx =
+            calculatePromptScrollTargetPx(
+                targetAbsLine = targetAbsLine,
+                cellHeight = currentCellHeight,
+                maxScroll = maxScroll,
+            )
+        autoScrollEnabled = maxScroll == 0 || targetPx >= maxScroll
+        coroutineScope.launch {
+            isProgrammaticScroll = true
+            try {
+                scrollState.animateScrollTo(targetPx)
+            } finally {
+                isProgrammaticScroll = false
+            }
+        }
+    }
+
+    val jumpToPreviousPrompt: () -> Boolean = {
+        val currentTop = currentViewportTopLine(scrollState.value, currentCellHeight)
+        val targetLine = findPreviousPromptLine(currentTerminalState.promptMarks, currentTop)
+        if (targetLine != null) {
+            jumpToPromptLine(targetLine)
+            true
+        } else {
+            false
+        }
+    }
+
+    val jumpToNextPrompt: () -> Boolean = {
+        val currentTop = currentViewportTopLine(scrollState.value, currentCellHeight)
+        val targetLine = findNextPromptLine(currentTerminalState.promptMarks, currentTop)
+        if (targetLine != null) {
+            jumpToPromptLine(targetLine)
+            true
+        } else {
+            false
+        }
+    }
+
+    val copyLastCommandOutput: () -> String? = {
+        val output = currentTerminalState.extractLastCommandOutput()
+        if (output != null) {
+            val callback = currentOnCopyLastCommandOutput
+            if (callback != null) {
+                callback(output)
+            } else {
+                @Suppress("DEPRECATION")
+                clipboardManager.setText(AnnotatedString(output))
+            }
+        }
+        output
+    }
+
+    val promptActions =
+        remember(scrollState, coroutineScope, clipboardManager) {
+            TerminalPromptActions(
+                jumpToPreviousPrompt = jumpToPreviousPrompt,
+                jumpToNextPrompt = jumpToNextPrompt,
+                copyLastCommandOutput = copyLastCommandOutput,
+            )
+        }
+    LaunchedEffect(onPromptActionsAvailable, promptActions) {
+        onPromptActionsAvailable?.invoke(promptActions)
+    }
+
+    val isSelfManagedSearch = onSearch != null && onSearchStateChange == null
+    var internalSearchState by remember { mutableStateOf(searchState) }
+    val effectiveSearchState = if (isSelfManagedSearch) internalSearchState else searchState
+    val hasSearchHandler = onSearch != null || onSearchStateChange != null || onSearchOpen != null
+
+    val currentSearchState by rememberUpdatedState(effectiveSearchState)
+    val currentOnSearch by rememberUpdatedState(onSearch)
+    val currentOnSearchStateChange by rememberUpdatedState(onSearchStateChange)
+
+    val updateSearchState: (SearchState) -> Unit = { nextState ->
+        if (isSelfManagedSearch) {
+            internalSearchState = nextState
+        }
+        currentOnSearchStateChange?.invoke(nextState)
+    }
+
+    val openSearch: () -> Unit = {
+        if (onSearchOpen != null) {
+            onSearchOpen()
+        } else {
+            val opened = effectiveSearchState.copy(isVisible = true)
+            val updated =
+                if (onSearch != null && opened.query.isNotEmpty()) {
+                    executeSearchState(opened, opened.query, opened.options, onSearch)
+                } else {
+                    opened
+                }
+            updateSearchState(updated)
+        }
+    }
+
+    LaunchedEffect(
+        terminalState.rows,
+        terminalState.scrollback,
+        effectiveSearchState.isVisible,
+    ) {
+        if (!currentSearchState.isVisible || currentSearchState.query.isEmpty() || currentOnSearch == null) {
+            return@LaunchedEffect
+        }
+        delay(120L)
+        val latestState = currentSearchState
+        val searchFn = currentOnSearch ?: return@LaunchedEffect
+        if (!latestState.isVisible || latestState.query.isEmpty()) {
+            return@LaunchedEffect
+        }
+        val updated =
+            executeSearchState(
+                current = latestState,
+                query = latestState.query,
+                options = latestState.options,
+                search = searchFn,
+            )
+        if (updated.matches != latestState.matches || updated.regexError != latestState.regexError) {
+            val preservedIndex =
+                when {
+                    updated.matches.isEmpty() -> -1
+                    latestState.currentMatchIndex in updated.matches.indices -> latestState.currentMatchIndex
+                    else -> 0
+                }
+            val nextState = updated.copy(currentMatchIndex = preservedIndex)
+            if (isSelfManagedSearch) {
+                internalSearchState = nextState
+            }
+            currentOnSearchStateChange?.invoke(nextState)
+        }
+    }
+
     @Suppress("UnusedBoxWithConstraintsScope")
-    BoxWithConstraints(modifier = modifier) {
+    BoxWithConstraints(
+        modifier =
+            modifier.onPreviewKeyEvent { keyEvent ->
+                if (keyEvent.type != KeyEventType.KeyDown) {
+                    return@onPreviewKeyEvent false
+                }
+                val shortcut =
+                    resolveTerminalShortcut(
+                        key = keyEvent.key,
+                        isCtrl = keyEvent.isCtrlPressed,
+                        isShift = keyEvent.isShiftPressed,
+                        isAlt = keyEvent.isAltPressed,
+                        isMeta = keyEvent.isMetaPressed,
+                        hasSearchHandler = hasSearchHandler,
+                        hasPromptMarks =
+                            currentTerminalState.promptMarks.any { it.type == PromptMarkType.PROMPT_START },
+                    )
+                when (shortcut) {
+                    TerminalShortcut.OPEN_SEARCH -> {
+                        openSearch()
+                        true
+                    }
+                    TerminalShortcut.JUMP_PREVIOUS_PROMPT -> {
+                        jumpToPreviousPrompt()
+                        true
+                    }
+                    TerminalShortcut.JUMP_NEXT_PROMPT -> {
+                        jumpToNextPrompt()
+                        true
+                    }
+                    null -> false
+                }
+            },
+    ) {
         val maxWidthPx = with(density) { if (maxWidth.value.isFinite()) maxWidth.toPx() else 0f }
         val maxHeightPx = with(density) { if (maxHeight.value.isFinite()) maxHeight.toPx() else 0f }
         val horizontalPaddingPx = with(density) { horizontalPaddingDp.toPx().coerceAtLeast(0f) }
@@ -190,11 +419,6 @@ fun TerminalRenderer(
         LaunchedEffect(onRequestFocus) {
             onKeyboardToggleAvailable(onRequestFocus)
         }
-
-        var autoScrollEnabled by remember { mutableStateOf(true) }
-        var isProgrammaticScroll by remember { mutableStateOf(false) }
-        var forceScrollSignal by remember { mutableIntStateOf(0) }
-        val lastHandledForceScrollSignal = remember { intArrayOf(0) }
 
         LaunchedEffect(scrollState, cellHeight) {
             val thresholdPx = (cellHeight * 2).toInt().coerceAtLeast(1)
@@ -436,7 +660,7 @@ fun TerminalRenderer(
             onRequestFocus = onRequestFocus,
             colorScheme = effectiveColorScheme,
             selectionState = selectionState,
-            searchState = searchState,
+            searchState = effectiveSearchState,
             touchScrollSendsWheelOnly = config.gestures.touchScrollSendsWheelOnly,
             gestureConfig = config.gestures,
             onSingleTap = onSingleTap,
@@ -461,6 +685,96 @@ fun TerminalRenderer(
             contentPadding = contentPadding,
             cacheRowBatchCapacity = config.render.cacheRowBatchCapacity,
         )
+
+        val progressInfo = terminalState.progress
+        if (config.render.showProgressBar && progressInfo != null) {
+            val progressColor =
+                when (progressInfo.state) {
+                    TerminalProgressState.NORMAL,
+                    TerminalProgressState.INDETERMINATE,
+                    -> Color(0xFF29B6F6)
+                    TerminalProgressState.ERROR -> Color(0xFFEF5350)
+                    TerminalProgressState.PAUSED -> Color(0xFFFFB300)
+                }
+            val progressModifier =
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(3.dp)
+            val progressValue = progressInfo.progress
+            if (progressInfo.state != TerminalProgressState.INDETERMINATE && progressValue != null) {
+                LinearProgressIndicator(
+                    progress = { progressValue.coerceIn(0, 100) / 100f },
+                    modifier = progressModifier,
+                    color = progressColor,
+                    trackColor = Color.Transparent,
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = progressModifier,
+                    color = progressColor,
+                    trackColor = Color.Transparent,
+                )
+            }
+        }
+
+        if (effectiveSearchState.isVisible && (onSearch != null || onSearchStateChange != null)) {
+            TerminalSearchBar(
+                searchState = effectiveSearchState,
+                onQueryChange = { newQuery ->
+                    val nextState =
+                        if (onSearch != null) {
+                            executeSearchState(
+                                current = effectiveSearchState,
+                                query = newQuery,
+                                options = effectiveSearchState.options,
+                                search = onSearch,
+                            )
+                        } else {
+                            effectiveSearchState.copy(query = newQuery)
+                        }
+                    updateSearchState(nextState)
+                },
+                onOptionsChange = { newOptions ->
+                    val nextState =
+                        if (onSearch != null) {
+                            executeSearchState(
+                                current = effectiveSearchState,
+                                query = effectiveSearchState.query,
+                                options = newOptions,
+                                search = onSearch,
+                            )
+                        } else {
+                            effectiveSearchState.copy(options = newOptions)
+                        }
+                    updateSearchState(nextState)
+                },
+                onNextMatch = {
+                    val nextIndex =
+                        stepSearchMatchIndex(
+                            currentIndex = effectiveSearchState.currentMatchIndex,
+                            matchCount = effectiveSearchState.matches.size,
+                            forward = true,
+                        )
+                    updateSearchState(effectiveSearchState.copy(currentMatchIndex = nextIndex))
+                },
+                onPreviousMatch = {
+                    val prevIndex =
+                        stepSearchMatchIndex(
+                            currentIndex = effectiveSearchState.currentMatchIndex,
+                            matchCount = effectiveSearchState.matches.size,
+                            forward = false,
+                        )
+                    updateSearchState(effectiveSearchState.copy(currentMatchIndex = prevIndex))
+                },
+                onClose = {
+                    updateSearchState(effectiveSearchState.copy(isVisible = false))
+                    onRequestFocusOnly()
+                },
+                modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
+                colorScheme = effectiveColorScheme,
+            )
+        }
     }
 }
 

@@ -109,6 +109,13 @@ class TerminalEmulator(
     private val _isCommandRunning = MutableStateFlow(false)
     val isCommandRunning: StateFlow<Boolean> = _isCommandRunning.asStateFlow()
 
+    private val _progress = MutableStateFlow<TerminalProgress?>(null)
+    val progress: StateFlow<TerminalProgress?> = _progress.asStateFlow()
+
+    internal fun updateProgress(progress: TerminalProgress?) {
+        _progress.value = progress
+    }
+
     val kittyKeyboardFlags: Int
         get() = screenBuffer.kittyKeyboardFlags
 
@@ -143,6 +150,12 @@ class TerminalEmulator(
         }
 
     var focusReportingEnabled: Boolean = false
+        internal set
+
+    var themeReportingEnabled: Boolean = false
+        internal set
+
+    var isDarkTheme: Boolean = true
         internal set
 
     var cursorShape: CursorShape = CursorShape.BLOCK
@@ -294,6 +307,21 @@ class TerminalEmulator(
     }
 
     /**
+     * Updates the active theme polarity and emits a DSR theme notification (`\e[?997;1n` for dark,
+     * `\e[?997;2n` for light) when DEC mode 2031 ([themeReportingEnabled]) is active.
+     *
+     * @return The emitted escape sequence if [themeReportingEnabled] is true, or null otherwise.
+     */
+    fun reportThemeChanged(isDark: Boolean): String? {
+        isDarkTheme = isDark
+        if (!themeReportingEnabled) return null
+        val mode = if (isDark) 1 else 2
+        val seq = "\u001B[?997;${mode}n"
+        sendResponse(seq)
+        return seq
+    }
+
+    /**
      * Encodes a key event using the active Kitty keyboard flags of the terminal emulator.
      */
     fun encodeKeyEvent(
@@ -419,10 +447,13 @@ class TerminalEmulator(
         clone._currentWorkingDirectory.value = _currentWorkingDirectory.value
         clone._lastExitCode.value = _lastExitCode.value
         clone._isCommandRunning.value = _isCommandRunning.value
+        clone._progress.value = _progress.value
         clone.bellCount = bellCount
         clone.clipboardWriteCount = clipboardWriteCount
         clone.lastClipboardWrite = lastClipboardWrite
         clone.focusReportingEnabled = focusReportingEnabled
+        clone.themeReportingEnabled = themeReportingEnabled
+        clone.isDarkTheme = isDarkTheme
         clone.cursorShape = cursorShape
         clone.dynamicForegroundRgb = dynamicForegroundRgb
         clone.dynamicBackgroundRgb = dynamicBackgroundRgb
@@ -570,6 +601,8 @@ class TerminalEmulator(
             cursorShapeOverridden = cursorShapeOverridden,
             dynamicPaletteOverrides = buildDynamicPaletteOverridesSnapshot(),
             graphemeClusteringEnabled = screenBuffer.graphemeClusteringEnabled,
+            progress = _progress.value,
+            themeReportingEnabled = themeReportingEnabled,
         )
     }
 
@@ -646,6 +679,8 @@ class TerminalEmulator(
         _isCommandRunning.value = false
         synchronizedOutputEnabled = false
         focusReportingEnabled = false
+        themeReportingEnabled = false
+        _progress.value = null
         cursorShape = CursorShape.BLOCK
         cursorShapeOverridden = false
         cursorBlinking = config.cursorBlinkingDefault
@@ -679,6 +714,14 @@ class TerminalEmulator(
     ): List<TerminalMatch> = screenBuffer.search(query, ignoreCase)
 
     /**
+     * Searches visible rows and scrollback buffer for matching text occurrences using [SearchOptions] synchronously.
+     */
+    fun searchSync(
+        query: String,
+        options: SearchOptions,
+    ): List<TerminalMatch> = screenBuffer.search(query, options)
+
+    /**
      * Searches visible rows and scrollback buffer for matching text occurrences.
      */
     suspend fun search(
@@ -686,6 +729,16 @@ class TerminalEmulator(
         ignoreCase: Boolean = true,
     ): List<TerminalMatch> = mutex.withLock {
         searchSync(query, ignoreCase)
+    }
+
+    /**
+     * Searches visible rows and scrollback buffer for matching text occurrences using [SearchOptions].
+     */
+    suspend fun search(
+        query: String,
+        options: SearchOptions,
+    ): List<TerminalMatch> = mutex.withLock {
+        searchSync(query, options)
     }
 
     /**
@@ -879,6 +932,8 @@ data class TerminalScreenState(
     val cursorShapeOverridden: Boolean = false,
     val dynamicPaletteOverrides: Map<Int, Int> = emptyMap(),
     val graphemeClusteringEnabled: Boolean = true,
+    val progress: TerminalProgress? = null,
+    val themeReportingEnabled: Boolean = false,
 ) {
     companion object {
         fun from(
@@ -902,6 +957,8 @@ data class TerminalScreenState(
             cursorShapeOverridden: Boolean = false,
             dynamicPaletteOverrides: Map<Int, Int> = emptyMap(),
             graphemeClusteringEnabled: Boolean = buffer.graphemeClusteringEnabled,
+            progress: TerminalProgress? = null,
+            themeReportingEnabled: Boolean = false,
         ): TerminalScreenState {
             var contentHeight = 0
             for (i in 0 until buffer.rows) {
@@ -940,8 +997,61 @@ data class TerminalScreenState(
                 cursorShapeOverridden = cursorShapeOverridden,
                 dynamicPaletteOverrides = dynamicPaletteOverrides,
                 graphemeClusteringEnabled = graphemeClusteringEnabled,
+                progress = progress,
+                themeReportingEnabled = themeReportingEnabled,
             )
         }
+    }
+
+    /**
+     * Extracts the output text of the most recent command delimited by OSC 133 `C` (output start)
+     * and `D`/`A` (command finished or next prompt start), matching [ScreenBuffer.extractLastCommandOutput].
+     */
+    fun extractLastCommandOutput(): String? {
+        val lastOutputIdx = promptMarks.indexOfLast { it.type == PromptMarkType.OUTPUT_START }
+        if (lastOutputIdx < 0) return null
+        val startMark = promptMarks[lastOutputIdx]
+        var endMark: PromptMark? = null
+        for (i in (lastOutputIdx + 1) until promptMarks.size) {
+            if (promptMarks[i].type == PromptMarkType.COMMAND_FINISHED ||
+                promptMarks[i].type == PromptMarkType.PROMPT_START
+            ) {
+                endMark = promptMarks[i]
+                break
+            }
+        }
+        val totalLines = scrollback.size + rows.size
+        if (totalLines <= 0) return null
+        val startLine = startMark.absLine.coerceIn(0, totalLines - 1)
+        val endLine = (endMark?.absLine ?: (scrollback.size + cursorRow)).coerceIn(startLine, totalLines - 1)
+        val startCol = startMark.col
+        val endCol = endMark?.col ?: cursorCol
+
+        val lines = ArrayList<String>()
+        for (absIdx in startLine..endLine) {
+            val rowCells = if (absIdx < scrollback.size) {
+                scrollback[absIdx]
+            } else {
+                rows[absIdx - scrollback.size]
+            }
+            val fromCol = if (absIdx == startLine) startCol.coerceIn(0, rowCells.size) else 0
+            val toCol = if (absIdx == endLine) endCol.coerceIn(fromCol, rowCells.size) else rowCells.size
+            val sb = StringBuilder()
+            for (c in fromCol until toCol) {
+                val cell = rowCells[c]
+                if (!cell.isWideSpacer) {
+                    sb.append(cell.glyphString())
+                }
+            }
+            lines.add(sb.toString().trimEnd())
+        }
+        while (lines.isNotEmpty() && lines.first().isEmpty()) {
+            lines.removeAt(0)
+        }
+        while (lines.isNotEmpty() && lines.last().isEmpty()) {
+            lines.removeAt(lines.lastIndex)
+        }
+        return lines.joinToString("\n")
     }
 
     fun getRow(index: Int): Array<TerminalCell>? = rows.getOrNull(index)

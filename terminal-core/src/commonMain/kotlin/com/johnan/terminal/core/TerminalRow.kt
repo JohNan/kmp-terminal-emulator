@@ -141,12 +141,6 @@ internal class TerminalRow(
         extraClusters?.get(index)?.let { sb.append(it) }
     }
 
-    internal fun charMatches(index: Int, target: Char, ignoreCase: Boolean): Boolean {
-        val cp = codepoints[index]
-        val ch = if (cp in 0..0xFFFF) cp.toChar() else ' '
-        return ch.equals(target, ignoreCase)
-    }
-
     operator fun get(index: Int): TerminalCell {
         val cp = codepoints[index]
         val fg = fgRaw[index]

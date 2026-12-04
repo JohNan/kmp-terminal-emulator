@@ -78,6 +78,8 @@ data class SearchState(
     val query: String = "",
     val matches: List<TerminalMatch> = emptyList(),
     val currentMatchIndex: Int = -1,
+    val options: SearchOptions = SearchOptions(),
+    val regexError: String? = null,
 )
 
 data class PasteConfirmationState(

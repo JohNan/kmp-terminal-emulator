@@ -144,7 +144,7 @@ A secure, high-performance Android SSH & SFTP client with hardware-backed encryp
 
 - **Decoupled Tiered Architecture**: 
   - `:terminal-core`: Pure Kotlin multiplatform terminal state machine, screen buffer, ANSI/VT100 parser, `TerminalPalette`, and text selection models (`TerminalSelection`, `TerminalSelectionLogic`, `PointerMouseEvent`, `MouseButton`). Zero UI dependencies. Compiles to native C-ABI shared (`libterminal_core.so` / `libterminal_core.dylib`) and static (`libterminal_core.a`) libraries on Linux and macOS.
-  - `:terminal-ui`: Hardware-accelerated Compose Multiplatform canvas renderer, desktop mouse & touch gesture recognizers, platform-native input capture with mouse soft-keyboard suppression, selection overlays, toolbar key bars, automatic DECSCUSR dynamic cursor shape mapping, OSC 10/11/12 live color overrides, OSC 133 prompt mark gutter indicators, cluster-aware `TerminalGlyphCache` LRU, and Kitty Progressive Keyboard + xterm hardware modifier input dispatch.
+  - `:terminal-ui`: Hardware-accelerated Compose Multiplatform canvas renderer, desktop mouse & touch gesture recognizers, platform-native input capture with mouse soft-keyboard suppression, selection overlays, `TerminalSearchBar` & multi-row `SearchOverlay`, `OSC 9;4` top progress bar, `DEC Mode 2031` dark/light theme reporting, `OSC 133` prompt mark gutter indicators & viewport navigation (`TerminalPromptActions`), toolbar key bars, automatic DECSCUSR dynamic cursor shape mapping, OSC 10/11/12 live color overrides, cluster-aware `TerminalGlyphCache` LRU, and Kitty Progressive Keyboard + xterm hardware modifier input dispatch.
   - `:terminal-tui`: Low-allocation differential ANSI terminal UI renderer, 24-bit TrueColor, offscreen grid surface (`TuiSurface`) with full UAX #29 grapheme cluster tracking (`extraCluster`, `getGlyphString`), extended underline styles (`UnderlineStyle` / SGR `4:x`), 24-bit underline RGB (SGR `58;2;r;g;b`), overline (SGR `53`), OSC 8 explicit hyperlinks, and raw VT100 / SGR input parser (`TuiInputParser`).
 - **Native C-ABI & Zero-Allocation FFI Interop**:
   - Direct C-ABI dynamic and static library exports from `:terminal-core` for non-JVM / non-Compose runtimes.
@@ -158,12 +158,12 @@ A secure, high-performance Android SSH & SFTP client with hardware-backed encryp
   - Ambient Compose propagation via `LocalTerminalUiConfig`.
 - **Reactive State & Attention Events**:
   - `screenState` StateFlow emitting immutable buffer snapshots on change.
-  - Reactive shell integration flows: `currentWorkingDirectory` (`StateFlow<String?>`), `lastExitCode` (`StateFlow<Int?>`), and `isCommandRunning` (`StateFlow<Boolean>`).
+  - Reactive shell integration & status flows: `currentWorkingDirectory` (`StateFlow<String?>`), `lastExitCode` (`StateFlow<Int?>`), `isCommandRunning` (`StateFlow<Boolean>`), and `progress` (`StateFlow<TerminalProgress?>` for `OSC 9;4`).
   - Reactive event flows: `attentionEvents` (OSC 9 / OSC 777 desktop notifications), `bellEvents` / `bellCount`, `clipboardEvents` / `clipboardWriteCount`, and `windowTitle`.
 - **Semantic Shell Integration & Explicit Hyperlinks**:
   - **OSC 8 Explicit Hyperlinks**: Supports inline explicit URL hyperlinks (`\e]8;[params];<url>\e\` or `\e]8;[params];<url>\a`), populating `TerminalCell.hyperlinkUrl`. `ScreenBuffer.getUrlRanges(row)` and `ScreenBuffer.extractUrl(row, range)` return explicit URLs via `UrlRange.url` without colliding with regex-detected plain-text URLs on the same line, complete with automatic `TerminalRenderer` / `TerminalCanvas` click handling and reflow preservation.
   - **OSC 7 & OSC 9;9 Current Working Directory**: Parses shell working directory URIs (`\e]7;file://hostname/path\a`) with RFC 3986 percent-decoding (including multibyte UTF-8) and Windows Terminal / ConEmu markers (`\e]9;9;"path"\a`), updating `TerminalEmulator.currentWorkingDirectory` silently without triggering desktop notification events.
-  - **OSC 133 Semantic Prompt Marks (FTCS)**: Full FinalTerm semantic shell integration (`133;A` prompt start, `133;B` command start, `133;C` output start, `133;D;[exitCode]` command finished). Tracks execution status in `isCommandRunning` and `lastExitCode`, records `PromptMark` boundaries, enables prompt navigation (`findPreviousPromptLine()`, `findNextPromptLine()`), and cleanly isolates command output via `extractLastCommandOutput()` excluding prompts and typed commands.
+  - **OSC 133 Semantic Prompt Marks (FTCS)**: Full FinalTerm semantic shell integration (`133;A` prompt start, `133;B` command start, `133;C` output start, `133;D;[exitCode]` command finished). Tracks execution status in `isCommandRunning` and `lastExitCode`, records `PromptMark` boundaries, enables prompt navigation (`findPreviousPromptLine()`, `findNextPromptLine()`, `TerminalPromptActions`, and `Ctrl+Shift+Up`/`Down` in `TerminalRenderer`), and cleanly isolates command output via `TerminalEmulator.extractLastCommandOutput()` and `TerminalScreenState.extractLastCommandOutput()` excluding prompts and typed commands.
 - **Text Selection & Clipboard Management**:
   - Multi-line text selection overlay with visual start/end handle indicators.
   - Touch drag-selection with long-press activation, plus desktop mouse direct drag-selection, double-click word selection (`TerminalSelectionLogic.findWordBounds` / `selectWord`), triple-click line selection (`TerminalSelectionLogic.selectLine`), `Shift`+drag bypass during mouse tracking, and `SelectionController.onSelectRange` range callbacks.
@@ -175,6 +175,9 @@ A secure, high-performance Android SSH & SFTP client with hardware-backed encryp
   - Extended Underline Styles & Colors (SGR 4:x / 21 / 58:2): ITU-T T.416 sub-parameter styled underlines (`4:0` none, `4:1` single, `4:2`/`21` double, `4:3` curly, `4:4` dotted, `4:5` dashed) with 24-bit TrueColor underline coloring (`58:2::r:g:b` / `58:5:c` and reset `59`).
   - Dynamic Cursor Shapes & Blinking (DECSCUSR `\e[ q`): Dynamic cursor shape switching (`CursorShape.BLOCK`, `CursorShape.UNDERLINE`, `CursorShape.BEAM`), configurable blink animation (`TerminalCursorConfig.blink`, `blinkRateMs`, `lockStyle`), and hollow block cursor rendering when unfocused.
   - Synchronized Output (DEC Mode 2026 `\e[?2026h` / `\e[?2026l`): Atomic screen updates eliminating tearing and flickering during high-frequency frame rendering in modern CLI and TUI apps.
+  - **Regex, Whole-Word, Multi-Line Wrapped & Non-BMP/Wide Search**: `SearchOptions(ignoreCase, useRegex, wholeWord)`, `validateSearchRegex`, and `SearchState(..., options, regexError)` across `ScreenBuffer.search` and `TerminalEmulator.searchSync` / `search`, paired with `TerminalSearchBar`, `stepSearchMatchIndex`, `executeSearchState`, multi-row wrapped `SearchOverlay(..., cols)`, and `Ctrl+F` / `Cmd+F` / `Ctrl+Shift+F` shortcut interception in `TerminalRenderer`.
+  - **Task Progress Reporting (`OSC 9;4`)**: Parses ConEmu / Windows Terminal `OSC 9;4` progress states (`TerminalProgressState`: `NORMAL`, `ERROR`, `INDETERMINATE`, `PAUSED`) into `TerminalProgress`, exposed via `TerminalEmulator.progress` and `TerminalScreenState.progress`, and rendered as a slim 3dp top bar when `TerminalRenderOptimizationConfig.showProgressBar = true`.
+  - **Dark/Light Theme Reporting (`DEC Mode 2031` & `CSI ? 996 n`)**: Tracks mode `2031` (`CSI ? 2031 h/l` + `DECRQM`), answers `CSI ? 996 n` DSR queries (`\e[?997;1n` dark / `\e[?997;2n` light), exposes `themeReportingEnabled`, `isDarkTheme`, and `reportThemeChanged(isDark)` on `TerminalEmulator`, and wires `TerminalRenderer.onThemeChanged` to `isSystemInDarkTheme()`.
   - Focus Reporting (DEC Mode 1004 `\e[?1004h` / `\e[?1004l`): Emits `\e[I` on terminal window/input focus gain and `\e[O` on focus loss.
   - Terminal Capabilities & Query Modes: Primary & Secondary Device Attributes (DA1 / DA2 `\e[>c`), Device Status Reports (`DSR 5`/`6`), Terminal Version reporting (XTVERSION `\e[>0q` -> `TerminalEmulator.TERMINAL_VERSION`), Soft Reset (`DECSTR`), and DEC Request Mode (DECRQM `\e[?<mode>$p`).
   - SGR Mouse Tracking (1006) and legacy xterm mouse tracking via `PointerMouseEvent` and `MouseButton` (`LEFT`, `MIDDLE`, `RIGHT`, `NONE`) with `encode(sgrMode)` supporting press, release, drag, wheel, and Shift/Alt/Ctrl modifiers.
@@ -338,6 +341,7 @@ fun TerminalScreen(emulator: TerminalEmulator) {
         }
         render {
             showPromptMarks = true // 3dp left gutter indicators for OSC 133 semantic prompts
+            showProgressBar = true // 3dp top progress indicator for OSC 9;4 progress reporting
         }
     }
 
@@ -363,7 +367,8 @@ fun TerminalScreen(emulator: TerminalEmulator) {
 - **Dynamic Cursor Shapes (`DECSCUSR`)**: `TerminalRenderer` automatically maps `terminalState.cursorShape` (`CursorShape.BLOCK`, `UNDERLINE`, `BEAM`) to `TerminalCursorStyle` unless explicitly overridden by `config.cursor.style`.
 - **Dynamic Color Overrides (`OSC 10/11/12`)**: Live background (`terminalState.dynamicBackgroundRgb`) and cursor (`terminalState.dynamicCursorRgb`) colors emitted by shells and utilities are applied directly during canvas rendering.
 - **Semantic Prompt Marks (`OSC 133`)**: When `render.showPromptMarks = true` (default), 3dp status bars appear in the left gutter next to command lines (green for `exitCode == 0`, red for non-zero exit codes, cyan while awaiting completion).
-```
+- **Task Progress Bar (`OSC 9;4`)**: When `render.showProgressBar = true` (default), `TerminalRenderer` draws a slim 3dp top progress indicator reflecting `terminalState.progress` (`NORMAL`, `ERROR`, `INDETERMINATE`, `PAUSED`).
+- **Dark/Light Theme Reporting (`DEC Mode 2031` / `CSI ? 996 n`)**: `TerminalRenderer` observes `isSystemInDarkTheme()` via `onThemeChanged` (and automatically emits `\u001B[?997;1n` / `\u001B[?997;2n` when `terminalState.themeReportingEnabled` is active).
 
 ### 3. Text Selection and Copy Mode
 
@@ -709,6 +714,164 @@ surface.drawText(0, 0, "cafe\u0301 \u26A0\uFE0F", fgRgb = 0xFFFFFF, bgRgb = 0x00
 val glyph = surface.getGlyphString(0, 3) // "e\u0301"
 val ansiFrame = TuiAnsiRenderer().render(surface)
 ```
+
+### 12. Regex, Whole-Word & Multi-Line Search (`terminal-core` & `terminal-ui`)
+
+Search visible rows and scrollback across soft-wrapped lines and non-BMP/wide glyphs with `SearchOptions`, validate regex patterns with `validateSearchRegex`, and wire `TerminalSearchBar` + `SearchOverlay` into `TerminalRenderer` (with built-in `Ctrl+F` / `Cmd+F` / `Ctrl+Shift+F` shortcut interception):
+
+```kotlin
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import com.johnan.terminal.core.SearchOptions
+import com.johnan.terminal.core.SearchState
+import com.johnan.terminal.core.TerminalEmulator
+import com.johnan.terminal.core.validateSearchRegex
+import com.johnan.terminal.ui.SearchOverlay
+import com.johnan.terminal.ui.TerminalRenderer
+import com.johnan.terminal.ui.TerminalSearchBar
+import com.johnan.terminal.ui.executeSearchState
+import com.johnan.terminal.ui.stepSearchMatchIndex
+
+@Composable
+fun SearchableTerminal(emulator: TerminalEmulator) {
+    val terminalState by emulator.screenState.collectAsState()
+    var searchState by remember { mutableStateOf(SearchState()) }
+
+    val options = SearchOptions(ignoreCase = true, useRegex = true, wholeWord = false)
+    val syntaxError = validateSearchRegex("error:\\s+\\d+") // null when valid
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        if (searchState.isVisible) {
+            TerminalSearchBar(
+                searchState = searchState,
+                onQueryChange = { query ->
+                    searchState = executeSearchState(
+                        currentState = searchState.copy(query = query),
+                        search = { q, opts -> emulator.searchSync(q, opts) },
+                    )
+                },
+                onOptionsChange = { newOptions ->
+                    searchState = executeSearchState(
+                        currentState = searchState.copy(options = newOptions),
+                        search = { q, opts -> emulator.searchSync(q, opts) },
+                    )
+                },
+                onNextMatch = { searchState = stepSearchMatchIndex(searchState, delta = 1) },
+                onPreviousMatch = { searchState = stepSearchMatchIndex(searchState, delta = -1) },
+                onClose = { searchState = searchState.copy(isVisible = false) },
+            )
+        }
+
+        TerminalRenderer(
+            terminalState = terminalState,
+            searchState = searchState,
+            onSearch = { query, opts -> emulator.searchSync(query, opts) },
+            onSearchStateChange = { searchState = it },
+            onSearchOpen = { searchState = searchState.copy(isVisible = true) },
+            onInput = { /* send to PTY */ },
+            onArrowKey = { _, _ -> },
+            onLog = {},
+            modifier = Modifier.weight(1f).fillMaxSize(),
+        )
+    }
+}
+```
+
+> [!NOTE]
+> `SearchOverlay(..., cols = terminalState.cols)` splits multi-row wrapped matches across line boundaries automatically. `emulator.search(query, options)` is also available as a `suspend` companion to `searchSync(query, options)`.
+
+### 13. Task Progress Reporting (`OSC 9;4`)
+
+Applications and build tools emit `OSC 9;4;<state>;<progress>` sequences to report task progress (`NORMAL`, `ERROR`, `INDETERMINATE`, `PAUSED`). `TerminalEmulator.progress` and `TerminalScreenState.progress` publish `TerminalProgress?`, and `TerminalRenderer` displays a slim 3dp top progress indicator when `showProgressBar = true` (default):
+
+```kotlin
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import com.johnan.terminal.core.TerminalProgressState
+import com.johnan.terminal.ui.terminalUiConfig
+
+// Observe progress reactively in Compose or Kotlin
+val progress by emulator.progress.collectAsState()
+when (progress?.state) {
+    TerminalProgressState.NORMAL -> println("Progress: ${progress?.progress}%")
+    TerminalProgressState.ERROR -> println("Error at ${progress?.progress}%")
+    TerminalProgressState.INDETERMINATE -> println("Working...")
+    TerminalProgressState.PAUSED -> println("Paused at ${progress?.progress}%")
+    null -> println("No active progress bar")
+}
+
+// Configure the built-in 3dp top indicator in TerminalRenderer
+val uiConfig = terminalUiConfig {
+    render {
+        showProgressBar = true // Set false to hide the built-in top indicator
+    }
+}
+```
+
+### 14. Dark/Light Theme Reporting (`DEC Mode 2031` & `CSI ? 996 n`)
+
+Modern CLI tools (`neovim`, `fish`, `delta`) query and subscribe to OS color scheme changes via `CSI ? 996 n` and DEC Mode `2031` (`\u001B[?2031h` / `\u001B[?2031l`, queryable via DECRQM):
+
+```kotlin
+// Core emulator theme state and notification helper
+emulator.processOutputSync("\u001B[?2031h") // Enable runtime theme change reporting
+val enabled = emulator.themeReportingEnabled // true (also in terminalState.themeReportingEnabled)
+val isDark = emulator.isDarkTheme
+
+// Returns "\u001B[?997;1n" (dark) or "\u001B[?997;2n" (light) when themeReportingEnabled is true
+val notification = emulator.reportThemeChanged(isDark = true)
+notification?.let { response -> /* forward to PTY */ }
+
+// Compose integration: TerminalRenderer tracks isSystemInDarkTheme()
+TerminalRenderer(
+    terminalState = terminalState,
+    onThemeChanged = { systemIsDark ->
+        emulator.reportThemeChanged(systemIsDark)?.let { /* forward to PTY */ }
+    }, // When omitted and terminalState.themeReportingEnabled is true, emits \e[?997;1n / 2n via onInput
+    onInput = { /* send to PTY */ },
+    onArrowKey = { _, _ -> },
+    onLog = {},
+)
+```
+
+### 15. OSC 133 Viewport Prompt Navigation & Copy Last Output
+
+Navigate between `OSC 133` prompt marks in the Compose viewport with `Ctrl+Shift+Up` / `Ctrl+Shift+Down` or programmatic `TerminalPromptActions`, and copy the most recent command output directly from `TerminalScreenState`:
+
+```kotlin
+import com.johnan.terminal.ui.TerminalPromptActions
+import com.johnan.terminal.ui.TerminalRenderer
+
+var promptActions: TerminalPromptActions? = null
+
+// Extract last command output directly from any immutable TerminalScreenState snapshot
+val lastOutput: String? = terminalState.extractLastCommandOutput()
+
+TerminalRenderer(
+    terminalState = terminalState,
+    onCopyLastCommandOutput = { outputText ->
+        // Copy extracted command output to platform clipboard
+    },
+    onPromptActionsAvailable = { actions ->
+        promptActions = actions
+        // actions.jumpToPreviousPrompt()
+        // actions.jumpToNextPrompt()
+        // actions.copyLastCommandOutput()
+    },
+    onInput = { /* send to PTY */ },
+    onArrowKey = { _, _ -> },
+    onLog = {},
+)
+```
+
+Lower-level helpers (`findPreviousPromptLine`, `findNextPromptLine`, `currentViewportTopLine`, `calculatePromptScrollTargetPx`, `resolveTerminalShortcut`, and `TerminalShortcut`) are also exposed in `:terminal-ui` for custom keybindings and toolbars.
 
 ---
 

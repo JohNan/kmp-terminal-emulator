@@ -664,6 +664,7 @@ fun TerminalCanvas(
                 totalRows = allRows.size,
                 scrollState = scrollState,
                 viewportHeightPx = viewportHeightPx,
+                cols = terminalCols,
                 modifier =
                     Modifier
                         .fillMaxWidth()

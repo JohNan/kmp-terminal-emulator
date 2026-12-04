@@ -52,6 +52,7 @@ class TerminalUiConfigTest {
         // Render optimization
         assertEquals(200, config.render.cacheRowBatchCapacity)
         assertTrue(config.render.showPromptMarks)
+        assertTrue(config.render.showProgressBar)
     }
 
     @Test
@@ -89,6 +90,7 @@ class TerminalUiConfigTest {
             render {
                 cacheRowBatchCapacity = 500
                 showPromptMarks = false
+                showProgressBar = false
             }
             colorScheme = TerminalColorScheme.SOLARIZED_DARK
         }
@@ -120,6 +122,7 @@ class TerminalUiConfigTest {
 
         assertEquals(500, config.render.cacheRowBatchCapacity)
         assertFalse(config.render.showPromptMarks)
+        assertFalse(config.render.showProgressBar)
         assertEquals(TerminalColorScheme.SOLARIZED_DARK, config.colorScheme)
     }
 
@@ -156,5 +159,25 @@ class TerminalUiConfigTest {
             }
         }
         assertTrue(enabledConfig.render.showPromptMarks)
+    }
+
+    @Test
+    fun testShowProgressBarConfiguration() {
+        val defaultConfig = TerminalUiConfig.DEFAULT
+        assertTrue(defaultConfig.render.showProgressBar)
+
+        val disabledConfig = terminalUiConfig {
+            render {
+                showProgressBar = false
+            }
+        }
+        assertFalse(disabledConfig.render.showProgressBar)
+
+        val enabledConfig = terminalUiConfig {
+            render {
+                showProgressBar = true
+            }
+        }
+        assertTrue(enabledConfig.render.showProgressBar)
     }
 }
