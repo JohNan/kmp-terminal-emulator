@@ -41,6 +41,7 @@ data class TerminalCursorConfig(
     val blink: Boolean = true,
     val blinkRateMs: Long = 500L,
     val overrideColor: Color? = null,
+    val lockStyle: Boolean = false,
 )
 
 /**
@@ -129,6 +130,7 @@ class TerminalUiConfigBuilder {
             blink = cursor.blink
             blinkRateMs = cursor.blinkRateMs
             overrideColor = cursor.overrideColor
+            lockStyle = cursor.lockStyle
         }
         builder.init()
         cursor = builder.build()
@@ -195,8 +197,9 @@ class TerminalCursorConfigBuilder {
     var blink: Boolean = true
     var blinkRateMs: Long = 500L
     var overrideColor: Color? = null
+    var lockStyle: Boolean = false
 
-    fun build() = TerminalCursorConfig(style, blink, blinkRateMs, overrideColor)
+    fun build() = TerminalCursorConfig(style, blink, blinkRateMs, overrideColor, lockStyle)
 }
 
 class TerminalGestureConfigBuilder {

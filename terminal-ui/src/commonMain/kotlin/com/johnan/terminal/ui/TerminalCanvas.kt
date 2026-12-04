@@ -4,13 +4,16 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,6 +46,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.IntOffset
@@ -67,6 +71,7 @@ import com.johnan.terminal.core.TerminalSelectionLogic
 import com.johnan.terminal.core.UnderlineStyle
 import com.johnan.terminal.core.UrlRange
 import com.johnan.terminal.core.toComposeColor
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -462,6 +467,11 @@ fun TerminalCanvas(
     onStartDirectTouchSelection: (row: Int, col: Int) -> Unit = DefaultStartDirectTouchSelection,
     onRequestFocusOnly: () -> Unit = onRequestFocus,
     onPointerMouseEvent: ((PointerMouseEvent) -> Unit)? = null,
+    isFocused: Boolean = true,
+    cursorBlink: Boolean = false,
+    cursorBlinkRateMs: Long = 500L,
+    contentPadding: PaddingValues = PaddingValues(0.dp),
+    cacheRowBatchCapacity: Int = 200,
 ) {
     // Get terminal dimensions
     val terminalCols = terminalState.cols
@@ -548,27 +558,34 @@ fun TerminalCanvas(
     // Optimization: Reuse ArrayList for batch calculation to avoid allocations on cache miss
     val batchListBuilder = remember { ArrayList<RenderBatch>() }
 
-    // Optimization: Cache render batches and measured text layout to avoid recalculating on every draw.
-    // Using a LinkedHashMap with LRU eviction prevents memory leaks while keeping recent rows ready.
-    // Invalidating on colorScheme/isDark/baseTextStyle changes ensures colors and fonts are correct.
-    val renderBatchCache = remember(colorScheme, isDark, baseTextStyle) {
-        mutableMapOf<Array<TerminalCell>, RowRenderData>()
-    }
-
-    // Optimization: Pre-calculate standard ANSI colors to avoid expensive lookup/conversion in the draw loop
-    val ansiColors = remember(colorScheme, isDark) {
-        calculateAnsiColors(colorScheme, isDark)
-    }
-    val verticalOffset = 0f
-
-    val isCopyMode = selectionState !is SelectionState.None
-
     // Optimization: Calculate terminal background once to use for both container background
     // and overdraw prevention check.
     val terminalBackgroundColor =
         terminalState.dynamicBackgroundRgb?.let { Color(0xFF000000 or it.toLong()) }
             ?: colorScheme?.background
             ?: (if (isDark) Color(0xFF0D1117) else Color(0xFF1E1E1E))
+
+    // Optimization: Cache render batches and measured text layout to avoid recalculating on every draw.
+    // Using a LinkedHashMap with LRU eviction prevents memory leaks while keeping recent rows ready.
+    // Invalidating on colorScheme/isDark/baseTextStyle/terminalBackgroundColor/palette overrides keeps colors & fonts accurate.
+    val renderBatchCache = remember(
+        colorScheme,
+        isDark,
+        baseTextStyle,
+        terminalBackgroundColor,
+        terminalState.dynamicPaletteOverrides,
+    ) {
+        mutableMapOf<Array<TerminalCell>, RowRenderData>()
+    }
+    val batchCacheCap = cacheRowBatchCapacity.coerceAtLeast(16)
+
+    // Optimization: Pre-calculate standard ANSI colors to avoid expensive lookup/conversion in the draw loop
+    val ansiColors = remember(colorScheme, isDark, terminalState.dynamicPaletteOverrides) {
+        calculateAnsiColors(colorScheme, isDark, terminalState.dynamicPaletteOverrides)
+    }
+    val verticalOffset = 0f
+
+    val isCopyMode = selectionState !is SelectionState.None
 
     val currentTerminalColsState = rememberUpdatedState(terminalCols)
     val currentTerminalCols by currentTerminalColsState
@@ -586,72 +603,520 @@ fun TerminalCanvas(
     val currentAllRowsState = rememberUpdatedState(allRows)
     val currentAllRows by currentAllRowsState
 
+    var sgrBlinkVisible by remember { mutableStateOf(true) }
+    val hasBlinkingText by remember(scrollState, cellHeight, viewportHeightPx) {
+        derivedStateOf {
+            val rows = currentAllRowsState.value
+            val resolvedViewport = if (viewportHeightPx > 0f) {
+                viewportHeightPx
+            } else if (scrollState.viewportSize > 0) {
+                scrollState.viewportSize.toFloat()
+            } else {
+                (cellHeight * rows.size - scrollState.maxValue).coerceAtLeast(cellHeight)
+            }
+            val range = calculateVisibleRowRange(
+                scrollOffset = scrollState.value.toFloat(),
+                viewportHeight = resolvedViewport,
+                cellHeight = cellHeight,
+                totalRows = rows.size,
+                overscanRows = 1,
+            )
+            var found = false
+            for (rowIdx in range) {
+                val row = rows.getOrNull(rowIdx) ?: continue
+                for (colIdx in 0 until row.size) {
+                    if (row[colIdx].blink) {
+                        found = true
+                        break
+                    }
+                }
+                if (found) break
+            }
+            found
+        }
+    }
+    LaunchedEffect(hasBlinkingText) {
+        sgrBlinkVisible = true
+        if (hasBlinkingText) {
+            while (true) {
+                delay(500L)
+                sgrBlinkVisible = !sgrBlinkVisible
+            }
+        }
+    }
+
+    var cursorBlinkVisible by remember { mutableStateOf(true) }
+    LaunchedEffect(
+        cursorBlink,
+        cursorBlinkRateMs,
+        isFocused,
+        enabled,
+        terminalState.cursorRow,
+        terminalState.cursorCol,
+    ) {
+        cursorBlinkVisible = true
+        if (cursorBlink && isFocused && enabled) {
+            val intervalMs = cursorBlinkRateMs.coerceAtLeast(100L)
+            while (true) {
+                delay(intervalMs)
+                cursorBlinkVisible = !cursorBlinkVisible
+            }
+        }
+    }
+
     var isHoveringUrl by remember { mutableStateOf(false) }
 
-    // Scrollable container with terminal background from color scheme
+    // Outer container with terminal background and content padding
     Box(
         modifier =
             modifier
                 .fillMaxSize()
-                .semantics { contentDescription = "Terminal canvas" }
-                .verticalScroll(
-                    scrollState,
-                    enabled = selectionState is SelectionState.None || selectionState is SelectionState.CopyModeActive,
-                )
                 .background(terminalBackgroundColor)
-                .pointerHoverIcon(if (isHoveringUrl) PointerIcon.Hand else PointerIcon.Text)
-                // Copy-mode gestures (outer to standard pointerInput so mouse multi-click takes priority)
-                .then(
-                    if (isCopyMode) {
-                        Modifier.terminalGestures(
-                            selectionState = selectionState,
-                            terminalCols = terminalCols,
-                            allRows = allRows,
-                            cellWidth = cellWidth,
-                            cellHeight = cellHeight,
-                            scrollbackLineCount = scrollbackLineCount,
-                            verticalOffset = verticalOffset,
-                            onSingleTap = currentOnSingleTap,
-                            onStartDraggingStartCursor = currentOnStartDraggingStartCursor,
-                            onUpdateStartCursor = currentOnUpdateStartCursor,
-                            onFinalizeStartCursor = currentOnFinalizeStartCursor,
-                            onStartDraggingEndCursor = currentOnStartDraggingEndCursor,
-                            onUpdateEndCursor = currentOnUpdateEndCursor,
-                            onFinalizeEndCursor = currentOnFinalizeEndCursorAndCopy,
-                            onExitCopyMode = currentOnExitCopyMode,
-                        )
-                    } else {
-                        Modifier
-                    },
-                )
-                // Standard mode gestures: long-press touch selection, desktop mouse selection, and tracking
-                .pointerInput(
-                    terminalState.mouseTrackingMode,
-                    effectiveGestureConfig,
-                ) {
-                    val isMouseTracking = terminalState.mouseTrackingMode != MouseTrackingMode.None
-                    val clickTracker = MouseClickTracker()
-                    if (isMouseTracking) {
-                        awaitPointerEventScope {
-                            while (true) {
-                                val downEvent = awaitFirstDown(requireUnconsumed = false)
-                                if (downEvent.type == PointerType.Mouse) {
-                                    val downButtonsEvent = currentEvent
-                                    val isShiftBypass = downButtonsEvent.keyboardModifiers.isShiftPressed
-                                    if (isShiftBypass &&
-                                        downButtonsEvent.buttons.isPrimaryPressed &&
-                                        currentGestureConfig.enableMouseDirectSelection
-                                    ) {
-                                        val wasSelectionNone = currentSelectionState is SelectionState.None
-                                        if (wasSelectionNone ||
-                                            currentSelectionState is SelectionState.SelectionComplete
+                .padding(contentPadding),
+    ) {
+        // Scrollable container with terminal background from color scheme
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .semantics { contentDescription = "Terminal canvas" }
+                    .verticalScroll(
+                        scrollState,
+                        enabled =
+                            selectionState is SelectionState.None ||
+                                selectionState is SelectionState.CopyModeActive,
+                    )
+                    .background(terminalBackgroundColor)
+                    .pointerHoverIcon(if (isHoveringUrl) PointerIcon.Hand else PointerIcon.Text)
+                    // Copy-mode gestures (outer to standard pointerInput so mouse multi-click takes priority)
+                    .then(
+                        if (isCopyMode) {
+                            Modifier.terminalGestures(
+                                selectionState = selectionState,
+                                terminalCols = terminalCols,
+                                allRows = allRows,
+                                cellWidth = cellWidth,
+                                cellHeight = cellHeight,
+                                scrollbackLineCount = scrollbackLineCount,
+                                verticalOffset = verticalOffset,
+                                onSingleTap = currentOnSingleTap,
+                                onStartDraggingStartCursor = currentOnStartDraggingStartCursor,
+                                onUpdateStartCursor = currentOnUpdateStartCursor,
+                                onFinalizeStartCursor = currentOnFinalizeStartCursor,
+                                onStartDraggingEndCursor = currentOnStartDraggingEndCursor,
+                                onUpdateEndCursor = currentOnUpdateEndCursor,
+                                onFinalizeEndCursor = currentOnFinalizeEndCursorAndCopy,
+                                onExitCopyMode = currentOnExitCopyMode,
+                            )
+                        } else {
+                            Modifier
+                        },
+                    )
+                    // Standard mode gestures: long-press touch selection, desktop mouse selection, and tracking
+                    .pointerInput(
+                        terminalState.mouseTrackingMode,
+                        effectiveGestureConfig,
+                    ) {
+                        val isMouseTracking = terminalState.mouseTrackingMode != MouseTrackingMode.None
+                        val clickTracker = MouseClickTracker()
+                        if (isMouseTracking) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val downEvent = awaitFirstDown(requireUnconsumed = false)
+                                    if (downEvent.type == PointerType.Mouse) {
+                                        val downButtonsEvent = currentEvent
+                                        val isShiftBypass = downButtonsEvent.keyboardModifiers.isShiftPressed
+                                        if (isShiftBypass &&
+                                            downButtonsEvent.buttons.isPrimaryPressed &&
+                                            currentGestureConfig.enableMouseDirectSelection
                                         ) {
+                                            val wasSelectionNone = currentSelectionState is SelectionState.None
+                                            if (wasSelectionNone ||
+                                                currentSelectionState is SelectionState.SelectionComplete
+                                            ) {
+                                                handleMousePrimarySelectionAndMultiClick(
+                                                    downEvent = downEvent,
+                                                    clickTracker = clickTracker,
+                                                    wasSelectionNone = wasSelectionNone,
+                                                    allowSingleClickUrlAndTap = false,
+                                                    selController = currentSelectionController,
+                                                    cellWidthState = currentCellWidthState,
+                                                    cellHeightState = currentCellHeightState,
+                                                    verticalOffsetState = currentVerticalOffsetState,
+                                                    terminalColsState = currentTerminalColsState,
+                                                    terminalState = currentTerminalStateHolder,
+                                                    allRowsState = currentAllRowsState,
+                                                    gestureConfigState = currentGestureConfigState,
+                                                    onRequestFocusOnlyState = currentOnRequestFocusOnlyState,
+                                                    onUrlClickState = currentOnUrlClickState,
+                                                    onSingleTapState = currentOnSingleTapState,
+                                                )
+                                            }
+                                            continue
+                                        } else if (!isShiftBypass && currentSelectionState is SelectionState.None) {
+                                            if (currentCellWidth <= 0f ||
+                                                currentCellHeight <= 0f ||
+                                                currentTotalRows <= 0 ||
+                                                currentTerminalCols <= 0
+                                            ) {
+                                                continue
+                                            }
+                                            downEvent.consume()
+                                            currentOnRequestFocusOnly()
+                                            val downPos = downEvent.position
+                                            val (downRow, downCol) = TerminalCoordinateConverter.screenToTerminal(
+                                                offset = downPos,
+                                                cellWidth = currentCellWidth,
+                                                cellHeight = currentCellHeight,
+                                                scrollbackLineCount = currentScrollbackLineCount,
+                                                totalRows = currentTotalRows,
+                                                cols = currentTerminalCols,
+                                                verticalOffset = currentVerticalOffset,
+                                            )
+                                            val downVisibleRow = downRow - currentScrollbackLineCount
+                                            val button = when {
+                                                downButtonsEvent.buttons.isSecondaryPressed -> MouseButton.RIGHT
+                                                downButtonsEvent.buttons.isTertiaryPressed -> MouseButton.MIDDLE
+                                                else -> MouseButton.LEFT
+                                            }
+                                            val hasExplicitButtonFlag =
+                                                downButtonsEvent.buttons.isPrimaryPressed ||
+                                                    downButtonsEvent.buttons.isSecondaryPressed ||
+                                                    downButtonsEvent.buttons.isTertiaryPressed
+                                            if (downButtonsEvent.buttons.areAnyPressed && !hasExplicitButtonFlag) {
+                                                continue
+                                            }
+                                            val pressSent = downVisibleRow in 0 until currentTerminalState.rows.size
+                                            if (pressSent) {
+                                                emitPointerMouseEvent(
+                                                    onPointerMouseEvent = currentOnPointerMouseEvent,
+                                                    onMouseEvent = currentOnMouseEvent,
+                                                    type = MouseEvent.Press,
+                                                    button = button,
+                                                    row = downVisibleRow,
+                                                    col = downCol,
+                                                    shift = downButtonsEvent.keyboardModifiers.isShiftPressed,
+                                                    alt = downButtonsEvent.keyboardModifiers.isAltPressed,
+                                                    ctrl = downButtonsEvent.keyboardModifiers.isCtrlPressed,
+                                                )
+                                            }
+
+                                            var lastRow = downVisibleRow
+                                            var lastCol = downCol
+
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                if (event.type == PointerEventType.Scroll) {
+                                                    continue
+                                                }
+                                                val change = event.changes.firstOrNull { it.id == downEvent.id }
+                                                    ?: event.changes.firstOrNull()
+                                                val trackedButtonReleased = hasExplicitButtonFlag &&
+                                                    when (button) {
+                                                        MouseButton.LEFT -> !event.buttons.isPrimaryPressed
+                                                        MouseButton.RIGHT -> !event.buttons.isSecondaryPressed
+                                                        MouseButton.MIDDLE -> !event.buttons.isTertiaryPressed
+                                                        MouseButton.NONE -> true
+                                                    }
+                                                if (change == null || !change.pressed || trackedButtonReleased) {
+                                                    if (pressSent && currentTerminalState.rows.isNotEmpty()) {
+                                                        val maxVisibleRow =
+                                                            (currentTerminalState.rows.size - 1).coerceAtLeast(0)
+                                                        val releaseRow = lastRow.coerceIn(0, maxVisibleRow)
+                                                        emitPointerMouseEvent(
+                                                            onPointerMouseEvent = currentOnPointerMouseEvent,
+                                                            onMouseEvent = currentOnMouseEvent,
+                                                            type = MouseEvent.Release,
+                                                            button = button,
+                                                            row = releaseRow,
+                                                            col = lastCol,
+                                                            shift = event.keyboardModifiers.isShiftPressed,
+                                                            alt = event.keyboardModifiers.isAltPressed,
+                                                            ctrl = event.keyboardModifiers.isCtrlPressed,
+                                                        )
+                                                    }
+                                                    change?.consume()
+                                                    break
+                                                }
+
+                                                if (currentCellWidth > 0f &&
+                                                    currentCellHeight > 0f &&
+                                                    currentTotalRows > 0 &&
+                                                    currentTerminalCols > 0 &&
+                                                    currentTerminalState.rows.isNotEmpty()
+                                                ) {
+                                                    val (curRow, curCol) =
+                                                        TerminalCoordinateConverter.screenToTerminal(
+                                                            offset = change.position,
+                                                            cellWidth = currentCellWidth,
+                                                            cellHeight = currentCellHeight,
+                                                            scrollbackLineCount = currentScrollbackLineCount,
+                                                            totalRows = currentTotalRows,
+                                                            cols = currentTerminalCols,
+                                                            verticalOffset = currentVerticalOffset,
+                                                        )
+                                                    val maxVisibleRow =
+                                                        (currentTerminalState.rows.size - 1).coerceAtLeast(0)
+                                                    val curVisibleRow =
+                                                        (curRow - currentScrollbackLineCount).coerceIn(0, maxVisibleRow)
+
+                                                    if (currentTerminalState.mouseTrackingMode !=
+                                                        MouseTrackingMode.Click
+                                                    ) {
+                                                        if (curVisibleRow != lastRow || curCol != lastCol) {
+                                                            emitPointerMouseEvent(
+                                                                onPointerMouseEvent = currentOnPointerMouseEvent,
+                                                                onMouseEvent = currentOnMouseEvent,
+                                                                type = MouseEvent.Drag,
+                                                                button = button,
+                                                                row = curVisibleRow,
+                                                                col = curCol,
+                                                                shift = event.keyboardModifiers.isShiftPressed,
+                                                                alt = event.keyboardModifiers.isAltPressed,
+                                                                ctrl = event.keyboardModifiers.isCtrlPressed,
+                                                            )
+                                                            lastRow = curVisibleRow
+                                                            lastCol = curCol
+                                                        }
+                                                    }
+                                                }
+                                                change.consume()
+                                            }
+                                            continue
+                                        } else {
+                                            continue
+                                        }
+                                    }
+
+                                    if (currentSelectionState !is SelectionState.None) {
+                                        continue
+                                    }
+                                    val downPos = downEvent.position
+                                    val (downRow, downCol) = TerminalCoordinateConverter.screenToTerminal(
+                                        offset = downPos,
+                                        cellWidth = currentCellWidth,
+                                        cellHeight = currentCellHeight,
+                                        scrollbackLineCount = currentScrollbackLineCount,
+                                        totalRows = currentTotalRows,
+                                        cols = currentTerminalCols,
+                                        verticalOffset = currentVerticalOffset,
+                                    )
+                                    val downVisibleRow = downRow - currentScrollbackLineCount
+
+                                    if (effectiveGestureConfig.touchScrollSendsWheelOnly) {
+                                        val selController = currentSelectionController
+                                        var isScrolling = false
+                                        var accumulatedDy = 0f
+                                        var lastOffsetY = downPos.y
+                                        var tapCompleted = false
+
+                                        val timeoutResult =
+                                            withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                                while (true) {
+                                                    val event = awaitPointerEvent()
+                                                    val change = event.changes.firstOrNull { it.id == downEvent.id }
+                                                        ?: event.changes.firstOrNull()
+                                                    if (change == null || !change.pressed) {
+                                                        // Released before longPressTimeoutMillis -> Tap
+                                                        if (downVisibleRow in 0 until currentTerminalState.rows.size) {
+                                                            currentOnMouseEvent(
+                                                                MouseEvent.Press,
+                                                                downVisibleRow,
+                                                                downCol,
+                                                            )
+                                                            currentOnMouseEvent(
+                                                                MouseEvent.Release,
+                                                                downVisibleRow,
+                                                                downCol,
+                                                            )
+                                                        }
+                                                        tapCompleted = true
+                                                        return@withTimeoutOrNull false
+                                                    }
+                                                    val distance = (change.position - downPos).getDistance()
+                                                    if (distance > viewConfiguration.touchSlop) {
+                                                        isScrolling = true
+                                                        val deltaY = change.position.y - lastOffsetY
+                                                        lastOffsetY = change.position.y
+                                                        accumulatedDy += deltaY
+                                                        change.consume()
+                                                        return@withTimeoutOrNull true
+                                                    }
+                                                }
+                                                @Suppress("UNREACHABLE_CODE")
+                                                false
+                                            }
+
+                                        if (tapCompleted) {
+                                            continue
+                                        }
+
+                                        if (timeoutResult == null && !isScrolling) {
+                                            // Long press timeout elapsed within touchSlop -> Direct Touch Selection
+                                            // Note: downPos and change.position are already translated by verticalScroll
+                                            val (startCol, startRow) = pixelToCellCoordinates(
+                                                pixelX = downPos.x,
+                                                pixelY = downPos.y,
+                                                scrollOffset = 0f,
+                                                cellWidth = currentCellWidth,
+                                                cellHeight = currentCellHeight,
+                                                verticalOffset = currentVerticalOffset,
+                                                cols = currentTerminalCols,
+                                                visibleRows = currentTerminalState.rows.size,
+                                                scrollbackSize = currentTerminalState.scrollback.size,
+                                            )
+                                            selController.onStartDirectTouchSelection(startRow, startCol)
+
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                val change = event.changes.firstOrNull { it.id == downEvent.id }
+                                                    ?: event.changes.firstOrNull()
+                                                if (change == null || !change.pressed) break
+                                                val (col, row) = pixelToCellCoordinates(
+                                                    pixelX = change.position.x,
+                                                    pixelY = change.position.y,
+                                                    scrollOffset = 0f,
+                                                    cellWidth = currentCellWidth,
+                                                    cellHeight = currentCellHeight,
+                                                    verticalOffset = currentVerticalOffset,
+                                                    cols = currentTerminalCols,
+                                                    visibleRows = currentTerminalState.rows.size,
+                                                    scrollbackSize = currentTerminalState.scrollback.size,
+                                                )
+                                                selController.onUpdateEndCursor(row, col)
+                                                change.consume()
+                                            }
+                                            selController.onFinalizeEndCursorAndCopy()
+                                            continue
+                                        }
+
+                                        // Wheel scroll loop
+                                        if (isScrolling) {
+                                            val threshold = currentCellHeight.coerceAtLeast(10f)
+                                            val initialWheelStep = consumeWheelSteps(accumulatedDy, threshold)
+                                            accumulatedDy = initialWheelStep.remainingDeltaY
+                                            repeat(initialWheelStep.wheelUpSteps) {
+                                                currentOnMouseEvent(MouseEvent.WheelUp, downVisibleRow, downCol)
+                                            }
+                                            repeat(initialWheelStep.wheelDownSteps) {
+                                                currentOnMouseEvent(MouseEvent.WheelDown, downVisibleRow, downCol)
+                                            }
+
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                val change = event.changes.firstOrNull { it.id == downEvent.id }
+                                                    ?: event.changes.firstOrNull()
+                                                if (change == null || !change.pressed) break
+                                                val deltaY = change.position.y - lastOffsetY
+                                                lastOffsetY = change.position.y
+                                                accumulatedDy += deltaY
+
+                                                val (curRow, curCol) = TerminalCoordinateConverter.screenToTerminal(
+                                                    offset = change.position,
+                                                    cellWidth = currentCellWidth,
+                                                    cellHeight = currentCellHeight,
+                                                    scrollbackLineCount = currentScrollbackLineCount,
+                                                    totalRows = currentTotalRows,
+                                                    cols = currentTerminalCols,
+                                                    verticalOffset = currentVerticalOffset,
+                                                )
+                                                val curVisibleRow = curRow - currentScrollbackLineCount
+
+                                                val wheelStep = consumeWheelSteps(accumulatedDy, threshold)
+                                                accumulatedDy = wheelStep.remainingDeltaY
+                                                repeat(wheelStep.wheelUpSteps) {
+                                                    currentOnMouseEvent(MouseEvent.WheelUp, curVisibleRow, curCol)
+                                                }
+                                                repeat(wheelStep.wheelDownSteps) {
+                                                    currentOnMouseEvent(MouseEvent.WheelDown, curVisibleRow, curCol)
+                                                }
+                                                change.consume()
+                                            }
+                                        }
+                                    } else {
+                                        // Not touchScrollSendsWheelOnly (standard mouse tracking mode)
+                                        var lastRow = downVisibleRow
+                                        var lastCol = downCol
+                                        var startOffsetY = downPos.y
+                                        var accumulatedDeltaY = 0f
+                                        val threshold = currentCellHeight.coerceAtLeast(10f)
+
+                                        if (downVisibleRow in 0 until currentTerminalState.rows.size) {
+                                            currentOnMouseEvent(MouseEvent.Press, downVisibleRow, downCol)
+                                        }
+
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.firstOrNull { it.id == downEvent.id }
+                                                ?: event.changes.firstOrNull()
+                                            if (change == null || !change.pressed) {
+                                                if (lastRow in 0 until currentTerminalState.rows.size) {
+                                                    currentOnMouseEvent(MouseEvent.Release, lastRow, lastCol)
+                                                }
+                                                break
+                                            }
+
+                                            val deltaY = change.position.y - startOffsetY
+                                            startOffsetY = change.position.y
+                                            accumulatedDeltaY += deltaY
+
+                                            val (curRow, curCol) = TerminalCoordinateConverter.screenToTerminal(
+                                                offset = change.position,
+                                                cellWidth = currentCellWidth,
+                                                cellHeight = currentCellHeight,
+                                                scrollbackLineCount = currentScrollbackLineCount,
+                                                totalRows = currentTotalRows,
+                                                cols = currentTerminalCols,
+                                                verticalOffset = currentVerticalOffset,
+                                            )
+                                            val curVisibleRow = curRow - currentScrollbackLineCount
+
+                                            val wheelStep = consumeWheelSteps(accumulatedDeltaY, threshold)
+                                            accumulatedDeltaY = wheelStep.remainingDeltaY
+                                            repeat(wheelStep.wheelUpSteps) {
+                                                currentOnMouseEvent(MouseEvent.WheelUp, curVisibleRow, curCol)
+                                            }
+                                            repeat(wheelStep.wheelDownSteps) {
+                                                currentOnMouseEvent(MouseEvent.WheelDown, curVisibleRow, curCol)
+                                            }
+
+                                            if (currentTerminalState.mouseTrackingMode != MouseTrackingMode.Click) {
+                                                if (curVisibleRow != lastRow || curCol != lastCol) {
+                                                    currentOnMouseEvent(MouseEvent.Drag, curVisibleRow, curCol)
+                                                    lastRow = curVisibleRow
+                                                    lastCol = curCol
+                                                }
+                                            }
+                                            change.consume()
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            // MouseTrackingMode.None
+                            val selController = currentSelectionController
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val downEvent = awaitFirstDown(requireUnconsumed = false)
+                                    if (downEvent.type == PointerType.Mouse) {
+                                        val downButtonsEvent = currentEvent
+                                        if (!downButtonsEvent.buttons.isPrimaryPressed) {
+                                            // Do not consume or focus-steal; bubble right/middle clicks to parent modifiers
+                                            continue
+                                        }
+                                        val wasSelectionNone = currentSelectionState is SelectionState.None
+                                        if (!wasSelectionNone &&
+                                            currentSelectionState !is SelectionState.SelectionComplete
+                                        ) {
+                                            continue
+                                        }
+                                        if (currentGestureConfig.enableMouseDirectSelection) {
                                             handleMousePrimarySelectionAndMultiClick(
                                                 downEvent = downEvent,
                                                 clickTracker = clickTracker,
                                                 wasSelectionNone = wasSelectionNone,
-                                                allowSingleClickUrlAndTap = false,
-                                                selController = currentSelectionController,
+                                                allowSingleClickUrlAndTap = true,
+                                                selController = selController,
                                                 cellWidthState = currentCellWidthState,
                                                 cellHeightState = currentCellHeightState,
                                                 verticalOffsetState = currentVerticalOffsetState,
@@ -663,102 +1128,33 @@ fun TerminalCanvas(
                                                 onUrlClickState = currentOnUrlClickState,
                                                 onSingleTapState = currentOnSingleTapState,
                                             )
+                                            continue
+                                        } else if (!wasSelectionNone) {
+                                            continue
                                         }
+                                    } else if (currentSelectionState !is SelectionState.None) {
                                         continue
-                                    } else if (!isShiftBypass && currentSelectionState is SelectionState.None) {
-                                        if (currentCellWidth <= 0f ||
-                                            currentCellHeight <= 0f ||
-                                            currentTotalRows <= 0 ||
-                                            currentTerminalCols <= 0
-                                        ) {
-                                            continue
-                                        }
-                                        downEvent.consume()
-                                        currentOnRequestFocusOnly()
-                                        val downPos = downEvent.position
-                                        val (downRow, downCol) = TerminalCoordinateConverter.screenToTerminal(
-                                            offset = downPos,
-                                            cellWidth = currentCellWidth,
-                                            cellHeight = currentCellHeight,
-                                            scrollbackLineCount = currentScrollbackLineCount,
-                                            totalRows = currentTotalRows,
-                                            cols = currentTerminalCols,
-                                            verticalOffset = currentVerticalOffset,
-                                        )
-                                        val downVisibleRow = downRow - currentScrollbackLineCount
-                                        val button = when {
-                                            downButtonsEvent.buttons.isSecondaryPressed -> MouseButton.RIGHT
-                                            downButtonsEvent.buttons.isTertiaryPressed -> MouseButton.MIDDLE
-                                            else -> MouseButton.LEFT
-                                        }
-                                        val hasExplicitButtonFlag =
-                                            downButtonsEvent.buttons.isPrimaryPressed ||
-                                                downButtonsEvent.buttons.isSecondaryPressed ||
-                                                downButtonsEvent.buttons.isTertiaryPressed
-                                        if (downButtonsEvent.buttons.areAnyPressed && !hasExplicitButtonFlag) {
-                                            continue
-                                        }
-                                        val pressSent = downVisibleRow in 0 until currentTerminalState.rows.size
-                                        if (pressSent) {
-                                            emitPointerMouseEvent(
-                                                onPointerMouseEvent = currentOnPointerMouseEvent,
-                                                onMouseEvent = currentOnMouseEvent,
-                                                type = MouseEvent.Press,
-                                                button = button,
-                                                row = downVisibleRow,
-                                                col = downCol,
-                                                shift = downButtonsEvent.keyboardModifiers.isShiftPressed,
-                                                alt = downButtonsEvent.keyboardModifiers.isAltPressed,
-                                                ctrl = downButtonsEvent.keyboardModifiers.isCtrlPressed,
-                                            )
-                                        }
+                                    }
 
-                                        var lastRow = downVisibleRow
-                                        var lastCol = downCol
+                                    val downPos = downEvent.position
+                                    val isMousePointer = downEvent.type == PointerType.Mouse
+                                    var isMovedBeyondSlop = false
+                                    var tapCompleted = false
 
+                                    val timeoutResult = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
                                         while (true) {
                                             val event = awaitPointerEvent()
-                                            if (event.type == PointerEventType.Scroll) {
-                                                continue
-                                            }
                                             val change = event.changes.firstOrNull { it.id == downEvent.id }
                                                 ?: event.changes.firstOrNull()
-                                            val trackedButtonReleased = hasExplicitButtonFlag &&
-                                                when (button) {
-                                                    MouseButton.LEFT -> !event.buttons.isPrimaryPressed
-                                                    MouseButton.RIGHT -> !event.buttons.isSecondaryPressed
-                                                    MouseButton.MIDDLE -> !event.buttons.isTertiaryPressed
-                                                    MouseButton.NONE -> true
+                                            if (change == null || !change.pressed) {
+                                                // Pointer released before longPressTimeoutMillis -> Tap
+                                                if (isMousePointer) {
+                                                    currentOnRequestFocusOnly()
+                                                } else {
+                                                    currentOnRequestFocus()
                                                 }
-                                            if (change == null || !change.pressed || trackedButtonReleased) {
-                                                if (pressSent && currentTerminalState.rows.isNotEmpty()) {
-                                                    val maxVisibleRow =
-                                                        (currentTerminalState.rows.size - 1).coerceAtLeast(0)
-                                                    val releaseRow = lastRow.coerceIn(0, maxVisibleRow)
-                                                    emitPointerMouseEvent(
-                                                        onPointerMouseEvent = currentOnPointerMouseEvent,
-                                                        onMouseEvent = currentOnMouseEvent,
-                                                        type = MouseEvent.Release,
-                                                        button = button,
-                                                        row = releaseRow,
-                                                        col = lastCol,
-                                                        shift = event.keyboardModifiers.isShiftPressed,
-                                                        alt = event.keyboardModifiers.isAltPressed,
-                                                        ctrl = event.keyboardModifiers.isCtrlPressed,
-                                                    )
-                                                }
-                                                change?.consume()
-                                                break
-                                            }
-
-                                            if (currentCellWidth > 0f &&
-                                                currentCellHeight > 0f &&
-                                                currentTotalRows > 0 &&
-                                                currentTerminalCols > 0 &&
-                                                currentTerminalState.rows.isNotEmpty()
-                                            ) {
-                                                val (curRow, curCol) = TerminalCoordinateConverter.screenToTerminal(
-                                                    offset = change.position,
+                                                val (row, col) = TerminalCoordinateConverter.screenToTerminal(
+                                                    offset = downPos,
                                                     cellWidth = currentCellWidth,
                                                     cellHeight = currentCellHeight,
                                                     scrollbackLineCount = currentScrollbackLineCount,
@@ -766,103 +1162,47 @@ fun TerminalCanvas(
                                                     cols = currentTerminalCols,
                                                     verticalOffset = currentVerticalOffset,
                                                 )
-                                                val maxVisibleRow =
-                                                    (currentTerminalState.rows.size - 1).coerceAtLeast(0)
-                                                val curVisibleRow =
-                                                    (curRow - currentScrollbackLineCount).coerceIn(0, maxVisibleRow)
-
-                                                if (currentTerminalState.mouseTrackingMode != MouseTrackingMode.Click) {
-                                                    if (curVisibleRow != lastRow || curCol != lastCol) {
-                                                        emitPointerMouseEvent(
-                                                            onPointerMouseEvent = currentOnPointerMouseEvent,
-                                                            onMouseEvent = currentOnMouseEvent,
-                                                            type = MouseEvent.Drag,
-                                                            button = button,
-                                                            row = curVisibleRow,
-                                                            col = curCol,
-                                                            shift = event.keyboardModifiers.isShiftPressed,
-                                                            alt = event.keyboardModifiers.isAltPressed,
-                                                            ctrl = event.keyboardModifiers.isCtrlPressed,
-                                                        )
-                                                        lastRow = curVisibleRow
-                                                        lastCol = curCol
+                                                if (currentGestureConfig.enableUrlClick) {
+                                                    val clickedRowData = currentAllRows.getOrNull(row)
+                                                    if (clickedRowData != null) {
+                                                        val ranges = ScreenBuffer.getUrlRanges(clickedRowData)
+                                                        val clickedRange = ranges.find { range ->
+                                                            col >= range.startCol && col < range.endCol
+                                                        }
+                                                        if (clickedRange != null) {
+                                                            val url = ScreenBuffer.extractUrl(
+                                                                clickedRowData,
+                                                                clickedRange
+                                                            )
+                                                            currentOnUrlClick(url)
+                                                        }
                                                     }
                                                 }
+                                                currentOnSingleTap(row, col)
+                                                tapCompleted = true
+                                                return@withTimeoutOrNull false
                                             }
-                                            change.consume()
+                                            val distance = (change.position - downPos).getDistance()
+                                            if (distance > viewConfiguration.touchSlop) {
+                                                isMovedBeyondSlop = true
+                                                return@withTimeoutOrNull true
+                                            }
                                         }
-                                        continue
-                                    } else {
-                                        continue
+                                        @Suppress("UNREACHABLE_CODE")
+                                        false
                                     }
-                                }
-
-                                if (currentSelectionState !is SelectionState.None) {
-                                    continue
-                                }
-                                val downPos = downEvent.position
-                                val (downRow, downCol) = TerminalCoordinateConverter.screenToTerminal(
-                                    offset = downPos,
-                                    cellWidth = currentCellWidth,
-                                    cellHeight = currentCellHeight,
-                                    scrollbackLineCount = currentScrollbackLineCount,
-                                    totalRows = currentTotalRows,
-                                    cols = currentTerminalCols,
-                                    verticalOffset = currentVerticalOffset,
-                                )
-                                val downVisibleRow = downRow - currentScrollbackLineCount
-
-                                if (effectiveGestureConfig.touchScrollSendsWheelOnly) {
-                                    val selController = currentSelectionController
-                                    var isScrolling = false
-                                    var accumulatedDy = 0f
-                                    var lastOffsetY = downPos.y
-                                    var tapCompleted = false
-
-                                    val timeoutResult =
-                                        withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
-                                            while (true) {
-                                                val event = awaitPointerEvent()
-                                                val change = event.changes.firstOrNull { it.id == downEvent.id }
-                                                    ?: event.changes.firstOrNull()
-                                                if (change == null || !change.pressed) {
-                                                    // Released before longPressTimeoutMillis -> Tap
-                                                    if (downVisibleRow in 0 until currentTerminalState.rows.size) {
-                                                        currentOnMouseEvent(
-                                                            MouseEvent.Press,
-                                                            downVisibleRow,
-                                                            downCol,
-                                                        )
-                                                        currentOnMouseEvent(
-                                                            MouseEvent.Release,
-                                                            downVisibleRow,
-                                                            downCol,
-                                                        )
-                                                    }
-                                                    tapCompleted = true
-                                                    return@withTimeoutOrNull false
-                                                }
-                                                val distance = (change.position - downPos).getDistance()
-                                                if (distance > viewConfiguration.touchSlop) {
-                                                    isScrolling = true
-                                                    val deltaY = change.position.y - lastOffsetY
-                                                    lastOffsetY = change.position.y
-                                                    accumulatedDy += deltaY
-                                                    change.consume()
-                                                    return@withTimeoutOrNull true
-                                                }
-                                            }
-                                            @Suppress("UNREACHABLE_CODE")
-                                            false
-                                        }
 
                                     if (tapCompleted) {
                                         continue
                                     }
 
-                                    if (timeoutResult == null && !isScrolling) {
-                                        // Long press timeout elapsed within touchSlop -> Direct Touch Selection
-                                        // Note: downPos and change.position are already translated by verticalScroll
+                                    if (timeoutResult == null && !isMovedBeyondSlop) {
+                                        // Held for longPressTimeoutMillis within touchSlop -> Direct selection
+                                        if (isMousePointer) {
+                                            currentOnRequestFocusOnly()
+                                        } else {
+                                            currentOnRequestFocus()
+                                        }
                                         val (startCol, startRow) = pixelToCellCoordinates(
                                             pixelX = downPos.x,
                                             pixelY = downPos.y,
@@ -874,6 +1214,7 @@ fun TerminalCanvas(
                                             visibleRows = currentTerminalState.rows.size,
                                             scrollbackSize = currentTerminalState.scrollback.size,
                                         )
+                                        currentOnLongPress(downPos, startRow, startCol)
                                         selController.onStartDirectTouchSelection(startRow, startCol)
 
                                         while (true) {
@@ -896,691 +1237,487 @@ fun TerminalCanvas(
                                             change.consume()
                                         }
                                         selController.onFinalizeEndCursorAndCopy()
-                                        continue
-                                    }
-
-                                    // Wheel scroll loop
-                                    if (isScrolling) {
-                                        val threshold = currentCellHeight.coerceAtLeast(10f)
-                                        val initialWheelStep = consumeWheelSteps(accumulatedDy, threshold)
-                                        accumulatedDy = initialWheelStep.remainingDeltaY
-                                        repeat(initialWheelStep.wheelUpSteps) {
-                                            currentOnMouseEvent(MouseEvent.WheelUp, downVisibleRow, downCol)
-                                        }
-                                        repeat(initialWheelStep.wheelDownSteps) {
-                                            currentOnMouseEvent(MouseEvent.WheelDown, downVisibleRow, downCol)
-                                        }
-
-                                        while (true) {
-                                            val event = awaitPointerEvent()
-                                            val change = event.changes.firstOrNull { it.id == downEvent.id }
-                                                ?: event.changes.firstOrNull()
-                                            if (change == null || !change.pressed) break
-                                            val deltaY = change.position.y - lastOffsetY
-                                            lastOffsetY = change.position.y
-                                            accumulatedDy += deltaY
-
-                                            val (curRow, curCol) = TerminalCoordinateConverter.screenToTerminal(
-                                                offset = change.position,
-                                                cellWidth = currentCellWidth,
-                                                cellHeight = currentCellHeight,
-                                                scrollbackLineCount = currentScrollbackLineCount,
-                                                totalRows = currentTotalRows,
-                                                cols = currentTerminalCols,
-                                                verticalOffset = currentVerticalOffset,
-                                            )
-                                            val curVisibleRow = curRow - currentScrollbackLineCount
-
-                                            val wheelStep = consumeWheelSteps(accumulatedDy, threshold)
-                                            accumulatedDy = wheelStep.remainingDeltaY
-                                            repeat(wheelStep.wheelUpSteps) {
-                                                currentOnMouseEvent(MouseEvent.WheelUp, curVisibleRow, curCol)
-                                            }
-                                            repeat(wheelStep.wheelDownSteps) {
-                                                currentOnMouseEvent(MouseEvent.WheelDown, curVisibleRow, curCol)
-                                            }
-                                            change.consume()
-                                        }
-                                    }
-                                } else {
-                                    // Not touchScrollSendsWheelOnly (standard mouse tracking mode)
-                                    var lastRow = downVisibleRow
-                                    var lastCol = downCol
-                                    var startOffsetY = downPos.y
-                                    var accumulatedDeltaY = 0f
-                                    val threshold = currentCellHeight.coerceAtLeast(10f)
-
-                                    if (downVisibleRow in 0 until currentTerminalState.rows.size) {
-                                        currentOnMouseEvent(MouseEvent.Press, downVisibleRow, downCol)
-                                    }
-
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == downEvent.id }
-                                            ?: event.changes.firstOrNull()
-                                        if (change == null || !change.pressed) {
-                                            if (lastRow in 0 until currentTerminalState.rows.size) {
-                                                currentOnMouseEvent(MouseEvent.Release, lastRow, lastCol)
-                                            }
-                                            break
-                                        }
-
-                                        val deltaY = change.position.y - startOffsetY
-                                        startOffsetY = change.position.y
-                                        accumulatedDeltaY += deltaY
-
-                                        val (curRow, curCol) = TerminalCoordinateConverter.screenToTerminal(
-                                            offset = change.position,
-                                            cellWidth = currentCellWidth,
-                                            cellHeight = currentCellHeight,
-                                            scrollbackLineCount = currentScrollbackLineCount,
-                                            totalRows = currentTotalRows,
-                                            cols = currentTerminalCols,
-                                            verticalOffset = currentVerticalOffset,
-                                        )
-                                        val curVisibleRow = curRow - currentScrollbackLineCount
-
-                                        val wheelStep = consumeWheelSteps(accumulatedDeltaY, threshold)
-                                        accumulatedDeltaY = wheelStep.remainingDeltaY
-                                        repeat(wheelStep.wheelUpSteps) {
-                                            currentOnMouseEvent(MouseEvent.WheelUp, curVisibleRow, curCol)
-                                        }
-                                        repeat(wheelStep.wheelDownSteps) {
-                                            currentOnMouseEvent(MouseEvent.WheelDown, curVisibleRow, curCol)
-                                        }
-
-                                        if (currentTerminalState.mouseTrackingMode != MouseTrackingMode.Click) {
-                                            if (curVisibleRow != lastRow || curCol != lastCol) {
-                                                currentOnMouseEvent(MouseEvent.Drag, curVisibleRow, curCol)
-                                                lastRow = curVisibleRow
-                                                lastCol = curCol
-                                            }
-                                        }
-                                        change.consume()
                                     }
                                 }
                             }
                         }
-                    } else {
-                        // MouseTrackingMode.None
-                        val selController = currentSelectionController
+                    }
+                    // Mouse wheel forwarding when terminal mouse tracking is active
+                    .pointerInput(
+                        terminalState.mouseTrackingMode,
+                        effectiveGestureConfig,
+                    ) {
+                        if (terminalState.mouseTrackingMode == MouseTrackingMode.None) {
+                            return@pointerInput
+                        }
                         awaitPointerEventScope {
                             while (true) {
-                                val downEvent = awaitFirstDown(requireUnconsumed = false)
-                                if (downEvent.type == PointerType.Mouse) {
-                                    val downButtonsEvent = currentEvent
-                                    if (!downButtonsEvent.buttons.isPrimaryPressed) {
-                                        // Do not consume or focus-steal; bubble right/middle clicks to parent modifiers
-                                        continue
-                                    }
-                                    val wasSelectionNone = currentSelectionState is SelectionState.None
-                                    if (!wasSelectionNone &&
-                                        currentSelectionState !is SelectionState.SelectionComplete
-                                    ) {
-                                        continue
-                                    }
-                                    if (currentGestureConfig.enableMouseDirectSelection) {
-                                        handleMousePrimarySelectionAndMultiClick(
-                                            downEvent = downEvent,
-                                            clickTracker = clickTracker,
-                                            wasSelectionNone = wasSelectionNone,
-                                            allowSingleClickUrlAndTap = true,
-                                            selController = selController,
-                                            cellWidthState = currentCellWidthState,
-                                            cellHeightState = currentCellHeightState,
-                                            verticalOffsetState = currentVerticalOffsetState,
-                                            terminalColsState = currentTerminalColsState,
-                                            terminalState = currentTerminalStateHolder,
-                                            allRowsState = currentAllRowsState,
-                                            gestureConfigState = currentGestureConfigState,
-                                            onRequestFocusOnlyState = currentOnRequestFocusOnlyState,
-                                            onUrlClickState = currentOnUrlClickState,
-                                            onSingleTapState = currentOnSingleTapState,
-                                        )
-                                        continue
-                                    } else if (!wasSelectionNone) {
-                                        continue
-                                    }
-                                } else if (currentSelectionState !is SelectionState.None) {
+                                val event = awaitPointerEvent()
+                                if (event.type != PointerEventType.Scroll) continue
+                                if (currentSelectionState !is SelectionState.None) continue
+                                if (event.keyboardModifiers.isCtrlPressed) continue
+                                val change = event.changes.firstOrNull() ?: continue
+                                if (currentTerminalState.rows.isEmpty() ||
+                                    currentCellWidth <= 0f ||
+                                    currentCellHeight <= 0f ||
+                                    currentTotalRows <= 0 ||
+                                    currentTerminalCols <= 0
+                                ) {
                                     continue
                                 }
-
-                                val downPos = downEvent.position
-                                val isMousePointer = downEvent.type == PointerType.Mouse
-                                var isMovedBeyondSlop = false
-                                var tapCompleted = false
-
-                                val timeoutResult = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == downEvent.id }
-                                            ?: event.changes.firstOrNull()
-                                        if (change == null || !change.pressed) {
-                                            // Pointer released before longPressTimeoutMillis -> Tap
-                                            if (isMousePointer) {
-                                                currentOnRequestFocusOnly()
-                                            } else {
-                                                currentOnRequestFocus()
-                                            }
-                                            val (row, col) = TerminalCoordinateConverter.screenToTerminal(
-                                                offset = downPos,
-                                                cellWidth = currentCellWidth,
-                                                cellHeight = currentCellHeight,
-                                                scrollbackLineCount = currentScrollbackLineCount,
-                                                totalRows = currentTotalRows,
-                                                cols = currentTerminalCols,
-                                                verticalOffset = currentVerticalOffset,
-                                            )
-                                            if (currentGestureConfig.enableUrlClick) {
-                                                val clickedRowData = currentAllRows.getOrNull(row)
-                                                if (clickedRowData != null) {
-                                                    val ranges = ScreenBuffer.getUrlRanges(clickedRowData)
-                                                    val clickedRange = ranges.find { range ->
-                                                        col >= range.startCol && col < range.endCol
-                                                    }
-                                                    if (clickedRange != null) {
-                                                        val url = ScreenBuffer.extractUrl(clickedRowData, clickedRange)
-                                                        currentOnUrlClick(url)
-                                                    }
-                                                }
-                                            }
-                                            currentOnSingleTap(row, col)
-                                            tapCompleted = true
-                                            return@withTimeoutOrNull false
-                                        }
-                                        val distance = (change.position - downPos).getDistance()
-                                        if (distance > viewConfiguration.touchSlop) {
-                                            isMovedBeyondSlop = true
-                                            return@withTimeoutOrNull true
-                                        }
-                                    }
-                                    @Suppress("UNREACHABLE_CODE")
-                                    false
-                                }
-
-                                if (tapCompleted) {
-                                    continue
-                                }
-
-                                if (timeoutResult == null && !isMovedBeyondSlop) {
-                                    // Held for longPressTimeoutMillis within touchSlop -> Direct selection
-                                    if (isMousePointer) {
-                                        currentOnRequestFocusOnly()
-                                    } else {
-                                        currentOnRequestFocus()
-                                    }
-                                    val (startCol, startRow) = pixelToCellCoordinates(
-                                        pixelX = downPos.x,
-                                        pixelY = downPos.y,
-                                        scrollOffset = 0f,
-                                        cellWidth = currentCellWidth,
-                                        cellHeight = currentCellHeight,
-                                        verticalOffset = currentVerticalOffset,
-                                        cols = currentTerminalCols,
-                                        visibleRows = currentTerminalState.rows.size,
-                                        scrollbackSize = currentTerminalState.scrollback.size,
+                                val resolved = resolveMouseWheelSteps(
+                                    scrollDeltaY = change.scrollDelta.y,
+                                    wheelScrollMultiplier = currentGestureConfig.wheelScrollMultiplier,
+                                    linesPerStep = currentGestureConfig.mouseWheelLinesPerStep,
+                                ) ?: continue
+                                val (row, col) = TerminalCoordinateConverter.screenToTerminal(
+                                    offset = change.position,
+                                    cellWidth = currentCellWidth,
+                                    cellHeight = currentCellHeight,
+                                    scrollbackLineCount = currentScrollbackLineCount,
+                                    totalRows = currentTotalRows,
+                                    cols = currentTerminalCols,
+                                    verticalOffset = currentVerticalOffset,
+                                )
+                                val maxVisibleRow = (currentTerminalState.rows.size - 1).coerceAtLeast(0)
+                                val visibleRow = (row - currentScrollbackLineCount).coerceIn(0, maxVisibleRow)
+                                val (wheelType, steps) = resolved
+                                val shift = event.keyboardModifiers.isShiftPressed
+                                val alt = event.keyboardModifiers.isAltPressed
+                                val ctrl = event.keyboardModifiers.isCtrlPressed
+                                repeat(steps) {
+                                    emitPointerMouseEvent(
+                                        onPointerMouseEvent = currentOnPointerMouseEvent,
+                                        onMouseEvent = currentOnMouseEvent,
+                                        type = wheelType,
+                                        button = MouseButton.NONE,
+                                        row = visibleRow,
+                                        col = col,
+                                        shift = shift,
+                                        alt = alt,
+                                        ctrl = ctrl,
                                     )
-                                    currentOnLongPress(downPos, startRow, startCol)
-                                    selController.onStartDirectTouchSelection(startRow, startCol)
-
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == downEvent.id }
-                                            ?: event.changes.firstOrNull()
-                                        if (change == null || !change.pressed) break
-                                        val (col, row) = pixelToCellCoordinates(
-                                            pixelX = change.position.x,
-                                            pixelY = change.position.y,
-                                            scrollOffset = 0f,
-                                            cellWidth = currentCellWidth,
-                                            cellHeight = currentCellHeight,
-                                            verticalOffset = currentVerticalOffset,
-                                            cols = currentTerminalCols,
-                                            visibleRows = currentTerminalState.rows.size,
-                                            scrollbackSize = currentTerminalState.scrollback.size,
-                                        )
-                                        selController.onUpdateEndCursor(row, col)
-                                        change.consume()
-                                    }
-                                    selController.onFinalizeEndCursorAndCopy()
                                 }
+                                change.consume()
                             }
                         }
                     }
-                }
-                // Mouse wheel forwarding when terminal mouse tracking is active
-                .pointerInput(
-                    terminalState.mouseTrackingMode,
-                    effectiveGestureConfig,
-                ) {
-                    if (terminalState.mouseTrackingMode == MouseTrackingMode.None) {
-                        return@pointerInput
+                    // Mouse hover URL detection for Hand/Text pointer icon
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            var lastHoverRow = -1
+                            var cachedRowData: Array<TerminalCell>? = null
+                            var cachedRanges: List<UrlRange> = emptyList()
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                when (event.type) {
+                                    PointerEventType.Move, PointerEventType.Enter -> {
+                                        val change = event.changes.firstOrNull()
+                                        if (change != null &&
+                                            change.type == PointerType.Mouse &&
+                                            currentGestureConfig.enableUrlClick
+                                        ) {
+                                            if (currentCellWidth > 0f &&
+                                                currentCellHeight > 0f &&
+                                                currentTotalRows > 0 &&
+                                                currentTerminalCols > 0
+                                            ) {
+                                                val (row, col) = TerminalCoordinateConverter.screenToTerminal(
+                                                    offset = change.position,
+                                                    cellWidth = currentCellWidth,
+                                                    cellHeight = currentCellHeight,
+                                                    scrollbackLineCount = currentScrollbackLineCount,
+                                                    totalRows = currentTotalRows,
+                                                    cols = currentTerminalCols,
+                                                    verticalOffset = currentVerticalOffset,
+                                                )
+                                                val rowData = currentAllRows.getOrNull(row)
+                                                if (rowData != null) {
+                                                    if (row != lastHoverRow || rowData !== cachedRowData) {
+                                                        lastHoverRow = row
+                                                        cachedRowData = rowData
+                                                        cachedRanges = ScreenBuffer.getUrlRanges(rowData)
+                                                    }
+                                                    var hovering = false
+                                                    for (i in 0 until cachedRanges.size) {
+                                                        val range = cachedRanges[i]
+                                                        if (col >= range.startCol && col < range.endCol) {
+                                                            hovering = true
+                                                            break
+                                                        }
+                                                    }
+                                                    if (isHoveringUrl != hovering) {
+                                                        isHoveringUrl = hovering
+                                                    }
+                                                } else if (isHoveringUrl) {
+                                                    isHoveringUrl = false
+                                                }
+                                            }
+                                        } else if (isHoveringUrl) {
+                                            isHoveringUrl = false
+                                        }
+                                    }
+                                    PointerEventType.Exit -> {
+                                        lastHoverRow = -1
+                                        cachedRowData = null
+                                        cachedRanges = emptyList()
+                                        if (isHoveringUrl) {
+                                            isHoveringUrl = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+        ) {
+            val imageBitmapCache = remember { LinkedHashMap<Int, Pair<Long, ImageBitmap>>() }
+            for ((id, img) in terminalState.images) {
+                val cached = imageBitmapCache[id]
+                if (cached == null || cached.first != img.version) {
+                    val bmp = createTerminalImageBitmap(img)
+                    if (bmp != null) {
+                        imageBitmapCache[id] = Pair(img.version, bmp)
                     }
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            if (event.type != PointerEventType.Scroll) continue
-                            if (currentSelectionState !is SelectionState.None) continue
-                            if (event.keyboardModifiers.isCtrlPressed) continue
-                            val change = event.changes.firstOrNull() ?: continue
-                            if (currentTerminalState.rows.isEmpty() ||
-                                currentCellWidth <= 0f ||
-                                currentCellHeight <= 0f ||
-                                currentTotalRows <= 0 ||
-                                currentTerminalCols <= 0
-                            ) {
+                }
+            }
+            val cacheIterator = imageBitmapCache.entries.iterator()
+            while (cacheIterator.hasNext()) {
+                val entry = cacheIterator.next()
+                if (!terminalState.images.containsKey(entry.key)) {
+                    cacheIterator.remove()
+                }
+            }
+            while (imageBitmapCache.size > 128) {
+                val oldestKey = imageBitmapCache.keys.first()
+                imageBitmapCache.remove(oldestKey)
+            }
+
+            val curlyUnderlinePath = remember { Path() }
+
+            // Terminal canvas rendering
+            Canvas(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .height(totalHeight),
+            ) {
+                val resolvedViewportHeight = if (viewportHeightPx > 0f) {
+                    viewportHeightPx
+                } else if (scrollState.viewportSize > 0) {
+                    scrollState.viewportSize.toFloat()
+                } else {
+                    val totalHeightPx = totalHeight.toPx()
+                    (totalHeightPx - scrollState.maxValue).coerceAtLeast(cellHeight)
+                }
+
+                val visibleRowRange = calculateVisibleRowRange(
+                    scrollOffset = scrollState.value.toFloat(),
+                    viewportHeight = resolvedViewportHeight,
+                    cellHeight = cellHeight,
+                    totalRows = allRows.size,
+                    overscanRows = 1,
+                )
+
+                val verticalOffsetCanvas = 0f
+                val placements = terminalState.imagePlacements
+                val hasPlacements = placements.isNotEmpty()
+                val vFirst = visibleRowRange.first
+                val vLast = visibleRowRange.last
+                val isVisibleRangeValid = !visibleRowRange.isEmpty()
+
+                // Pass 1: zIndex < -1_073_741_824 (before cell background rects)
+                if (hasPlacements && isVisibleRangeValid) {
+                    for (i in 0 until placements.size) {
+                        val p = placements[i]
+                        if (p.isVirtual || p.zIndex >= -1_073_741_824) continue
+                        if (p.anchorLine + p.rows - 1 < vFirst || p.anchorLine > vLast) continue
+                        val bitmap = imageBitmapCache[p.imageId]?.second ?: continue
+                        drawKittyPlacement(p, bitmap, cellWidth, cellHeight)
+                    }
+                }
+
+                for (rowIndex in visibleRowRange) {
+                    val row = allRows.getOrNull(rowIndex) ?: continue
+                    val y = rowIndex * cellHeight + verticalOffsetCanvas
+
+                    // Get render data from cache (or calculate)
+                    val cachedData = renderBatchCache[row] ?: run {
+                        batchListBuilder.clear()
+                        calculateBatches(row, stringBuilder, batchListBuilder)
+                        for (i in 0 until batchListBuilder.size) {
+                            resolveBatchColors(
+                                batchListBuilder[i],
+                                ansiColors,
+                                baseTextStyle,
+                                terminalBackgroundColor,
+                                colorScheme,
+                                isDark,
+                                terminalState.dynamicPaletteOverrides,
+                            )
+                        }
+
+                        val urls = ScreenBuffer.getUrlRanges(row)
+                        RowRenderData(batchListBuilder.toList(), urls).also {
+                            if (renderBatchCache.size >= batchCacheCap) {
+                                val oldestKey = renderBatchCache.keys.firstOrNull()
+                                if (oldestKey != null) {
+                                    renderBatchCache.remove(oldestKey)
+                                }
+                            }
+                            renderBatchCache[row] = it
+                        }
+                    }
+
+                    for (i in 0 until cachedData.urls.size) {
+                        val range = cachedData.urls[i]
+                        val startX = range.startCol * cellWidth
+                        val endX = range.endCol * cellWidth
+                        val underlineY = y + cellHeight - 2f
+
+                        drawLine(
+                            color = Color(0xFF448AFF),
+                            start = Offset(startX, underlineY),
+                            end = Offset(endX, underlineY),
+                            strokeWidth = 2f,
+                        )
+                    }
+
+                    for (i in 0 until cachedData.batches.size) {
+                        val batch = cachedData.batches[i]
+                        val x = batch.startCol * cellWidth
+                        val batchWidth = batch.length * cellWidth
+
+                        // Draw Background
+                        val bgColor = batch.resolvedBg
+                        // Optimization: Avoid overdraw if the batch background matches the terminal background
+                        if (bgColor != Color.Transparent &&
+                            bgColor != terminalBackgroundColor &&
+                            bgColor != Color.Unspecified
+                        ) {
+                            drawRect(
+                                color = bgColor,
+                                topLeft = Offset(x, y),
+                                size = androidx.compose.ui.geometry.Size(batchWidth, cellHeight),
+                            )
+                        }
+                    }
+
+                    // Draw Kitty Unicode placeholders (U=1, U+10EEEE)
+                    if (terminalState.images.isNotEmpty()) {
+                        var prevWasPlaceholder = false
+                        var prevRowIdx = -1
+                        var prevColIdx = -1
+                        var prevImageId = -1
+                        var prevPlacementId = -1
+
+                        for (col in 0 until row.size) {
+                            val cell = row[col]
+                            if (cell.codepoint != KITTY_PLACEHOLDER_CODEPOINT) {
+                                prevWasPlaceholder = false
+                                prevRowIdx = -1
+                                prevColIdx = -1
+                                prevImageId = -1
+                                prevPlacementId = -1
                                 continue
                             }
-                            val resolved = resolveMouseWheelSteps(
-                                scrollDeltaY = change.scrollDelta.y,
-                                wheelScrollMultiplier = currentGestureConfig.wheelScrollMultiplier,
-                                linesPerStep = currentGestureConfig.mouseWheelLinesPerStep,
-                            ) ?: continue
-                            val (row, col) = TerminalCoordinateConverter.screenToTerminal(
-                                offset = change.position,
-                                cellWidth = currentCellWidth,
-                                cellHeight = currentCellHeight,
-                                scrollbackLineCount = currentScrollbackLineCount,
-                                totalRows = currentTotalRows,
-                                cols = currentTerminalCols,
-                                verticalOffset = currentVerticalOffset,
+
+                            val imageId = KittyUnicodePlaceholders.resolveImageId(
+                                cell.foregroundColor,
+                                cell.kittyPlaceholderInfo,
                             )
-                            val maxVisibleRow = (currentTerminalState.rows.size - 1).coerceAtLeast(0)
-                            val visibleRow = (row - currentScrollbackLineCount).coerceIn(0, maxVisibleRow)
-                            val (wheelType, steps) = resolved
-                            val shift = event.keyboardModifiers.isShiftPressed
-                            val alt = event.keyboardModifiers.isAltPressed
-                            val ctrl = event.keyboardModifiers.isCtrlPressed
-                            repeat(steps) {
-                                emitPointerMouseEvent(
-                                    onPointerMouseEvent = currentOnPointerMouseEvent,
-                                    onMouseEvent = currentOnMouseEvent,
-                                    type = wheelType,
-                                    button = MouseButton.NONE,
-                                    row = visibleRow,
-                                    col = col,
-                                    shift = shift,
-                                    alt = alt,
-                                    ctrl = ctrl,
-                                )
+                            val placementId = KittyUnicodePlaceholders.resolvePlacementId(cell.underlineColor)
+
+                            val infoRow = KittyUnicodePlaceholders.getRowIndex(cell.kittyPlaceholderInfo)
+                            val curRowIdx = if (infoRow >= 0) {
+                                infoRow
+                            } else if (prevWasPlaceholder) {
+                                prevRowIdx
+                            } else {
+                                0
                             }
-                            change.consume()
-                        }
-                    }
-                }
-                // Mouse hover URL detection for Hand/Text pointer icon
-                .pointerInput(Unit) {
-                    awaitPointerEventScope {
-                        var lastHoverRow = -1
-                        var cachedRowData: Array<TerminalCell>? = null
-                        var cachedRanges: List<UrlRange> = emptyList()
-                        while (true) {
-                            val event = awaitPointerEvent(PointerEventPass.Main)
-                            when (event.type) {
-                                PointerEventType.Move, PointerEventType.Enter -> {
-                                    val change = event.changes.firstOrNull()
-                                    if (change != null &&
-                                        change.type == PointerType.Mouse &&
-                                        currentGestureConfig.enableUrlClick
-                                    ) {
-                                        if (currentCellWidth > 0f &&
-                                            currentCellHeight > 0f &&
-                                            currentTotalRows > 0 &&
-                                            currentTerminalCols > 0
-                                        ) {
-                                            val (row, col) = TerminalCoordinateConverter.screenToTerminal(
-                                                offset = change.position,
-                                                cellWidth = currentCellWidth,
-                                                cellHeight = currentCellHeight,
-                                                scrollbackLineCount = currentScrollbackLineCount,
-                                                totalRows = currentTotalRows,
-                                                cols = currentTerminalCols,
-                                                verticalOffset = currentVerticalOffset,
-                                            )
-                                            val rowData = currentAllRows.getOrNull(row)
-                                            if (rowData != null) {
-                                                if (row != lastHoverRow || rowData !== cachedRowData) {
-                                                    lastHoverRow = row
-                                                    cachedRowData = rowData
-                                                    cachedRanges = ScreenBuffer.getUrlRanges(rowData)
-                                                }
-                                                var hovering = false
-                                                for (i in 0 until cachedRanges.size) {
-                                                    val range = cachedRanges[i]
-                                                    if (col >= range.startCol && col < range.endCol) {
-                                                        hovering = true
-                                                        break
-                                                    }
-                                                }
-                                                if (isHoveringUrl != hovering) {
-                                                    isHoveringUrl = hovering
-                                                }
-                                            } else if (isHoveringUrl) {
-                                                isHoveringUrl = false
-                                            }
-                                        }
-                                    } else if (isHoveringUrl) {
-                                        isHoveringUrl = false
-                                    }
-                                }
-                                PointerEventType.Exit -> {
-                                    lastHoverRow = -1
-                                    cachedRowData = null
-                                    cachedRanges = emptyList()
-                                    if (isHoveringUrl) {
-                                        isHoveringUrl = false
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-    ) {
-        val imageBitmapCache = remember { LinkedHashMap<Int, Pair<Long, ImageBitmap>>() }
-        for ((id, img) in terminalState.images) {
-            val cached = imageBitmapCache[id]
-            if (cached == null || cached.first != img.version) {
-                val bmp = createTerminalImageBitmap(img)
-                if (bmp != null) {
-                    imageBitmapCache[id] = Pair(img.version, bmp)
-                }
-            }
-        }
-        val cacheIterator = imageBitmapCache.entries.iterator()
-        while (cacheIterator.hasNext()) {
-            val entry = cacheIterator.next()
-            if (!terminalState.images.containsKey(entry.key)) {
-                cacheIterator.remove()
-            }
-        }
-        while (imageBitmapCache.size > 128) {
-            val oldestKey = imageBitmapCache.keys.first()
-            imageBitmapCache.remove(oldestKey)
-        }
 
-        val curlyUnderlinePath = remember { Path() }
-
-        // Terminal canvas rendering
-        Canvas(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .height(totalHeight),
-        ) {
-            val resolvedViewportHeight = if (viewportHeightPx > 0f) {
-                viewportHeightPx
-            } else if (scrollState.viewportSize > 0) {
-                scrollState.viewportSize.toFloat()
-            } else {
-                val totalHeightPx = totalHeight.toPx()
-                (totalHeightPx - scrollState.maxValue).coerceAtLeast(cellHeight)
-            }
-
-            val visibleRowRange = calculateVisibleRowRange(
-                scrollOffset = scrollState.value.toFloat(),
-                viewportHeight = resolvedViewportHeight,
-                cellHeight = cellHeight,
-                totalRows = allRows.size,
-                overscanRows = 1,
-            )
-
-            val verticalOffsetCanvas = 0f
-            val placements = terminalState.imagePlacements
-            val hasPlacements = placements.isNotEmpty()
-            val vFirst = visibleRowRange.first
-            val vLast = visibleRowRange.last
-            val isVisibleRangeValid = !visibleRowRange.isEmpty()
-
-            // Pass 1: zIndex < -1_073_741_824 (before cell background rects)
-            if (hasPlacements && isVisibleRangeValid) {
-                for (i in 0 until placements.size) {
-                    val p = placements[i]
-                    if (p.isVirtual || p.zIndex >= -1_073_741_824) continue
-                    if (p.anchorLine + p.rows - 1 < vFirst || p.anchorLine > vLast) continue
-                    val bitmap = imageBitmapCache[p.imageId]?.second ?: continue
-                    drawKittyPlacement(p, bitmap, cellWidth, cellHeight)
-                }
-            }
-
-            for (rowIndex in visibleRowRange) {
-                val row = allRows.getOrNull(rowIndex) ?: continue
-                val y = rowIndex * cellHeight + verticalOffsetCanvas
-
-                // Get render data from cache (or calculate)
-                val cachedData = renderBatchCache[row] ?: run {
-                    batchListBuilder.clear()
-                    calculateBatches(row, stringBuilder, batchListBuilder)
-                    for (i in 0 until batchListBuilder.size) {
-                        resolveBatchColors(
-                            batchListBuilder[i],
-                            ansiColors,
-                            baseTextStyle,
-                            terminalBackgroundColor,
-                            colorScheme,
-                            isDark,
-                        )
-                    }
-
-                    val urls = ScreenBuffer.getUrlRanges(row)
-                    RowRenderData(batchListBuilder.toList(), urls).also {
-                        if (renderBatchCache.size >= 500) {
-                            val oldestKey = renderBatchCache.keys.firstOrNull()
-                            if (oldestKey != null) {
-                                renderBatchCache.remove(oldestKey)
-                            }
-                        }
-                        renderBatchCache[row] = it
-                    }
-                }
-
-                for (i in 0 until cachedData.urls.size) {
-                    val range = cachedData.urls[i]
-                    val startX = range.startCol * cellWidth
-                    val endX = range.endCol * cellWidth
-                    val underlineY = y + cellHeight - 2f
-
-                    drawLine(
-                        color = Color(0xFF448AFF),
-                        start = Offset(startX, underlineY),
-                        end = Offset(endX, underlineY),
-                        strokeWidth = 2f,
-                    )
-                }
-
-                for (i in 0 until cachedData.batches.size) {
-                    val batch = cachedData.batches[i]
-                    val x = batch.startCol * cellWidth
-                    val batchWidth = batch.length * cellWidth
-
-                    // Draw Background
-                    val bgColor = batch.resolvedBg
-                    // Optimization: Avoid overdraw if the batch background matches the terminal background
-                    if (bgColor != Color.Transparent &&
-                        bgColor != terminalBackgroundColor &&
-                        bgColor != Color.Unspecified
-                    ) {
-                        drawRect(
-                            color = bgColor,
-                            topLeft = Offset(x, y),
-                            size = androidx.compose.ui.geometry.Size(batchWidth, cellHeight),
-                        )
-                    }
-                }
-
-                // Draw Kitty Unicode placeholders (U=1, U+10EEEE)
-                if (terminalState.images.isNotEmpty()) {
-                    var prevWasPlaceholder = false
-                    var prevRowIdx = -1
-                    var prevColIdx = -1
-                    var prevImageId = -1
-                    var prevPlacementId = -1
-
-                    for (col in 0 until row.size) {
-                        val cell = row[col]
-                        if (cell.codepoint != KITTY_PLACEHOLDER_CODEPOINT) {
-                            prevWasPlaceholder = false
-                            prevRowIdx = -1
-                            prevColIdx = -1
-                            prevImageId = -1
-                            prevPlacementId = -1
-                            continue
-                        }
-
-                        val imageId = KittyUnicodePlaceholders.resolveImageId(
-                            cell.foregroundColor,
-                            cell.kittyPlaceholderInfo,
-                        )
-                        val placementId = KittyUnicodePlaceholders.resolvePlacementId(cell.underlineColor)
-
-                        val infoRow = KittyUnicodePlaceholders.getRowIndex(cell.kittyPlaceholderInfo)
-                        val curRowIdx = if (infoRow >= 0) {
-                            infoRow
-                        } else if (prevWasPlaceholder) {
-                            prevRowIdx
-                        } else {
-                            0
-                        }
-
-                        val infoCol = KittyUnicodePlaceholders.getColIndex(cell.kittyPlaceholderInfo)
-                        val curColIdx = if (infoCol >= 0) {
-                            infoCol
-                        } else if (prevWasPlaceholder && prevImageId == imageId && prevPlacementId == placementId) {
-                            prevColIdx + 1
-                        } else {
-                            0
-                        }
-
-                        prevWasPlaceholder = true
-                        prevRowIdx = curRowIdx
-                        prevColIdx = curColIdx
-                        prevImageId = imageId
-                        prevPlacementId = placementId
-
-                        val image = terminalState.images[imageId] ?: continue
-                        val bitmap = imageBitmapCache[imageId]?.second ?: continue
-
-                        // Look up matching virtual placement
-                        var matchingPlacement: TerminalImagePlacement? = null
-                        for (pIdx in 0 until placements.size) {
-                            val p = placements[pIdx]
-                            if (p.isVirtual &&
-                                p.imageId == imageId &&
-                                (placementId == 0 || p.placementId == placementId)
+                            val infoCol = KittyUnicodePlaceholders.getColIndex(cell.kittyPlaceholderInfo)
+                            val curColIdx = if (infoCol >= 0) {
+                                infoCol
+                            } else if (
+                                prevWasPlaceholder &&
+                                prevImageId == imageId &&
+                                prevPlacementId == placementId
                             ) {
-                                matchingPlacement = p
-                                break
-                            }
-                        }
-
-                        val cW = cellWidth.toInt().coerceAtLeast(1)
-                        val cH = cellHeight.toInt().coerceAtLeast(1)
-                        val totalCols = (matchingPlacement?.cols ?: ((image.widthPx + cW - 1) / cW)).coerceAtLeast(1)
-                        val totalRows = (matchingPlacement?.rows ?: ((image.heightPx + cH - 1) / cH)).coerceAtLeast(1)
-
-                        if (curColIdx >= totalCols || curRowIdx >= totalRows) continue
-
-                        val baseSrcX = matchingPlacement?.srcX?.coerceIn(0, bitmap.width) ?: 0
-                        val baseSrcY = matchingPlacement?.srcY?.coerceIn(0, bitmap.height) ?: 0
-                        val effSrcW = (
-                            if (matchingPlacement != null && matchingPlacement.srcWidth > 0) {
-                                matchingPlacement.srcWidth
+                                prevColIdx + 1
                             } else {
-                                bitmap.width - baseSrcX
+                                0
                             }
-                        ).coerceIn(0, bitmap.width - baseSrcX)
-                        val effSrcH = (
-                            if (matchingPlacement != null && matchingPlacement.srcHeight > 0) {
-                                matchingPlacement.srcHeight
-                            } else {
-                                bitmap.height - baseSrcY
-                            }
-                        ).coerceIn(0, bitmap.height - baseSrcY)
 
-                        if (effSrcW <= 0 || effSrcH <= 0) continue
+                            prevWasPlaceholder = true
+                            prevRowIdx = curRowIdx
+                            prevColIdx = curColIdx
+                            prevImageId = imageId
+                            prevPlacementId = placementId
 
-                        val sliceSrcX = baseSrcX + (curColIdx * effSrcW) / totalCols
-                        val sliceSrcY = baseSrcY + (curRowIdx * effSrcH) / totalRows
-                        val nextSliceSrcX = baseSrcX + ((curColIdx + 1) * effSrcW) / totalCols
-                        val nextSliceSrcY = baseSrcY + ((curRowIdx + 1) * effSrcH) / totalRows
+                            val image = terminalState.images[imageId] ?: continue
+                            val bitmap = imageBitmapCache[imageId]?.second ?: continue
 
-                        val sliceSrcW = (nextSliceSrcX - sliceSrcX).coerceAtLeast(1)
-                        val sliceSrcH = (nextSliceSrcY - sliceSrcY).coerceAtLeast(1)
-
-                        val finalSrcX = sliceSrcX.coerceIn(0, bitmap.width)
-                        val finalSrcY = sliceSrcY.coerceIn(0, bitmap.height)
-                        val finalSrcW = sliceSrcW.coerceIn(1, bitmap.width - finalSrcX)
-                        val finalSrcH = sliceSrcH.coerceIn(1, bitmap.height - finalSrcY)
-
-                        val dstX = (col * cellWidth).toInt()
-                        val dstY = y.toInt()
-                        val dstW = cellWidth.toInt().coerceAtLeast(1)
-                        val dstH = cellHeight.toInt().coerceAtLeast(1)
-
-                        drawImage(
-                            image = bitmap,
-                            srcOffset = IntOffset(finalSrcX, finalSrcY),
-                            srcSize = IntSize(finalSrcW, finalSrcH),
-                            dstOffset = IntOffset(dstX, dstY),
-                            dstSize = IntSize(dstW, dstH),
-                        )
-                    }
-                }
-            }
-
-            // Pass 2: -1_073_741_824 <= zIndex < 0 (after cell background rects, before text glyphs)
-            if (hasPlacements && isVisibleRangeValid) {
-                for (i in 0 until placements.size) {
-                    val p = placements[i]
-                    if (p.isVirtual || p.zIndex < -1_073_741_824 || p.zIndex >= 0) continue
-                    if (p.anchorLine + p.rows - 1 < vFirst || p.anchorLine > vLast) continue
-                    val bitmap = imageBitmapCache[p.imageId]?.second ?: continue
-                    drawKittyPlacement(p, bitmap, cellWidth, cellHeight)
-                }
-            }
-
-            for (rowIndex in visibleRowRange) {
-                val row = allRows.getOrNull(rowIndex) ?: continue
-                val y = rowIndex * cellHeight + verticalOffsetCanvas
-                val cachedData = renderBatchCache[row] ?: continue
-
-                for (i in 0 until cachedData.batches.size) {
-                    val batch = cachedData.batches[i]
-                    val x = batch.startCol * cellWidth
-                    val batchWidth = batch.length * cellWidth
-
-                    // Draw Text
-                    if (batch.text.isNotEmpty()) {
-                        val textStyle =
-                            if (batch.fgColor === TerminalColor.Default &&
-                                !batch.bold &&
-                                !batch.underline &&
-                                !batch.reverse &&
-                                !batch.strikethrough &&
-                                !batch.conceal
-                            ) {
-                                baseTextStyle
-                            } else {
-                                val decorations = mutableListOf<TextDecoration>()
-                                if (batch.underline &&
-                                    batch.underlineStyle == UnderlineStyle.SINGLE &&
-                                    batch.underlineColor === TerminalColor.Default
+                            // Look up matching virtual placement
+                            var matchingPlacement: TerminalImagePlacement? = null
+                            for (pIdx in 0 until placements.size) {
+                                val p = placements[pIdx]
+                                if (p.isVirtual &&
+                                    p.imageId == imageId &&
+                                    (placementId == 0 || p.placementId == placementId)
                                 ) {
-                                    decorations.add(TextDecoration.Underline)
+                                    matchingPlacement = p
+                                    break
                                 }
-                                if (batch.strikethrough) decorations.add(TextDecoration.LineThrough)
-                                val textDecoration =
-                                    if (decorations.isNotEmpty()) TextDecoration.combine(decorations) else null
-
-                                baseTextStyle.copy(
-                                    color = if (batch.conceal) Color.Transparent else batch.resolvedFg,
-                                    fontWeight = if (batch.bold) FontWeight.Bold else FontWeight.Normal,
-                                    textDecoration = textDecoration,
-                                )
                             }
 
-                        // Optimization: Cache TextLayoutResult for each column to avoid expensive measurement on every frame
-                        val layoutResults = batch.charLayoutResults ?: run {
-                            val results = arrayOfNulls<TextLayoutResult>(batch.length)
+                            val cW = cellWidth.toInt().coerceAtLeast(1)
+                            val cH = cellHeight.toInt().coerceAtLeast(1)
+                            val totalCols =
+                                (matchingPlacement?.cols ?: ((image.widthPx + cW - 1) / cW)).coerceAtLeast(1)
+                            val totalRows =
+                                (matchingPlacement?.rows ?: ((image.heightPx + cH - 1) / cH)).coerceAtLeast(1)
+
+                            if (curColIdx >= totalCols || curRowIdx >= totalRows) continue
+
+                            val baseSrcX = matchingPlacement?.srcX?.coerceIn(0, bitmap.width) ?: 0
+                            val baseSrcY = matchingPlacement?.srcY?.coerceIn(0, bitmap.height) ?: 0
+                            val effSrcW = (
+                                if (matchingPlacement != null && matchingPlacement.srcWidth > 0) {
+                                    matchingPlacement.srcWidth
+                                } else {
+                                    bitmap.width - baseSrcX
+                                }
+                            ).coerceIn(0, bitmap.width - baseSrcX)
+                            val effSrcH = (
+                                if (matchingPlacement != null && matchingPlacement.srcHeight > 0) {
+                                    matchingPlacement.srcHeight
+                                } else {
+                                    bitmap.height - baseSrcY
+                                }
+                            ).coerceIn(0, bitmap.height - baseSrcY)
+
+                            if (effSrcW <= 0 || effSrcH <= 0) continue
+
+                            val sliceSrcX = baseSrcX + (curColIdx * effSrcW) / totalCols
+                            val sliceSrcY = baseSrcY + (curRowIdx * effSrcH) / totalRows
+                            val nextSliceSrcX = baseSrcX + ((curColIdx + 1) * effSrcW) / totalCols
+                            val nextSliceSrcY = baseSrcY + ((curRowIdx + 1) * effSrcH) / totalRows
+
+                            val sliceSrcW = (nextSliceSrcX - sliceSrcX).coerceAtLeast(1)
+                            val sliceSrcH = (nextSliceSrcY - sliceSrcY).coerceAtLeast(1)
+
+                            val finalSrcX = sliceSrcX.coerceIn(0, bitmap.width)
+                            val finalSrcY = sliceSrcY.coerceIn(0, bitmap.height)
+                            val finalSrcW = sliceSrcW.coerceIn(1, bitmap.width - finalSrcX)
+                            val finalSrcH = sliceSrcH.coerceIn(1, bitmap.height - finalSrcY)
+
+                            val dstX = (col * cellWidth).toInt()
+                            val dstY = y.toInt()
+                            val dstW = cellWidth.toInt().coerceAtLeast(1)
+                            val dstH = cellHeight.toInt().coerceAtLeast(1)
+
+                            drawImage(
+                                image = bitmap,
+                                srcOffset = IntOffset(finalSrcX, finalSrcY),
+                                srcSize = IntSize(finalSrcW, finalSrcH),
+                                dstOffset = IntOffset(dstX, dstY),
+                                dstSize = IntSize(dstW, dstH),
+                            )
+                        }
+                    }
+                }
+
+                // Pass 2: -1_073_741_824 <= zIndex < 0 (after cell background rects, before text glyphs)
+                if (hasPlacements && isVisibleRangeValid) {
+                    for (i in 0 until placements.size) {
+                        val p = placements[i]
+                        if (p.isVirtual || p.zIndex < -1_073_741_824 || p.zIndex >= 0) continue
+                        if (p.anchorLine + p.rows - 1 < vFirst || p.anchorLine > vLast) continue
+                        val bitmap = imageBitmapCache[p.imageId]?.second ?: continue
+                        drawKittyPlacement(p, bitmap, cellWidth, cellHeight)
+                    }
+                }
+
+                for (rowIndex in visibleRowRange) {
+                    val row = allRows.getOrNull(rowIndex) ?: continue
+                    val y = rowIndex * cellHeight + verticalOffsetCanvas
+                    val cachedData = renderBatchCache[row] ?: continue
+
+                    for (i in 0 until cachedData.batches.size) {
+                        val batch = cachedData.batches[i]
+                        val x = batch.startCol * cellWidth
+                        val batchWidth = batch.length * cellWidth
+
+                        // Draw Text
+                        if (batch.text.isNotEmpty() && (!batch.blink || sgrBlinkVisible)) {
+                            val textStyle =
+                                if (batch.fgColor === TerminalColor.Default &&
+                                    !batch.bold &&
+                                    !batch.italic &&
+                                    !batch.dim &&
+                                    !batch.underline &&
+                                    !batch.reverse &&
+                                    !batch.strikethrough &&
+                                    !batch.conceal
+                                ) {
+                                    baseTextStyle
+                                } else {
+                                    val decorations = mutableListOf<TextDecoration>()
+                                    if (batch.underline &&
+                                        batch.underlineStyle == UnderlineStyle.SINGLE &&
+                                        batch.underlineColor === TerminalColor.Default
+                                    ) {
+                                        decorations.add(TextDecoration.Underline)
+                                    }
+                                    if (batch.strikethrough) decorations.add(TextDecoration.LineThrough)
+                                    val textDecoration =
+                                        if (decorations.isNotEmpty()) TextDecoration.combine(decorations) else null
+
+                                    baseTextStyle.copy(
+                                        color = if (batch.conceal) Color.Transparent else batch.resolvedFg,
+                                        fontWeight = if (batch.bold) FontWeight.Bold else FontWeight.Normal,
+                                        fontStyle = if (batch.italic) FontStyle.Italic else FontStyle.Normal,
+                                        textDecoration = textDecoration,
+                                    )
+                                }
+
+                            // Optimization: Cache TextLayoutResult for each column to avoid expensive measurement on every frame
+                            val layoutResults = batch.charLayoutResults ?: run {
+                                val results = arrayOfNulls<TextLayoutResult>(batch.length)
+                                var charIdx = 0
+                                var colIdx = 0
+                                val textLen = batch.text.length
+                                while (colIdx < batch.length && charIdx < textLen) {
+                                    val c = batch.text[charIdx]
+                                    val hasLow =
+                                        c.isHighSurrogate() &&
+                                            charIdx + 1 < textLen &&
+                                            batch.text[charIdx + 1].isLowSurrogate()
+                                    val isPlaceholder =
+                                        hasLow && c == '\uDBFB' && batch.text[charIdx + 1] == '\uDEEE'
+                                    val isBox = !hasLow && c.code in 0x2500..0x257F
+                                    val isBlock = !hasLow && c.code in 0x2580..0x259F
+                                    if (!isBox && !isBlock && !isPlaceholder && c != ' ') {
+                                        val glyphText =
+                                            if (hasLow) batch.text.substring(charIdx, charIdx + 2) else c.toString()
+                                        results[colIdx] = textMeasurer.measure(
+                                            text = glyphText,
+                                            style = textStyle,
+                                        )
+                                    }
+                                    charIdx += if (hasLow) 2 else 1
+                                    colIdx++
+                                }
+                                batch.charLayoutResults = results
+                                results
+                            }
+
+                            // Draw each character at its exact grid offset
+                            val textColor = if (batch.conceal) Color.Transparent else batch.resolvedFg
+                            val strokeWidthLight = 1.dp.toPx()
+                            val strokeWidthHeavy = 2.5.dp.toPx()
+
                             var charIdx = 0
                             var colIdx = 0
                             val textLen = batch.text.length
@@ -1592,283 +1729,260 @@ fun TerminalCanvas(
                                         batch.text[charIdx + 1].isLowSurrogate()
                                 val isPlaceholder =
                                     hasLow && c == '\uDBFB' && batch.text[charIdx + 1] == '\uDEEE'
+                                val charX = x + colIdx * cellWidth
+
                                 val isBox = !hasLow && c.code in 0x2500..0x257F
                                 val isBlock = !hasLow && c.code in 0x2580..0x259F
-                                if (!isBox && !isBlock && !isPlaceholder && c != ' ') {
-                                    val glyphText =
-                                        if (hasLow) batch.text.substring(charIdx, charIdx + 2) else c.toString()
-                                    results[colIdx] = textMeasurer.measure(
-                                        text = glyphText,
-                                        style = textStyle,
+
+                                if (isBox) {
+                                    drawBoxDrawing(
+                                        c,
+                                        charX,
+                                        y,
+                                        cellWidth,
+                                        cellHeight,
+                                        textColor,
+                                        strokeWidthLight,
+                                        strokeWidthHeavy,
                                     )
+                                } else if (isBlock) {
+                                    drawBlockElement(c, charX, y, cellWidth, cellHeight, textColor)
+                                } else if (isPlaceholder) {
+                                    // Skip placeholder glyph so no tofu is drawn
+                                } else if (c != ' ') {
+                                    val charLayout = layoutResults.getOrNull(colIdx)
+                                    if (charLayout != null) {
+                                        drawText(
+                                            textLayoutResult = charLayout,
+                                            topLeft = Offset(charX, y),
+                                        )
+                                    }
                                 }
                                 charIdx += if (hasLow) 2 else 1
                                 colIdx++
                             }
-                            batch.charLayoutResults = results
-                            results
                         }
 
-                        // Draw each character at its exact grid offset
-                        val textColor = if (batch.conceal) Color.Transparent else batch.resolvedFg
-                        val strokeWidthLight = 1.dp.toPx()
-                        val strokeWidthHeavy = 2.5.dp.toPx()
-
-                        var charIdx = 0
-                        var colIdx = 0
-                        val textLen = batch.text.length
-                        while (colIdx < batch.length && charIdx < textLen) {
-                            val c = batch.text[charIdx]
-                            val hasLow =
-                                c.isHighSurrogate() &&
-                                    charIdx + 1 < textLen &&
-                                    batch.text[charIdx + 1].isLowSurrogate()
-                            val isPlaceholder =
-                                hasLow && c == '\uDBFB' && batch.text[charIdx + 1] == '\uDEEE'
-                            val charX = x + colIdx * cellWidth
-
-                            val isBox = !hasLow && c.code in 0x2500..0x257F
-                            val isBlock = !hasLow && c.code in 0x2580..0x259F
-
-                            if (isBox) {
-                                drawBoxDrawing(
-                                    c,
-                                    charX,
-                                    y,
-                                    cellWidth,
-                                    cellHeight,
-                                    textColor,
-                                    strokeWidthLight,
-                                    strokeWidthHeavy,
-                                )
-                            } else if (isBlock) {
-                                drawBlockElement(c, charX, y, cellWidth, cellHeight, textColor)
-                            } else if (isPlaceholder) {
-                                // Skip placeholder glyph so no tofu is drawn
-                            } else if (c != ' ') {
-                                val charLayout = layoutResults.getOrNull(colIdx)
-                                if (charLayout != null) {
-                                    drawText(
-                                        textLayoutResult = charLayout,
-                                        topLeft = Offset(charX, y),
-                                    )
-                                }
-                            }
-                            charIdx += if (hasLow) 2 else 1
-                            colIdx++
-                        }
-                    }
-
-                    // Draw styled underline
-                    if (batch.underline &&
-                        (
-                            batch.underlineStyle != UnderlineStyle.SINGLE ||
-                                batch.underlineColor !== TerminalColor.Default
-                        ) &&
-                        !batch.conceal
-                    ) {
-                        val ulY = y + cellHeight - 2f
-                        val ulColor = batch.resolvedUnderlineColor
-                        when (batch.underlineStyle) {
-                            UnderlineStyle.NONE -> {}
-                            UnderlineStyle.SINGLE -> {
-                                drawLine(
-                                    color = ulColor,
-                                    start = Offset(x, ulY),
-                                    end = Offset(x + batchWidth, ulY),
-                                    strokeWidth = 1.5f,
-                                )
-                            }
-                            UnderlineStyle.DOUBLE -> {
-                                drawLine(
-                                    color = ulColor,
-                                    start = Offset(x, ulY - 2f),
-                                    end = Offset(x + batchWidth, ulY - 2f),
-                                    strokeWidth = 1f,
-                                )
-                                drawLine(
-                                    color = ulColor,
-                                    start = Offset(x, ulY),
-                                    end = Offset(x + batchWidth, ulY),
-                                    strokeWidth = 1f,
-                                )
-                            }
-                            UnderlineStyle.DOTTED -> {
-                                var segX = x
-                                val endX = x + batchWidth
-                                while (segX < endX) {
-                                    val segEnd = minOf(segX + 2f, endX)
+                        // Draw styled underline
+                        if (batch.underline &&
+                            (
+                                batch.underlineStyle != UnderlineStyle.SINGLE ||
+                                    batch.underlineColor !== TerminalColor.Default
+                            ) &&
+                            !batch.conceal
+                        ) {
+                            val ulY = y + cellHeight - 2f
+                            val ulColor = batch.resolvedUnderlineColor
+                            when (batch.underlineStyle) {
+                                UnderlineStyle.NONE -> {}
+                                UnderlineStyle.SINGLE -> {
                                     drawLine(
                                         color = ulColor,
-                                        start = Offset(segX, ulY),
-                                        end = Offset(segEnd, ulY),
+                                        start = Offset(x, ulY),
+                                        end = Offset(x + batchWidth, ulY),
                                         strokeWidth = 1.5f,
                                     )
-                                    segX += 4f
                                 }
-                            }
-                            UnderlineStyle.DASHED -> {
-                                var dashX = x
-                                val endX = x + batchWidth
-                                while (dashX < endX) {
-                                    val dashEnd = minOf(dashX + 5f, endX)
+                                UnderlineStyle.DOUBLE -> {
                                     drawLine(
                                         color = ulColor,
-                                        start = Offset(dashX, ulY),
-                                        end = Offset(dashEnd, ulY),
-                                        strokeWidth = 1.5f,
+                                        start = Offset(x, ulY - 2f),
+                                        end = Offset(x + batchWidth, ulY - 2f),
+                                        strokeWidth = 1f,
                                     )
-                                    dashX += 8f
+                                    drawLine(
+                                        color = ulColor,
+                                        start = Offset(x, ulY),
+                                        end = Offset(x + batchWidth, ulY),
+                                        strokeWidth = 1f,
+                                    )
+                                }
+                                UnderlineStyle.DOTTED -> {
+                                    var segX = x
+                                    val endX = x + batchWidth
+                                    while (segX < endX) {
+                                        val segEnd = minOf(segX + 2f, endX)
+                                        drawLine(
+                                            color = ulColor,
+                                            start = Offset(segX, ulY),
+                                            end = Offset(segEnd, ulY),
+                                            strokeWidth = 1.5f,
+                                        )
+                                        segX += 4f
+                                    }
+                                }
+                                UnderlineStyle.DASHED -> {
+                                    var dashX = x
+                                    val endX = x + batchWidth
+                                    while (dashX < endX) {
+                                        val dashEnd = minOf(dashX + 5f, endX)
+                                        drawLine(
+                                            color = ulColor,
+                                            start = Offset(dashX, ulY),
+                                            end = Offset(dashEnd, ulY),
+                                            strokeWidth = 1.5f,
+                                        )
+                                        dashX += 8f
+                                    }
+                                }
+                                UnderlineStyle.CURLY -> {
+                                    curlyUnderlinePath.reset()
+                                    curlyUnderlinePath.moveTo(x, ulY - 1f)
+                                    val endX = x + batchWidth
+                                    var currX = x
+                                    var waveUp = true
+                                    while (currX < endX) {
+                                        val nextX = minOf(currX + 4f, endX)
+                                        val targetY = if (waveUp) ulY - 1f - 1.5f else ulY - 1f + 1.5f
+                                        val midX = (currX + nextX) / 2f
+                                        curlyUnderlinePath.quadraticTo(
+                                            midX,
+                                            targetY,
+                                            nextX,
+                                            ulY - 1f,
+                                        )
+                                        currX = nextX
+                                        waveUp = !waveUp
+                                    }
+                                    drawPath(
+                                        path = curlyUnderlinePath,
+                                        color = ulColor,
+                                        style = Stroke(width = 1.2f),
+                                    )
                                 }
                             }
-                            UnderlineStyle.CURLY -> {
-                                curlyUnderlinePath.reset()
-                                curlyUnderlinePath.moveTo(x, ulY - 1f)
-                                val endX = x + batchWidth
-                                var currX = x
-                                var waveUp = true
-                                while (currX < endX) {
-                                    val nextX = minOf(currX + 4f, endX)
-                                    val targetY = if (waveUp) ulY - 1f - 1.5f else ulY - 1f + 1.5f
-                                    val midX = (currX + nextX) / 2f
-                                    curlyUnderlinePath.quadraticTo(
-                                        midX,
-                                        targetY,
-                                        nextX,
-                                        ulY - 1f,
-                                    )
-                                    currX = nextX
-                                    waveUp = !waveUp
-                                }
-                                drawPath(
-                                    path = curlyUnderlinePath,
-                                    color = ulColor,
-                                    style = Stroke(width = 1.2f),
+                        }
+
+                        // Draw overline
+                        if (batch.overline) {
+                            val overlineColor = if (batch.conceal) Color.Transparent else batch.resolvedFg
+                            if (overlineColor != Color.Transparent) {
+                                drawRect(
+                                    color = overlineColor,
+                                    topLeft = Offset(x, y),
+                                    size = androidx.compose.ui.geometry.Size(batchWidth, 1.dp.toPx()),
                                 )
                             }
                         }
                     }
+                }
 
-                    // Draw overline
-                    if (batch.overline) {
-                        val overlineColor = if (batch.conceal) Color.Transparent else batch.resolvedFg
-                        if (overlineColor != Color.Transparent) {
-                            drawRect(
-                                color = overlineColor,
-                                topLeft = Offset(x, y),
-                                size = androidx.compose.ui.geometry.Size(batchWidth, 1.dp.toPx()),
-                            )
-                        }
+                // Pass 3: zIndex >= 0 (after all text rows, before the cursor)
+                if (hasPlacements && isVisibleRangeValid) {
+                    for (i in 0 until placements.size) {
+                        val p = placements[i]
+                        if (p.isVirtual || p.zIndex < 0) continue
+                        if (p.anchorLine + p.rows - 1 < vFirst || p.anchorLine > vLast) continue
+                        val bitmap = imageBitmapCache[p.imageId]?.second ?: continue
+                        drawKittyPlacement(p, bitmap, cellWidth, cellHeight)
                     }
                 }
-            }
 
-            // Pass 3: zIndex >= 0 (after all text rows, before the cursor)
-            if (hasPlacements && isVisibleRangeValid) {
-                for (i in 0 until placements.size) {
-                    val p = placements[i]
-                    if (p.isVirtual || p.zIndex < 0) continue
-                    if (p.anchorLine + p.rows - 1 < vFirst || p.anchorLine > vLast) continue
-                    val bitmap = imageBitmapCache[p.imageId]?.second ?: continue
-                    drawKittyPlacement(p, bitmap, cellWidth, cellHeight)
-                }
-            }
+                if (showPromptMarks && terminalState.promptMarks.isNotEmpty() && isVisibleRangeValid) {
+                    for (i in 0 until terminalState.promptMarks.size) {
+                        val mark = terminalState.promptMarks[i]
+                        if (mark.type != PromptMarkType.PROMPT_START) continue
+                        if (mark.absoluteLine !in visibleRowRange) continue
 
-            if (showPromptMarks && terminalState.promptMarks.isNotEmpty() && isVisibleRangeValid) {
-                for (i in 0 until terminalState.promptMarks.size) {
-                    val mark = terminalState.promptMarks[i]
-                    if (mark.type != PromptMarkType.PROMPT_START) continue
-                    if (mark.absoluteLine !in visibleRowRange) continue
-
-                    var finishedMark: PromptMark? = null
-                    for (j in (i + 1) until terminalState.promptMarks.size) {
-                        val nextMark = terminalState.promptMarks[j]
-                        if (nextMark.type == PromptMarkType.PROMPT_START) {
-                            break
+                        var finishedMark: PromptMark? = null
+                        for (j in (i + 1) until terminalState.promptMarks.size) {
+                            val nextMark = terminalState.promptMarks[j]
+                            if (nextMark.type == PromptMarkType.PROMPT_START) {
+                                break
+                            }
+                            if (nextMark.type == PromptMarkType.COMMAND_FINISHED) {
+                                finishedMark = nextMark
+                                break
+                            }
                         }
-                        if (nextMark.type == PromptMarkType.COMMAND_FINISHED) {
-                            finishedMark = nextMark
-                            break
+
+                        val indicatorColor = when {
+                            finishedMark != null && finishedMark.exitCode == 0 -> Color(0xFF4CAF50)
+                            finishedMark != null && finishedMark.exitCode != null && finishedMark.exitCode != 0 -> {
+                                Color(0xFFEF5350)
+                            }
+                            else -> Color(0xFF29B6F6)
                         }
+
+                        val markY = mark.absoluteLine * cellHeight + verticalOffsetCanvas
+                        val barWidth = 3.dp.toPx().coerceAtLeast(2f)
+                        drawRect(
+                            color = indicatorColor,
+                            topLeft = Offset(0f, markY + 2f),
+                            size = androidx.compose.ui.geometry.Size(barWidth, (cellHeight - 4f).coerceAtLeast(2f)),
+                        )
                     }
-
-                    val indicatorColor = when {
-                        finishedMark != null && finishedMark.exitCode == 0 -> Color(0xFF4CAF50)
-                        finishedMark != null && finishedMark.exitCode != null && finishedMark.exitCode != 0 -> {
-                            Color(0xFFEF5350)
-                        }
-                        else -> Color(0xFF29B6F6)
-                    }
-
-                    val markY = mark.absoluteLine * cellHeight + verticalOffsetCanvas
-                    val barWidth = 3.dp.toPx().coerceAtLeast(2f)
-                    drawRect(
-                        color = indicatorColor,
-                        topLeft = Offset(0f, markY + 2f),
-                        size = androidx.compose.ui.geometry.Size(barWidth, (cellHeight - 4f).coerceAtLeast(2f)),
-                    )
                 }
-            }
 
-            if (terminalState.cursorVisible && enabled) {
-                val cursorX = terminalState.cursorCol * cellWidth
-                val cursorY = (terminalState.cursorRow + scrollbackLineCount) * cellHeight + verticalOffsetCanvas
+                if (terminalState.cursorVisible && enabled) {
+                    val cursorX = terminalState.cursorCol * cellWidth
+                    val cursorY = (terminalState.cursorRow + scrollbackLineCount) * cellHeight + verticalOffsetCanvas
 
-                when (cursorStyle) {
-                    TerminalCursorStyle.BLOCK -> {
+                    if (!isFocused && cursorStyle == TerminalCursorStyle.BLOCK) {
                         drawRect(
                             color = cursorColor,
                             topLeft = Offset(cursorX, cursorY),
                             size = androidx.compose.ui.geometry.Size(cellWidth, cellHeight),
+                            style = Stroke(width = 1.dp.toPx().coerceAtLeast(1f)),
                         )
-                    }
-                    TerminalCursorStyle.UNDERLINE -> {
-                        val underlineHeight = 2.dp.toPx().coerceAtLeast(1f)
-                        drawRect(
-                            color = cursorColor,
-                            topLeft = Offset(cursorX, cursorY + cellHeight - underlineHeight),
-                            size = androidx.compose.ui.geometry.Size(cellWidth, underlineHeight),
-                        )
-                    }
-                    TerminalCursorStyle.BEAM -> {
-                        val beamWidth = 2.dp.toPx().coerceAtLeast(1f)
-                        drawRect(
-                            color = cursorColor,
-                            topLeft = Offset(cursorX, cursorY),
-                            size = androidx.compose.ui.geometry.Size(beamWidth, cellHeight),
-                        )
+                    } else if (!isFocused || cursorBlinkVisible) {
+                        when (cursorStyle) {
+                            TerminalCursorStyle.BLOCK -> {
+                                drawRect(
+                                    color = cursorColor,
+                                    topLeft = Offset(cursorX, cursorY),
+                                    size = androidx.compose.ui.geometry.Size(cellWidth, cellHeight),
+                                )
+                            }
+                            TerminalCursorStyle.UNDERLINE -> {
+                                val underlineHeight = 2.dp.toPx().coerceAtLeast(1f)
+                                drawRect(
+                                    color = cursorColor,
+                                    topLeft = Offset(cursorX, cursorY + cellHeight - underlineHeight),
+                                    size = androidx.compose.ui.geometry.Size(cellWidth, underlineHeight),
+                                )
+                            }
+                            TerminalCursorStyle.BEAM -> {
+                                val beamWidth = 2.dp.toPx().coerceAtLeast(1f)
+                                drawRect(
+                                    color = cursorColor,
+                                    topLeft = Offset(cursorX, cursorY),
+                                    size = androidx.compose.ui.geometry.Size(beamWidth, cellHeight),
+                                )
+                            }
+                        }
                     }
                 }
             }
+
+            // Selection overlay
+            SelectionOverlay(
+                selectionState = selectionState,
+                cellWidth = cellWidth,
+                cellHeight = cellHeight,
+                scrollbackLineCount = scrollbackLineCount,
+                totalRows = allRows.size,
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .height(totalHeight),
+            )
+
+            // Search overlay
+            SearchOverlay(
+                searchState = searchState,
+                cellWidth = cellWidth,
+                cellHeight = cellHeight,
+                scrollbackLineCount = scrollbackLineCount,
+                totalRows = allRows.size,
+                scrollState = scrollState,
+                viewportHeightPx = viewportHeightPx,
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .height(totalHeight),
+            )
         }
-
-        // Selection overlay
-        SelectionOverlay(
-            selectionState = selectionState,
-            cellWidth = cellWidth,
-            cellHeight = cellHeight,
-            scrollbackLineCount = scrollbackLineCount,
-            totalRows = allRows.size,
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .height(totalHeight),
-        )
-
-        // Search overlay
-        SearchOverlay(
-            searchState = searchState,
-            cellWidth = cellWidth,
-            cellHeight = cellHeight,
-            scrollbackLineCount = scrollbackLineCount,
-            totalRows = allRows.size,
-            scrollState = scrollState,
-            viewportHeightPx = viewportHeightPx,
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .height(totalHeight),
-        )
     }
 }
 
@@ -1889,6 +2003,9 @@ data class RenderBatch(
     val conceal: Boolean,
     val underlineStyle: UnderlineStyle = if (underline) UnderlineStyle.SINGLE else UnderlineStyle.NONE,
     val underlineColor: TerminalColor = TerminalColor.Default,
+    val italic: Boolean = false,
+    val dim: Boolean = false,
+    val blink: Boolean = false,
 ) {
     var textLayoutResult: TextLayoutResult? = null
     var charLayoutResults: Array<TextLayoutResult?>? = null
@@ -1907,13 +2024,19 @@ private val SPACES = " ".repeat(1024)
 private fun calculateAnsiColors(
     colorScheme: com.johnan.terminal.core.TerminalColorScheme?,
     isDark: Boolean,
+    dynamicPaletteOverrides: Map<Int, Int> = emptyMap(),
 ): Array<Color> = Array(16) { code ->
-    TerminalColor.toComposeColor(
-        TerminalColor.Standard(code),
-        colorScheme,
-        isDark,
-        isBackground = false,
-    )
+    val overrideRgb = dynamicPaletteOverrides[code]
+    if (overrideRgb != null) {
+        Color(0xFF000000 or overrideRgb.toLong())
+    } else {
+        TerminalColor.toComposeColor(
+            TerminalColor.Standard(code),
+            colorScheme,
+            isDark,
+            isBackground = false,
+        )
+    }
 }
 
 private fun isBlankCell(cell: TerminalCell): Boolean =
@@ -1935,6 +2058,27 @@ private fun appendCellGlyph(
     }
 }
 
+private fun hasDifferentBatchAttributes(
+    first: TerminalCell,
+    next: TerminalCell,
+): Boolean =
+    next !== first &&
+        (
+            next.backgroundColor !== first.backgroundColor ||
+                next.foregroundColor !== first.foregroundColor ||
+                next.bold != first.bold ||
+                next.italic != first.italic ||
+                next.dim != first.dim ||
+                next.blink != first.blink ||
+                next.underline != first.underline ||
+                next.reverse != first.reverse ||
+                next.strikethrough != first.strikethrough ||
+                next.overline != first.overline ||
+                next.conceal != first.conceal ||
+                next.underlineStyle != first.underlineStyle ||
+                next.underlineColor !== first.underlineColor
+        )
+
 /**
  * Groups contiguous row cells with matching visual attributes into render batches.
  */
@@ -1949,6 +2093,9 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
         val currentBg = cell.backgroundColor
         val currentFg = cell.foregroundColor
         val currentBold = cell.bold
+        val currentItalic = cell.italic
+        val currentDim = cell.dim
+        val currentBlink = cell.blink
         val currentUnderline = cell.underline
         val currentReverse = cell.reverse
         val currentStrikethrough = cell.strikethrough
@@ -1966,21 +2113,7 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
 
             while (k < rowSize) {
                 val nextCell = row[k]
-
-                if (nextCell !== cell &&
-                    (
-                        nextCell.backgroundColor !== currentBg ||
-                            nextCell.foregroundColor !== currentFg ||
-                            nextCell.bold != currentBold ||
-                            nextCell.underline != currentUnderline ||
-                            nextCell.reverse != currentReverse ||
-                            nextCell.strikethrough != currentStrikethrough ||
-                            nextCell.overline != currentOverline ||
-                            nextCell.conceal != currentConceal ||
-                            nextCell.underlineStyle != currentUnderlineStyle ||
-                            nextCell.underlineColor !== currentUnderlineColor
-                    )
-                ) {
+                if (hasDifferentBatchAttributes(cell, nextCell)) {
                     break
                 }
                 appendCellGlyph(sb, nextCell)
@@ -2002,6 +2135,9 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
                     conceal = currentConceal,
                     underlineStyle = currentUnderlineStyle,
                     underlineColor = currentUnderlineColor,
+                    italic = currentItalic,
+                    dim = currentDim,
+                    blink = currentBlink,
                 )
             )
         } else {
@@ -2010,21 +2146,7 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
 
             while (k < rowSize) {
                 val nextCell = row[k]
-
-                if (nextCell !== cell &&
-                    (
-                        nextCell.backgroundColor !== currentBg ||
-                            nextCell.foregroundColor !== currentFg ||
-                            nextCell.bold != currentBold ||
-                            nextCell.underline != currentUnderline ||
-                            nextCell.reverse != currentReverse ||
-                            nextCell.strikethrough != currentStrikethrough ||
-                            nextCell.overline != currentOverline ||
-                            nextCell.conceal != currentConceal ||
-                            nextCell.underlineStyle != currentUnderlineStyle ||
-                            nextCell.underlineColor !== currentUnderlineColor
-                    )
-                ) {
+                if (hasDifferentBatchAttributes(cell, nextCell)) {
                     break
                 }
 
@@ -2051,20 +2173,7 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
                 // Continue building from k
                 while (k < rowSize) {
                     val nextCell = row[k]
-                    if (nextCell !== cell &&
-                        (
-                            nextCell.backgroundColor !== currentBg ||
-                                nextCell.foregroundColor !== currentFg ||
-                                nextCell.bold != currentBold ||
-                                nextCell.underline != currentUnderline ||
-                                nextCell.reverse != currentReverse ||
-                                nextCell.strikethrough != currentStrikethrough ||
-                                nextCell.overline != currentOverline ||
-                                nextCell.conceal != currentConceal ||
-                                nextCell.underlineStyle != currentUnderlineStyle ||
-                                nextCell.underlineColor !== currentUnderlineColor
-                        )
-                    ) {
+                    if (hasDifferentBatchAttributes(cell, nextCell)) {
                         break
                     }
                     appendCellGlyph(sb, nextCell)
@@ -2086,6 +2195,9 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
                         conceal = currentConceal,
                         underlineStyle = currentUnderlineStyle,
                         underlineColor = currentUnderlineColor,
+                        italic = currentItalic,
+                        dim = currentDim,
+                        blink = currentBlink,
                     )
                 )
             } else {
@@ -2115,6 +2227,9 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
                             conceal = currentConceal,
                             underlineStyle = currentUnderlineStyle,
                             underlineColor = currentUnderlineColor,
+                            italic = currentItalic,
+                            dim = currentDim,
+                            blink = currentBlink,
                         )
                     )
                 }
@@ -2124,13 +2239,44 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
     }
 }
 
+private fun resolveNonDefaultColor(
+    color: TerminalColor,
+    ansiColors: Array<Color>,
+    colorScheme: com.johnan.terminal.core.TerminalColorScheme?,
+    isDark: Boolean,
+    isBackground: Boolean,
+    dynamicPaletteOverrides: Map<Int, Int>,
+): Color = when (color) {
+    is TerminalColor.Standard -> ansiColors[color.code]
+    is TerminalColor.Palette256 -> {
+        val overrideRgb = dynamicPaletteOverrides[color.code]
+        if (overrideRgb != null) {
+            Color(0xFF000000 or overrideRgb.toLong())
+        } else {
+            TerminalColor.toComposeColor(
+                color,
+                colorScheme,
+                isDark,
+                isBackground = isBackground,
+            )
+        }
+    }
+    else -> TerminalColor.toComposeColor(
+        color,
+        colorScheme,
+        isDark,
+        isBackground = isBackground,
+    )
+}
+
 fun resolveBatchColors(
     batch: RenderBatch,
     ansiColors: Array<Color>,
     baseTextStyle: TextStyle,
     terminalBackgroundColor: Color,
     colorScheme: com.johnan.terminal.core.TerminalColorScheme?,
-    isDark: Boolean
+    isDark: Boolean,
+    dynamicPaletteOverrides: Map<Int, Int> = emptyMap(),
 ) {
     val isReverse = batch.reverse
     val rawFg = batch.fgColor
@@ -2144,29 +2290,32 @@ fun resolveBatchColors(
     // Bolt: Use fast-path reference equality (===) since TerminalColor.Default is a data object
     batch.resolvedFg = if (effectiveFg === TerminalColor.Default) {
         if (isReverse) terminalBackgroundColor else baseTextStyle.color
-    } else if (effectiveFg is TerminalColor.Standard) {
-        ansiColors[effectiveFg.code]
     } else {
-        TerminalColor.toComposeColor(
-            effectiveFg,
-            colorScheme,
-            isDark,
+        resolveNonDefaultColor(
+            color = effectiveFg,
+            ansiColors = ansiColors,
+            colorScheme = colorScheme,
+            isDark = isDark,
             isBackground = false,
+            dynamicPaletteOverrides = dynamicPaletteOverrides,
         )
+    }
+    if (batch.dim) {
+        batch.resolvedFg = batch.resolvedFg.copy(alpha = batch.resolvedFg.alpha * 0.6f)
     }
 
     // Resolve Background
     // Bolt: Use fast-path reference equality (===) since TerminalColor.Default is a data object
     batch.resolvedBg = if (effectiveBg === TerminalColor.Default) {
         if (isReverse) baseTextStyle.color else Color.Transparent
-    } else if (effectiveBg is TerminalColor.Standard) {
-        ansiColors[effectiveBg.code]
     } else {
-        TerminalColor.toComposeColor(
-            effectiveBg,
-            colorScheme,
-            isDark,
+        resolveNonDefaultColor(
+            color = effectiveBg,
+            ansiColors = ansiColors,
+            colorScheme = colorScheme,
+            isDark = isDark,
             isBackground = true,
+            dynamicPaletteOverrides = dynamicPaletteOverrides,
         )
     }
 
@@ -2174,14 +2323,14 @@ fun resolveBatchColors(
     val rawUl = batch.underlineColor
     batch.resolvedUnderlineColor = if (rawUl === TerminalColor.Default) {
         batch.resolvedFg
-    } else if (rawUl is TerminalColor.Standard) {
-        ansiColors[rawUl.code]
     } else {
-        TerminalColor.toComposeColor(
-            rawUl,
-            colorScheme,
-            isDark,
+        resolveNonDefaultColor(
+            color = rawUl,
+            ansiColors = ansiColors,
+            colorScheme = colorScheme,
+            isDark = isDark,
             isBackground = false,
+            dynamicPaletteOverrides = dynamicPaletteOverrides,
         )
     }
 }

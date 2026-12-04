@@ -31,6 +31,7 @@ class TerminalUiConfigTest {
         assertTrue(config.cursor.blink)
         assertEquals(500L, config.cursor.blinkRateMs)
         assertNull(config.cursor.overrideColor)
+        assertFalse(config.cursor.lockStyle)
 
         // Gestures
         assertTrue(config.gestures.enableTouchToFocus)
@@ -67,6 +68,7 @@ class TerminalUiConfigTest {
                 blink = false
                 blinkRateMs = 250L
                 overrideColor = Color.Red
+                lockStyle = true
             }
             gestures {
                 enableTouchToFocus = false
@@ -99,6 +101,7 @@ class TerminalUiConfigTest {
         assertFalse(config.cursor.blink)
         assertEquals(250L, config.cursor.blinkRateMs)
         assertEquals(Color.Red, config.cursor.overrideColor)
+        assertTrue(config.cursor.lockStyle)
 
         assertFalse(config.gestures.enableTouchToFocus)
         assertFalse(config.gestures.enableSelection)

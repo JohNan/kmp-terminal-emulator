@@ -86,10 +86,16 @@ class TerminalControlModesTest {
 
         // XTVERSION query
         emulator.processOutputSync("\u001B[>q")
-        assertEquals("\u001BP>|kmp-terminal(0.3.11)\u001B\\", responses.removeLast())
+        assertEquals(
+            "\u001BP>|kmp-terminal(${TerminalEmulator.TERMINAL_VERSION})\u001B\\",
+            responses.removeLast(),
+        )
 
         emulator.processOutputSync("\u001B[>0q")
-        assertEquals("\u001BP>|kmp-terminal(0.3.11)\u001B\\", responses.removeLast())
+        assertEquals(
+            "\u001BP>|kmp-terminal(${TerminalEmulator.TERMINAL_VERSION})\u001B\\",
+            responses.removeLast(),
+        )
     }
 
     @Test

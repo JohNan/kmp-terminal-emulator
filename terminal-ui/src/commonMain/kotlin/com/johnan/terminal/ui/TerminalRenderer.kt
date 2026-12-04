@@ -1,6 +1,8 @@
 package com.johnan.terminal.ui
 
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
@@ -17,9 +19,11 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.johnan.terminal.core.ArrowDirection
 import com.johnan.terminal.core.CursorShape
@@ -78,21 +82,23 @@ fun TerminalRenderer(
 
     val effectiveColorScheme = colorScheme ?: config.colorScheme
 
-    val effectiveCursorStyle = if (config.cursor.style != TerminalCursorStyle.BLOCK) {
-        config.cursor.style
-    } else {
-        when (terminalState.cursorShape) {
-            CursorShape.BLOCK -> TerminalCursorStyle.BLOCK
-            CursorShape.UNDERLINE -> TerminalCursorStyle.UNDERLINE
-            CursorShape.BEAM -> TerminalCursorStyle.BEAM
+    val effectiveCursorStyle =
+        if (config.cursor.lockStyle || !terminalState.cursorShapeOverridden) {
+            config.cursor.style
+        } else {
+            when (terminalState.cursorShape) {
+                CursorShape.BLOCK -> TerminalCursorStyle.BLOCK
+                CursorShape.UNDERLINE -> TerminalCursorStyle.UNDERLINE
+                CursorShape.BEAM -> TerminalCursorStyle.BEAM
+            }
         }
-    }
 
     val cursorColor = config.cursor.overrideColor
         ?: terminalState.dynamicCursorRgb?.let { Color(0xFF000000 or it.toLong()).copy(alpha = 0.5f) }
         ?: effectiveColorScheme.cursor.copy(alpha = 0.5f)
 
     val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
     val keyboardController = LocalSoftwareKeyboardController.current
 
     val baseFontSize = if (fontSize != 14f) fontSize.sp else config.typography.fontSize
@@ -101,13 +107,14 @@ fun TerminalRenderer(
             fontFamily = config.typography.fontFamily,
             fontSize = baseFontSize,
             letterSpacing = config.typography.letterSpacing,
-            color = effectiveColorScheme.foreground,
+            color = terminalState.dynamicForegroundRgb?.let { Color(0xFF000000 or it.toLong()) }
+                ?: effectiveColorScheme.foreground,
         )
 
     val measurementString = "0".repeat(80)
     val cellMeasure = textMeasurer.measure(measurementString, baseTextStyle)
     val cellWidth = cellMeasure.size.width.toFloat() / 80f
-    val cellHeight = cellMeasure.size.height.toFloat()
+    val cellHeight = cellMeasure.size.height.toFloat() * config.typography.lineHeightMultiplier.coerceAtLeast(0.5f)
 
     LaunchedEffect(cellWidth, cellHeight) {
         onCellMeasured(cellWidth, cellHeight)
@@ -122,14 +129,26 @@ fun TerminalRenderer(
         }
     val scrollbackLineCount = terminalState.scrollback.size
 
+    val contentPadding = config.render.contentPadding
+    val horizontalPaddingDp =
+        contentPadding.calculateStartPadding(layoutDirection) +
+            contentPadding.calculateEndPadding(layoutDirection)
+    val verticalPaddingDp =
+        contentPadding.calculateTopPadding() +
+            contentPadding.calculateBottomPadding()
+
     @Suppress("UnusedBoxWithConstraintsScope")
     BoxWithConstraints(modifier = modifier) {
         val maxWidthPx = with(density) { if (maxWidth.value.isFinite()) maxWidth.toPx() else 0f }
         val maxHeightPx = with(density) { if (maxHeight.value.isFinite()) maxHeight.toPx() else 0f }
+        val horizontalPaddingPx = with(density) { horizontalPaddingDp.toPx().coerceAtLeast(0f) }
+        val verticalPaddingPx = with(density) { verticalPaddingDp.toPx().coerceAtLeast(0f) }
+        val availableWidthPx = (maxWidthPx - horizontalPaddingPx).coerceAtLeast(0f)
+        val availableHeightPx = (maxHeightPx - verticalPaddingPx).coerceAtLeast(0f)
 
-        if (cellWidth > 0f && cellHeight > 0f && maxWidthPx > 0f && maxHeightPx > 0f) {
-            val calculatedCols = (maxWidthPx / cellWidth).toInt().coerceAtLeast(10)
-            val calculatedRows = (maxHeightPx / cellHeight).toInt().coerceAtLeast(5)
+        if (cellWidth > 0f && cellHeight > 0f && availableWidthPx > 0f && availableHeightPx > 0f) {
+            val calculatedCols = (availableWidthPx / cellWidth).toInt().coerceAtLeast(10)
+            val calculatedRows = (availableHeightPx / cellHeight).toInt().coerceAtLeast(5)
             LaunchedEffect(calculatedCols, calculatedRows) {
                 onTerminalResize(calculatedCols, calculatedRows)
                 onResize(calculatedRows, calculatedCols)
@@ -138,7 +157,7 @@ fun TerminalRenderer(
 
         val totalHeight =
             with(density) {
-                maxOf((allRows.size * cellHeight).toDp(), maxHeight)
+                maxOf((allRows.size * cellHeight).toDp(), (maxHeight - verticalPaddingDp).coerceAtLeast(0.dp))
             }
 
         val internalFocusRequester = focusRequester ?: remember { FocusRequester() }
@@ -199,7 +218,7 @@ fun TerminalRenderer(
             scrollbackLineCount,
             scrollState.maxValue,
             cellHeight,
-            maxHeightPx,
+            availableHeightPx,
             cursorVisible,
             forceScrollSignal,
             autoScrollEnabled,
@@ -214,7 +233,7 @@ fun TerminalRenderer(
                 cursorY = cursorY,
                 cellHeight = cellHeight,
                 viewportTop = scrollState.value,
-                viewportHeight = maxHeightPx,
+                viewportHeight = availableHeightPx,
                 maxScroll = scrollState.maxValue,
                 cursorVisible = cursorVisible,
                 enabled = enabled,
@@ -391,7 +410,7 @@ fun TerminalRenderer(
                 onUpdateEndCursor = onUpdateEndCursor,
                 onFinalizeEndCursorAndCopy = onFinalizeEndCursorAndCopy,
                 onClearSelection = onExitCopyMode,
-                onStartDirectTouchSelection = onStartDraggingEndCursor,
+                onStartDirectTouchSelection = onStartDirectTouchSelection,
             )
         }
 
@@ -404,7 +423,7 @@ fun TerminalRenderer(
             cellWidth = cellWidth,
             cellHeight = cellHeight,
             totalHeight = totalHeight,
-            viewportHeightPx = maxHeightPx,
+            viewportHeightPx = availableHeightPx,
             isDark = isDark,
             cursorColor = cursorColor,
             cursorStyle = effectiveCursorStyle,
@@ -434,6 +453,11 @@ fun TerminalRenderer(
             onStartDirectTouchSelection = onStartDirectTouchSelection,
             onRequestFocusOnly = onRequestFocusOnly,
             onPointerMouseEvent = effectiveOnPointerMouseEvent,
+            isFocused = isFocusedState,
+            cursorBlink = config.cursor.blink && (terminalState.cursorBlinkingOverride ?: true),
+            cursorBlinkRateMs = config.cursor.blinkRateMs,
+            contentPadding = contentPadding,
+            cacheRowBatchCapacity = config.render.cacheRowBatchCapacity,
         )
     }
 }

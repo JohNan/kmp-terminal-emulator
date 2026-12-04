@@ -8,6 +8,8 @@ class ScreenBuffer(
     initialCols: Int,
     private val maxScrollback: Int = 1000,
     private val maxImageMemoryBytes: Int = 32 * 1024 * 1024,
+    private val autoWrapDefault: Boolean = true,
+    private val tabStopInterval: Int = 8,
 ) {
     var rows: Int = initialRows
         private set
@@ -32,6 +34,7 @@ class ScreenBuffer(
         internal set
 
     private val scrollback: ArrayDeque<Array<TerminalCell>> = ArrayDeque()
+    private val scrollbackWrapped: ArrayDeque<Boolean> = ArrayDeque()
 
     var scrollbackVersion: Long = 0
         private set
@@ -46,9 +49,10 @@ class ScreenBuffer(
 
     var cursorVisible: Boolean = true
 
-    var autoWrapMode: Boolean = true
+    var autoWrapMode: Boolean = autoWrapDefault
         private set
     private var pendingWrap: Boolean = false
+    private var tabStops: BooleanArray = createDefaultTabStops(initialCols, tabStopInterval)
 
     private var currentForeground: TerminalColor = TerminalColor.Default
     private var currentBackground: TerminalColor = TerminalColor.Default
@@ -91,7 +95,14 @@ class ScreenBuffer(
      * stores a fresh `copyOf()` and nothing mutates a stored array afterwards, including during reflow.
      */
     fun copy(): ScreenBuffer {
-        val clone = ScreenBuffer(rows, cols, maxScrollback, maxImageMemoryBytes)
+        val clone = ScreenBuffer(
+            rows,
+            cols,
+            maxScrollback,
+            maxImageMemoryBytes,
+            autoWrapDefault,
+            tabStopInterval,
+        )
         clone.primaryBuffer = Array(primaryBuffer.size) { primaryBuffer[it].copy() }
         clone.alternateBuffer = Array(alternateBuffer.size) { alternateBuffer[it].copy() }
         clone.isAlternateScreen = isAlternateScreen
@@ -99,6 +110,7 @@ class ScreenBuffer(
         clone.scrollTop = scrollTop
         clone.scrollBottom = scrollBottom
         clone.scrollback.addAll(scrollback)
+        clone.scrollbackWrapped.addAll(scrollbackWrapped)
         clone.scrollbackVersion = scrollbackVersion
         clone.graphicsVersion = graphicsVersion
         clone.cursorRow = cursorRow
@@ -106,6 +118,7 @@ class ScreenBuffer(
         clone.cursorVisible = cursorVisible
         clone.autoWrapMode = autoWrapMode
         clone.pendingWrap = pendingWrap
+        clone.tabStops = tabStops.copyOf()
         clone.currentForeground = currentForeground
         clone.currentBackground = currentBackground
         clone.currentBold = currentBold
@@ -314,6 +327,8 @@ class ScreenBuffer(
     }
 
     internal fun getScrollbackRow(index: Int): Array<TerminalCell> = scrollback[index]
+
+    internal fun isScrollbackRowWrapped(index: Int): Boolean = scrollbackWrapped.getOrNull(index) ?: false
 
     private fun cleanPairedHalf(row: TerminalRow, col: Int) {
         if (col < 0 || col >= cols) return
@@ -674,6 +689,38 @@ class ScreenBuffer(
         cursorCol = (cursorCol - count).coerceAtLeast(0)
     }
 
+    fun clearScrollback() {
+        if (scrollback.isEmpty()) return
+        val removed = scrollback.size
+        scrollback.clear()
+        scrollbackWrapped.clear()
+        scrollbackVersion++
+        if (primaryPlacements.isNotEmpty()) {
+            val iter = primaryPlacements.listIterator()
+            while (iter.hasNext()) {
+                val p = iter.next()
+                val updated = p.copy(anchorLine = p.anchorLine - removed)
+                if (updated.anchorLine + updated.rows <= 0) {
+                    iter.remove()
+                } else {
+                    iter.set(updated)
+                }
+            }
+            graphicsVersion++
+        }
+        if (promptMarks.isNotEmpty()) {
+            val markIter = promptMarks.listIterator()
+            while (markIter.hasNext()) {
+                val m = markIter.next()
+                if (m.absLine - removed < 0) {
+                    markIter.remove()
+                } else {
+                    markIter.set(m.copy(absLine = m.absLine - removed))
+                }
+            }
+        }
+    }
+
     fun clearScreen() {
         pendingWrap = false
         val activePlacements = if (isAlternateScreen) alternatePlacements else primaryPlacements
@@ -792,14 +839,17 @@ class ScreenBuffer(
                         }
                     }
                 }
-            }
-
-            if (maxScrollback > 0) {
-                if (scrollback.size >= maxScrollback) {
-                    scrollback.removeFirst()
+                if (maxScrollback > 0) {
+                    if (scrollback.size >= maxScrollback) {
+                        scrollback.removeFirst()
+                        if (scrollbackWrapped.isNotEmpty()) {
+                            scrollbackWrapped.removeFirst()
+                        }
+                    }
+                    scrollback.addLast(buffer[scrollTop].copyOf())
+                    scrollbackWrapped.addLast(buffer[scrollTop].isWrapped)
+                    scrollbackVersion++
                 }
-                scrollback.addLast(buffer[scrollTop].copyOf())
-                scrollbackVersion++
             }
         }
 
@@ -887,6 +937,132 @@ class ScreenBuffer(
         currentUnderlineColor = TerminalColor.Default
     }
 
+    fun formatCurrentSgr(): String {
+        val sb = StringBuilder("0")
+        if (currentBold) sb.append(";1")
+        if (currentDim) sb.append(";2")
+        if (currentItalic) sb.append(";3")
+        if (currentUnderline || currentUnderlineStyle != UnderlineStyle.NONE) {
+            if (currentUnderlineStyle == UnderlineStyle.SINGLE || currentUnderlineStyle == UnderlineStyle.NONE) {
+                sb.append(";4")
+            } else {
+                sb.append(";4:").append(currentUnderlineStyle.ordinal)
+            }
+        }
+        if (currentBlink) sb.append(";5")
+        if (currentReverse) sb.append(";7")
+        if (currentConceal) sb.append(";8")
+        if (currentStrikethrough) sb.append(";9")
+        if (currentOverline) sb.append(";53")
+        appendSgrColor(sb, currentForeground, isBackground = false)
+        appendSgrColor(sb, currentBackground, isBackground = true)
+        when (val uc = currentUnderlineColor) {
+            is TerminalColor.Default -> Unit
+            is TerminalColor.Standard -> sb.append(";58;5;").append(uc.code)
+            is TerminalColor.Palette256 -> sb.append(";58;5;").append(uc.code)
+            is TerminalColor.Rgb -> sb.append(";58;2;").append(uc.r).append(';').append(uc.g).append(';').append(uc.b)
+        }
+        return sb.toString()
+    }
+
+    private fun appendSgrColor(
+        sb: StringBuilder,
+        color: TerminalColor,
+        isBackground: Boolean,
+    ) {
+        when (color) {
+            is TerminalColor.Default -> Unit
+            is TerminalColor.Standard -> {
+                val base = if (isBackground) 40 else 30
+                val brightBase = if (isBackground) 100 else 90
+                when (color.code) {
+                    in 0..7 -> sb.append(';').append(base + color.code)
+                    in 8..15 -> sb.append(';').append(brightBase + (color.code - 8))
+                    else -> sb.append(';').append(if (isBackground) "48;5;" else "38;5;").append(color.code)
+                }
+            }
+            is TerminalColor.Palette256 -> {
+                sb.append(';').append(if (isBackground) "48;5;" else "38;5;").append(color.code)
+            }
+            is TerminalColor.Rgb -> {
+                sb.append(';')
+                    .append(if (isBackground) "48;2;" else "38;2;")
+                    .append(color.r)
+                    .append(';')
+                    .append(color.g)
+                    .append(';')
+                    .append(color.b)
+            }
+        }
+    }
+
+    fun setTabStop() {
+        if (cursorCol in tabStops.indices) {
+            tabStops[cursorCol] = true
+        }
+    }
+
+    fun clearTabStop(mode: Int = 0) {
+        when (mode) {
+            0 -> if (cursorCol in tabStops.indices) {
+                tabStops[cursorCol] = false
+            }
+            3 -> tabStops.fill(false)
+        }
+    }
+
+    fun nextTabStop(count: Int = 1) {
+        if (cols <= 0) return
+        pendingWrap = false
+        val steps = count.coerceAtLeast(1)
+        var col = cursorCol
+        repeat(steps) {
+            var found = -1
+            for (c in (col + 1) until cols) {
+                if (c < tabStops.size && tabStops[c]) {
+                    found = c
+                    break
+                }
+            }
+            col = if (found >= 0) found else cols - 1
+        }
+        cursorCol = col.coerceIn(0, cols - 1)
+    }
+
+    fun previousTabStop(count: Int = 1) {
+        if (cols <= 0) return
+        pendingWrap = false
+        val steps = count.coerceAtLeast(1)
+        var col = cursorCol
+        repeat(steps) {
+            var found = -1
+            for (c in (col - 1) downTo 0) {
+                if (c < tabStops.size && tabStops[c]) {
+                    found = c
+                    break
+                }
+            }
+            col = if (found >= 0) found else 0
+        }
+        cursorCol = col.coerceIn(0, cols - 1)
+    }
+
+    fun resetTabStops() {
+        tabStops = createDefaultTabStops(cols, tabStopInterval)
+    }
+
+    private fun resizeTabStops(oldCols: Int, newCols: Int) {
+        if (newCols == oldCols) return
+        val step = tabStopInterval.coerceAtLeast(1)
+        tabStops = BooleanArray(newCols) { c ->
+            if (c < oldCols && c < tabStops.size) {
+                tabStops[c]
+            } else {
+                c > 0 && c % step == 0
+            }
+        }
+    }
+
     fun setAutoWrapMode(enabled: Boolean) {
         autoWrapMode = enabled
         if (!enabled) {
@@ -905,6 +1081,11 @@ class ScreenBuffer(
     fun restoreCursor() {
         cursorRow = savedCursorRow
         cursorCol = savedCursorCol
+    }
+
+    fun resetSavedCursor() {
+        savedCursorRow = 0
+        savedCursorCol = 0
     }
 
     fun useAlternateScreen() {
@@ -1182,6 +1363,11 @@ class ScreenBuffer(
     companion object {
         private val urlPattern = Regex("(https?://[\\w\\-\\._~:/?#\\[\\]@!$&'()*+,;=]+)")
 
+        private fun createDefaultTabStops(colCount: Int, interval: Int): BooleanArray {
+            val step = interval.coerceAtLeast(1)
+            return BooleanArray(colCount.coerceAtLeast(0)) { c -> c > 0 && c % step == 0 }
+        }
+
         private object UrlCache {
             private const val MAX_ENTRIES = 1000
             private val cache = LinkedHashMap<Array<TerminalCell>, List<UrlRange>>()
@@ -1415,6 +1601,7 @@ class ScreenBuffer(
                     newRow
                 }
 
+            resizeTabStops(cols, newCols)
             rows = newRows
             cols = newCols
             primaryBuffer = newPrimaryBuffer
@@ -1478,6 +1665,7 @@ class ScreenBuffer(
         }
 
         if (lastNonEmptyRow == -1) {
+            resizeTabStops(cols, newCols)
             rows = newRows
             cols = newCols
             primaryBuffer = Array(newRows) { TerminalRow(newCols) }
@@ -1601,8 +1789,12 @@ class ScreenBuffer(
             if (maxScrollback == 0) break
             if (scrollback.size >= maxScrollback) {
                 scrollback.removeFirst()
+                if (scrollbackWrapped.isNotEmpty()) {
+                    scrollbackWrapped.removeFirst()
+                }
             }
             scrollback.addLast(reflowedRows[i].copyOf())
+            scrollbackWrapped.addLast(reflowedRows[i].isWrapped)
             scrollbackVersion++
         }
 
@@ -1618,6 +1810,7 @@ class ScreenBuffer(
 
         cursorRow = (newCursorRow - overflowCount).coerceIn(0, newRows - 1)
         cursorCol = newCursorCol.coerceIn(0, newCols - 1)
+        resizeTabStops(cols, newCols)
         rows = newRows
         cols = newCols
         primaryBuffer = newPrimaryBuffer

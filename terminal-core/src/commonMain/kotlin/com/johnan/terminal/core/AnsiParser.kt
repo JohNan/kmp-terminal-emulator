@@ -259,8 +259,7 @@ class AnsiParser(
             }
             '\t' -> {
                 pendingHighSurrogate = null
-                val nextTab = ((screenBuffer.cursorCol / 8) + 1) * 8
-                screenBuffer.setCursorPosition(screenBuffer.cursorRow, nextTab, terminalEmulator.originModeEnabled)
+                screenBuffer.nextTabStop(1)
             }
             '\u000E' -> {
                 pendingHighSurrogate = null
@@ -397,17 +396,27 @@ class AnsiParser(
                 screenBuffer.restoreCursor()
                 state = State.NORMAL
             }
+            'H' -> {
+                log("HTS", "Horizontal Tab Set")
+                screenBuffer.setTabStop()
+                state = State.NORMAL
+            }
             'c' -> {
                 log("RIS", "Reset Initial State")
                 screenBuffer.clearScreen()
                 screenBuffer.setCursorPosition(0, 0)
+                screenBuffer.resetSavedCursor()
                 screenBuffer.resetTextAttributes()
                 screenBuffer.setHyperlinkUrl(null)
                 screenBuffer.clearPromptMarks()
+                screenBuffer.resetTabStops()
                 terminalEmulator.resetSemanticShellState()
                 terminalEmulator.synchronizedOutputEnabled = false
                 terminalEmulator.focusReportingEnabled = false
                 terminalEmulator.cursorShape = CursorShape.BLOCK
+                terminalEmulator.cursorShapeOverridden = false
+                terminalEmulator.cursorBlinking = terminalEmulator.config.cursorBlinkingDefault
+                terminalEmulator.cursorBlinkingOverride = null
                 screenBuffer.resetKittyKeyboardFlags()
                 terminalEmulator.resetAllDynamicColors()
                 state = State.NORMAL
@@ -489,6 +498,62 @@ class AnsiParser(
                 screenBuffer.cursorBackward(count)
                 state = State.NORMAL
             }
+            'E' -> {
+                val count = parseParam(0, 1)
+                log("CNL") { "count=$count" }
+                screenBuffer.cursorDown(count)
+                screenBuffer.carriageReturn()
+                state = State.NORMAL
+            }
+            'F' -> {
+                val count = parseParam(0, 1)
+                log("CPL") { "count=$count" }
+                screenBuffer.cursorUp(count)
+                screenBuffer.carriageReturn()
+                state = State.NORMAL
+            }
+            '`' -> {
+                val col = parseParam(0, 1) - 1
+                log("HPA") { "col=${col + 1}" }
+                screenBuffer.setCursorPosition(screenBuffer.cursorRow, col, terminalEmulator.originModeEnabled)
+                state = State.NORMAL
+            }
+            'a' -> {
+                val count = parseParam(0, 1)
+                log("HPR") { "count=$count" }
+                screenBuffer.cursorForward(count)
+                state = State.NORMAL
+            }
+            'e' -> {
+                val count = parseParam(0, 1)
+                log("VPR") { "count=$count" }
+                screenBuffer.cursorDown(count)
+                state = State.NORMAL
+            }
+            'k' -> {
+                val count = parseParam(0, 1)
+                log("VPB") { "count=$count" }
+                screenBuffer.cursorUp(count)
+                state = State.NORMAL
+            }
+            'I' -> {
+                val count = parseParam(0, 1)
+                log("CHT") { "count=$count" }
+                screenBuffer.nextTabStop(count)
+                state = State.NORMAL
+            }
+            'Z' -> {
+                val count = parseParam(0, 1)
+                log("CBT") { "count=$count" }
+                screenBuffer.previousTabStop(count)
+                state = State.NORMAL
+            }
+            'g' -> {
+                val mode = parseParam(0, 0)
+                log("TBC") { "mode=$mode" }
+                screenBuffer.clearTabStop(mode)
+                state = State.NORMAL
+            }
             'S' -> {
                 val lines = parseParam(0, 1)
                 log("SU") { "lines=$lines" }
@@ -532,10 +597,13 @@ class AnsiParser(
             'n' -> {
                 val param = parseParam(0, 0)
                 log("DSR") { "param=$param" }
-                if (param == 6) {
-                    val row = screenBuffer.cursorRow + 1
-                    val col = screenBuffer.cursorCol + 1
-                    terminalEmulator.sendResponse("\u001B[$row;${col}R")
+                when (param) {
+                    5 -> terminalEmulator.sendResponse("\u001B[0n")
+                    6 -> {
+                        val row = screenBuffer.cursorRow + 1
+                        val col = screenBuffer.cursorCol + 1
+                        terminalEmulator.sendResponse("\u001B[$row;${col}R")
+                    }
                 }
                 state = State.NORMAL
             }
@@ -545,7 +613,8 @@ class AnsiParser(
                 when (mode) {
                     0 -> screenBuffer.clearToEndOfScreen()
                     1 -> screenBuffer.clearToStartOfScreen()
-                    2, 3 -> screenBuffer.clearScreen()
+                    2 -> screenBuffer.clearScreen()
+                    3 -> screenBuffer.clearScrollback()
                 }
                 state = State.NORMAL
             }
@@ -658,7 +727,9 @@ class AnsiParser(
                 val param = parseParam(0, 0)
                 if (paramBuffer.startsWith(">")) {
                     if (param == 0) {
-                        terminalEmulator.sendResponse("\u001BP>|kmp-terminal(0.3.11)\u001B\\")
+                        terminalEmulator.sendResponse(
+                            "\u001BP>|kmp-terminal(${TerminalEmulator.TERMINAL_VERSION})\u001B\\",
+                        )
                     }
                 } else if (paramBuffer.endsWith(" ")) {
                     when (param) {
@@ -687,6 +758,15 @@ class AnsiParser(
                             terminalEmulator.cursorBlinking = false
                         }
                     }
+                    if (param in 0..6) {
+                        terminalEmulator.cursorShapeOverridden = (param != 0)
+                        terminalEmulator.cursorBlinkingOverride = when (param) {
+                            0 -> null
+                            1, 3, 5 -> true
+                            2, 4, 6 -> false
+                            else -> terminalEmulator.cursorBlinkingOverride
+                        }
+                    }
                 }
                 state = State.NORMAL
             }
@@ -696,6 +776,15 @@ class AnsiParser(
                     screenBuffer.resetTextAttributes()
                     terminalEmulator.originModeEnabled = false
                     screenBuffer.setAutoWrapMode(true)
+                    screenBuffer.resetScrollingRegion()
+                    screenBuffer.cursorVisible = true
+                    screenBuffer.resetSavedCursor()
+                    screenBuffer.resetKittyKeyboardFlags()
+                    screenBuffer.setHyperlinkUrl(null)
+                    terminalEmulator.cursorShape = CursorShape.BLOCK
+                    terminalEmulator.cursorShapeOverridden = false
+                    terminalEmulator.cursorBlinking = terminalEmulator.config.cursorBlinkingDefault
+                    terminalEmulator.cursorBlinkingOverride = null
                 } else if (paramBuffer.startsWith("?") && paramBuffer.endsWith("$")) {
                     val mode = parseParam(0, 0)
                     log("DECRQM") { "mode=$mode" }
@@ -982,7 +1071,7 @@ class AnsiParser(
         } else if (dcsData.startsWith("\$q")) {
             val req = dcsData.substring(2)
             when (req) {
-                "m" -> terminalEmulator.sendResponse("\u001BP1\$r0m\u001B\\")
+                "m" -> terminalEmulator.sendResponse("\u001BP1\$r${screenBuffer.formatCurrentSgr()}m\u001B\\")
                 "r" -> {
                     val top = screenBuffer.scrollTop + 1
                     val bottom = screenBuffer.scrollBottom + 1
@@ -1624,6 +1713,7 @@ class AnsiParser(
                     12 -> {
                         log("CursorBlinking", "Enabled")
                         terminalEmulator.cursorBlinking = true
+                        terminalEmulator.cursorBlinkingOverride = true
                     }
                     25 -> {
                         log("DECTCEM", "Show Cursor")
@@ -1634,24 +1724,32 @@ class AnsiParser(
                         screenBuffer.useAlternateScreen()
                     }
                     1000 -> {
-                        log("MouseTracking", "Click (1000)")
-                        terminalEmulator.mouseTrackingMode = MouseTrackingMode.Click
+                        if (terminalEmulator.config.mouseTrackingEnabled) {
+                            log("MouseTracking", "Click (1000)")
+                            terminalEmulator.mouseTrackingMode = MouseTrackingMode.Click
+                        }
                     }
                     1002 -> {
-                        log("MouseTracking", "CellMotion (1002)")
-                        terminalEmulator.mouseTrackingMode = MouseTrackingMode.CellMotion
+                        if (terminalEmulator.config.mouseTrackingEnabled) {
+                            log("MouseTracking", "CellMotion (1002)")
+                            terminalEmulator.mouseTrackingMode = MouseTrackingMode.CellMotion
+                        }
                     }
                     1003 -> {
-                        log("MouseTracking", "AllMotion (1003)")
-                        terminalEmulator.mouseTrackingMode = MouseTrackingMode.AllMotion
+                        if (terminalEmulator.config.mouseTrackingEnabled) {
+                            log("MouseTracking", "AllMotion (1003)")
+                            terminalEmulator.mouseTrackingMode = MouseTrackingMode.AllMotion
+                        }
                     }
                     1004 -> {
                         log("FocusReporting", "Enabled (1004)")
                         terminalEmulator.focusReportingEnabled = true
                     }
                     1006 -> {
-                        log("MouseTracking", "SGR Format (1006)")
-                        terminalEmulator.sgrMouseModeEnabled = true
+                        if (terminalEmulator.config.mouseTrackingEnabled) {
+                            log("MouseTracking", "SGR Format (1006)")
+                            terminalEmulator.sgrMouseModeEnabled = true
+                        }
                     }
                     2004 -> {
                         log("BracketedPaste", "Enabled")
@@ -1703,6 +1801,7 @@ class AnsiParser(
                     12 -> {
                         log("CursorBlinking", "Disabled")
                         terminalEmulator.cursorBlinking = false
+                        terminalEmulator.cursorBlinkingOverride = false
                     }
                     25 -> {
                         log("DECTCEM", "Hide Cursor")

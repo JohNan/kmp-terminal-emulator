@@ -1,5 +1,6 @@
 package com.johnan.terminal.tui
 
+import com.johnan.terminal.core.CursorShape
 import com.johnan.terminal.core.UnderlineStyle
 import kotlin.test.Test
 import kotlin.test.assertFalse
@@ -126,5 +127,87 @@ class TuiAnsiRendererTest {
         // Verifies OSC 8 hyperlink opening and closing sequences
         assertTrue(output.contains("\u001b]8;;https://example.com\u001b\\"))
         assertTrue(output.contains("\u001b]8;;\u001b\\"))
+    }
+
+    @Test
+    fun testTransparentColorsEmitDefaultSgr() {
+        val renderer = TuiAnsiRenderer()
+        val surface = TuiSurface(rows = 1, cols = 3)
+        surface.setCell(0, 0, 'T', fgRgb = -1, bgRgb = -1)
+        surface.setCell(0, 1, 'C', fgRgb = 0x102030, bgRgb = -1)
+        surface.setCell(0, 2, 'R', fgRgb = -1, bgRgb = 0x405060)
+
+        val output = renderer.render(surface)
+
+        assertTrue(output.contains("\u001b[0;39;49m"))
+        assertTrue(output.contains("\u001b[38;2;16;32;48m"))
+        assertTrue(output.contains("\u001b[39;48;2;64;80;96m"))
+        assertFalse(output.contains("255;255;255"))
+    }
+
+    @Test
+    fun testCursorShapeDecscusrEmission() {
+        val renderer = TuiAnsiRenderer()
+        val surface = TuiSurface(rows = 1, cols = 2)
+        surface.cursorShape = CursorShape.BLOCK
+
+        val frame1 = renderer.render(surface)
+        assertTrue(frame1.contains("\u001b[2 q"))
+
+        // Unchanged cursor shape in diff frame should not re-emit DECSCUSR
+        surface.setCell(0, 0, 'A', 0xFFFFFF, 0x000000)
+        val frame2 = renderer.render(surface)
+        assertFalse(frame2.contains("\u001b[2 q"))
+        assertFalse(frame2.contains("\u001b[4 q"))
+        assertFalse(frame2.contains("\u001b[6 q"))
+
+        surface.cursorShape = CursorShape.UNDERLINE
+        val frame3 = renderer.render(surface)
+        assertTrue(frame3.contains("\u001b[4 q"))
+
+        surface.cursorShape = CursorShape.BEAM
+        val frame4 = renderer.render(surface)
+        assertTrue(frame4.contains("\u001b[6 q"))
+
+        renderer.reset()
+        val frame5 = renderer.render(surface)
+        assertTrue(frame5.contains("\u001b[6 q"))
+    }
+
+    @Test
+    fun testIncrementalSgrDiffs() {
+        val renderer = TuiAnsiRenderer()
+        val surface = TuiSurface(rows = 2, cols = 4)
+        surface.setCell(0, 0, 'A', fgRgb = 0xFF0000, bgRgb = 0x000000, style = TuiCellStyle.BOLD)
+        surface.setCell(0, 1, 'B', fgRgb = 0x00FF00, bgRgb = 0x000000, style = TuiCellStyle.BOLD)
+        surface.setCell(0, 2, 'C', fgRgb = 0x00FF00, bgRgb = 0x000000, style = TuiCellStyle.BOLD or TuiCellStyle.ITALIC)
+        surface.setCell(0, 3, 'D', fgRgb = 0x00FF00, bgRgb = 0x000000, style = TuiCellStyle.ITALIC)
+        surface.setCell(
+            row = 1,
+            col = 0,
+            char = 'E',
+            fgRgb = 0xFFFFFF,
+            bgRgb = 0x000000,
+            style = TuiCellStyle.UNDERLINE,
+            underlineRgb = 0x112233,
+        )
+        surface.setCell(
+            row = 1,
+            col = 1,
+            char = 'F',
+            fgRgb = 0xFFFFFF,
+            bgRgb = 0x000000,
+            style = TuiCellStyle.UNDERLINE,
+            underlineRgb = -1,
+        )
+
+        val output = renderer.render(surface)
+
+        assertTrue(output.contains("\u001b[0;1;38;2;255;0;0;48;2;0;0;0mA"))
+        assertTrue(output.contains("\u001b[38;2;0;255;0mB"))
+        assertTrue(output.contains("\u001b[3mC"))
+        assertTrue(output.contains("\u001b[0;3;38;2;0;255;0;48;2;0;0;0mD"))
+        assertTrue(output.contains("\u001b[0;4;38;2;255;255;255;48;2;0;0;0;58;2;17;34;51mE"))
+        assertTrue(output.contains("\u001b[0;4;38;2;255;255;255;48;2;0;0;0mF"))
     }
 }
