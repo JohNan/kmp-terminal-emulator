@@ -20,6 +20,7 @@ This document provides explicit, recipe-driven before-and-after migration instru
 12. **`:terminal-tui` Protocol Parity & Full C-ABI / Rust FFI Bindings**: Extended `:terminal-tui` with `UnderlineStyle` (SGR `4:x`), 24-bit underline RGB (SGR `58;2;r;g;b`), `OVERLINE` (SGR `53`), and `OSC 8` explicit hyperlinks in `TuiSurface` and `TuiAnsiRenderer`. Expanded native C-ABI exports and safe Rust crate (`kmp-terminal-rs`) to full protocol parity (`CursorShape`, `UnderlineStyle`, `drain_response`, `kitty_keyboard_flags`, `encode_key_event`, `working_directory`, `last_exit_code`, `is_command_running`, `extract_last_command_output`).
 13. **Desktop Mouse Ergonomics, Multi-Button Pointer Tracking & Enhanced Hardware Keyboard**: Added `PointerMouseEvent` and `MouseButton` (`LEFT`, `MIDDLE`, `RIGHT`, `NONE`) in `:terminal-core`, `TerminalSelectionLogic.findWordBounds` / `selectWord` / `selectLine`, `SelectionController.onSelectRange`, desktop mouse drag/double-click/triple-click selection, `Shift`+drag bypass during mouse tracking, wheel forwarding with `Ctrl`+wheel zoom passthrough, URL hover `PointerIcon.Hand`/`Text`, `TerminalGestureConfig` desktop options (`enableMouseDirectSelection`, `suppressSoftKeyboardForMouse`, `mouseWheelLinesPerStep`), `TerminalInputCapture` focus-only routing (`focusOnlySignal`, `suppressSoftKeyboardForMouse`, `kittyKeyboardFlags`), and xterm-modified hardware keyboard dispatch (`computeXtermModifierParam`, `encodeModifiedArrowKey`, `encodeModifiedSpecialKey`).
 14. **Unicode Grapheme Cluster Support & DEC Mode 2027**: Added UAX #29 grapheme cluster segmentation and width calculation in `UnicodeWidth` (`forEachGraphemeCluster`, `clusterWidth`), `TerminalConfig.graphemeClusteringDefault`, `TerminalCell.extraCluster` / `glyphString()`, DEC Mode 2027 (`\e[?2027h`/`\e[?2027l` + DECRQM) tracked via `ScreenBuffer.graphemeClusteringEnabled` / `TerminalEmulator.graphemeClusteringEnabled` / `TerminalScreenState.graphemeClusteringEnabled`, cluster-aware `TerminalGlyphCache` LRU & `TerminalBatchRenderer` in `:terminal-ui`, and full grapheme cluster storage/rendering in `TuiSurface` (`extraCluster`, `getExtraCluster`, `getGlyphString`) and `TuiAnsiRenderer`.
+15. **Search Enhancements, `OSC 9;4` Progress Bar, `DEC Mode 2031` Theme Reporting & `OSC 133` Viewport Navigation**: Added `SearchOptions`, `validateSearchRegex`, `SearchState(..., options, regexError)` and multi-line wrapped / non-BMP search in `:terminal-core`, paired with `TerminalSearchBar`, `stepSearchMatchIndex`, `executeSearchState`, multi-row `SearchOverlay(..., cols)`, and `TerminalRenderer` (`onSearch`, `onSearchStateChange`, `onSearchOpen`, `Ctrl+F`/`Cmd+F`/`Ctrl+Shift+F`). Added `OSC 9;4` progress reporting (`TerminalProgress`, `TerminalProgressState`, `TerminalEmulator.progress`, `TerminalScreenState.progress`, `TerminalRenderOptimizationConfig.showProgressBar`). Added `DEC Mode 2031` & `CSI ? 996 n` dark/light theme reporting (`themeReportingEnabled`, `isDarkTheme`, `reportThemeChanged`, `TerminalRenderer.onThemeChanged`). Added `TerminalScreenState.extractLastCommandOutput()`, `TerminalPromptActions`, `TerminalShortcut`, prompt scroll/shortcut helpers, `TerminalRenderer` `onCopyLastCommandOutput` / `onPromptActionsAvailable`, and `Ctrl+Shift+Up`/`Down` prompt navigation.
 
 ---
 
@@ -979,4 +980,199 @@ val cluster = surface.getGlyphString(0, 3)     // "e\u0301"
 val tail = surface.getExtraCluster(0, 3)       // "\u0301"
 val rowText = surface.extractRowText(0)        // Reconstructs clusters and omits wide spacer cells
 val ansi = TuiAnsiRenderer().render(surface)   // Emits base codepoint + extraCluster on change
+```
+
+---
+
+### Recipe 18: Search Enhancements, `OSC 9;4` Progress, `DEC Mode 2031` Theme Reporting & `OSC 133` Prompt Navigation
+
+#### 1. Regex, Whole-Word & Multi-Line Search (`SearchOptions` & `TerminalSearchBar`)
+
+##### Before
+```kotlin
+// Plain substring search on individual rows; no built-in search bar or wrapped match spanning
+val matches = emulator.searchSync("error", ignoreCase = true)
+var searchState = SearchState(query = "error", matches = matches, isVisible = true)
+
+SearchOverlay(
+    searchState = searchState,
+    cellWidth = cellWidth,
+    cellHeight = cellHeight,
+    scrollbackLineCount = scrollbackSize,
+    totalRows = totalRows,
+)
+```
+
+##### After
+```kotlin
+import com.johnan.terminal.core.SearchOptions
+import com.johnan.terminal.core.SearchState
+import com.johnan.terminal.core.validateSearchRegex
+import com.johnan.terminal.ui.SearchOverlay
+import com.johnan.terminal.ui.TerminalRenderer
+import com.johnan.terminal.ui.TerminalSearchBar
+import com.johnan.terminal.ui.executeSearchState
+import com.johnan.terminal.ui.stepSearchMatchIndex
+
+val options = SearchOptions(ignoreCase = true, useRegex = true, wholeWord = true)
+val regexError: String? = validateSearchRegex("error:\\s+\\d+")
+
+// Searches across soft-wrapped lines and non-BMP/wide glyphs
+val matches = emulator.searchSync("error:\\s+\\d+", options)
+var searchState = SearchState(
+    query = "error:\\s+\\d+",
+    matches = matches,
+    isVisible = true,
+    options = options,
+    regexError = regexError,
+)
+
+// Built-in search toolbar + navigation/execution helpers
+TerminalSearchBar(
+    searchState = searchState,
+    onQueryChange = { query ->
+        searchState = executeSearchState(
+            currentState = searchState.copy(query = query),
+            search = { q, opts -> emulator.searchSync(q, opts) },
+        )
+    },
+    onOptionsChange = { newOpts ->
+        searchState = executeSearchState(
+            currentState = searchState.copy(options = newOpts),
+            search = { q, opts -> emulator.searchSync(q, opts) },
+        )
+    },
+    onNextMatch = { searchState = stepSearchMatchIndex(searchState, delta = 1) },
+    onPreviousMatch = { searchState = stepSearchMatchIndex(searchState, delta = -1) },
+    onClose = { searchState = searchState.copy(isVisible = false) },
+)
+
+// Multi-row wrapped overlay rendering (pass cols = terminalState.cols)
+SearchOverlay(
+    searchState = searchState,
+    cellWidth = cellWidth,
+    cellHeight = cellHeight,
+    scrollbackLineCount = scrollbackSize,
+    totalRows = totalRows,
+    cols = terminalState.cols,
+)
+
+// Wire Ctrl+F / Cmd+F / Ctrl+Shift+F shortcut interception into TerminalRenderer
+TerminalRenderer(
+    terminalState = terminalState,
+    searchState = searchState,
+    onSearch = { query, opts -> emulator.searchSync(query, opts) },
+    onSearchStateChange = { searchState = it },
+    onSearchOpen = { searchState = searchState.copy(isVisible = true) },
+    onInput = { /* send to PTY */ },
+    onArrowKey = { _, _ -> },
+    onLog = {},
+)
+```
+
+#### 2. Task Progress Reporting (`OSC 9;4` & `TerminalProgress`)
+
+##### Before
+```kotlin
+// OSC 9;4 progress sequences were not parsed into structured state or rendered in TerminalRenderer
+val uiConfig = terminalUiConfig {
+    render {
+        showPromptMarks = true
+    }
+}
+```
+
+##### After
+```kotlin
+import com.johnan.terminal.core.TerminalProgress
+import com.johnan.terminal.core.TerminalProgressState
+import com.johnan.terminal.ui.terminalUiConfig
+
+// Observe structured OSC 9;4 progress (NORMAL, ERROR, INDETERMINATE, PAUSED)
+val progress: TerminalProgress? = emulator.progress.value // or terminalState.progress
+if (progress?.state == TerminalProgressState.NORMAL) {
+    println("Task progress: ${progress.progress}%")
+}
+
+// Configure the slim 3dp top progress bar in TerminalRenderer (enabled by default)
+val uiConfig = terminalUiConfig {
+    render {
+        showPromptMarks = true
+        showProgressBar = true
+    }
+}
+```
+
+#### 3. Dark/Light Theme Reporting (`DEC Mode 2031` & `CSI ? 996 n`)
+
+##### Before
+```kotlin
+// No built-in DEC Mode 2031 or CSI ? 996 n theme DSR query/notification support
+TerminalRenderer(
+    terminalState = terminalState,
+    onInput = { /* send to PTY */ },
+    onArrowKey = { _, _ -> },
+    onLog = {},
+)
+```
+
+##### After
+```kotlin
+// Query or emit DEC Mode 2031 (\e[?997;1n dark / \e[?997;2n light) on theme change
+val reportingActive = emulator.themeReportingEnabled // or terminalState.themeReportingEnabled
+val currentDark = emulator.isDarkTheme
+val response: String? = emulator.reportThemeChanged(isDark = true)
+response?.let { /* send to PTY */ }
+
+// TerminalRenderer tracks isSystemInDarkTheme() automatically;
+// provide onThemeChanged to customize or let TerminalRenderer emit \e[?997;1n / 2n when enabled
+TerminalRenderer(
+    terminalState = terminalState,
+    onThemeChanged = { isDark ->
+        emulator.reportThemeChanged(isDark)?.let { /* send to PTY */ }
+    },
+    onInput = { /* send to PTY */ },
+    onArrowKey = { _, _ -> },
+    onLog = {},
+)
+```
+
+#### 4. `OSC 133` Viewport Prompt Navigation (`TerminalPromptActions` & `TerminalScreenState.extractLastCommandOutput()`)
+
+##### Before
+```kotlin
+// Output extraction required holding TerminalEmulator; no Compose viewport prompt scroll helpers
+val lastOutput = emulator.extractLastCommandOutput()
+val prevLine = emulator.findPreviousPromptLine()
+val nextLine = emulator.findNextPromptLine()
+```
+
+##### After
+```kotlin
+import com.johnan.terminal.ui.TerminalPromptActions
+import com.johnan.terminal.ui.TerminalRenderer
+import com.johnan.terminal.ui.TerminalShortcut
+import com.johnan.terminal.ui.calculatePromptScrollTargetPx
+import com.johnan.terminal.ui.currentViewportTopLine
+import com.johnan.terminal.ui.findNextPromptLine
+import com.johnan.terminal.ui.findPreviousPromptLine
+import com.johnan.terminal.ui.resolveTerminalShortcut
+
+// Extract command output directly from immutable TerminalScreenState
+val lastOutput = terminalState.extractLastCommandOutput()
+
+// Use TerminalRenderer built-in Ctrl+Shift+Up / Ctrl+Shift+Down navigation and toolbar actions
+TerminalRenderer(
+    terminalState = terminalState,
+    onCopyLastCommandOutput = { text -> /* copy to clipboard */ },
+    onPromptActionsAvailable = { actions: TerminalPromptActions ->
+        // Invoke from toolbar buttons or command palette:
+        // actions.jumpToPreviousPrompt()
+        // actions.jumpToNextPrompt()
+        // actions.copyLastCommandOutput()
+    },
+    onInput = { /* send to PTY */ },
+    onArrowKey = { _, _ -> },
+    onLog = {},
+)
 ```

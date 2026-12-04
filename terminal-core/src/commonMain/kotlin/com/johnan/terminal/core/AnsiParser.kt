@@ -420,6 +420,8 @@ class AnsiParser(
                 screenBuffer.setGraphemeClusteringEnabled(terminalEmulator.config.graphemeClusteringDefault)
                 screenBuffer.resetKittyKeyboardFlags()
                 terminalEmulator.resetAllDynamicColors()
+                terminalEmulator.updateProgress(null)
+                terminalEmulator.themeReportingEnabled = false
                 state = State.NORMAL
             }
             '=' -> {
@@ -597,13 +599,21 @@ class AnsiParser(
             }
             'n' -> {
                 val param = parseParam(0, 0)
-                log("DSR") { "param=$param" }
-                when (param) {
-                    5 -> terminalEmulator.sendResponse("\u001B[0n")
-                    6 -> {
-                        val row = screenBuffer.cursorRow + 1
-                        val col = screenBuffer.cursorCol + 1
-                        terminalEmulator.sendResponse("\u001B[$row;${col}R")
+                val isPrivate = paramBuffer.isNotEmpty() && paramBuffer[0] == '?'
+                log("DSR") { "isPrivate=$isPrivate, param=$param" }
+                if (isPrivate) {
+                    if (param == 996) {
+                        val mode = if (terminalEmulator.isDarkTheme) 1 else 2
+                        terminalEmulator.sendResponse("\u001B[?997;${mode}n")
+                    }
+                } else {
+                    when (param) {
+                        5 -> terminalEmulator.sendResponse("\u001B[0n")
+                        6 -> {
+                            val row = screenBuffer.cursorRow + 1
+                            val col = screenBuffer.cursorCol + 1
+                            terminalEmulator.sendResponse("\u001B[$row;${col}R")
+                        }
                     }
                 }
                 state = State.NORMAL
@@ -787,6 +797,8 @@ class AnsiParser(
                     terminalEmulator.cursorBlinking = terminalEmulator.config.cursorBlinkingDefault
                     terminalEmulator.cursorBlinkingOverride = null
                     screenBuffer.setGraphemeClusteringEnabled(terminalEmulator.config.graphemeClusteringDefault)
+                    terminalEmulator.updateProgress(null)
+                    terminalEmulator.themeReportingEnabled = false
                 } else if (paramBuffer.startsWith("?") && paramBuffer.endsWith("$")) {
                     val mode = parseParam(0, 0)
                     log("DECRQM") { "mode=$mode" }
@@ -806,6 +818,7 @@ class AnsiParser(
                         2004 -> if (terminalEmulator.bracketedPasteModeEnabled) 1 else 2
                         2026 -> if (terminalEmulator.synchronizedOutputEnabled) 1 else 2
                         2027 -> if (screenBuffer.graphemeClusteringEnabled) 1 else 2
+                        2031 -> if (terminalEmulator.themeReportingEnabled) 1 else 2
                         else -> 0
                     }
                     terminalEmulator.sendResponse("\u001B[?$mode;${status}\$y")
@@ -948,7 +961,36 @@ class AnsiParser(
                 }
 
                 "9" -> {
-                    if (value.startsWith("9;")) {
+                    if (value == "4" || value.startsWith("4;")) {
+                        val payload = if (value.length > 2) value.substring(2) else ""
+                        val parts = payload.split(';')
+                        val stateCode = parts.getOrNull(0)?.trim()?.toIntOrNull()
+                        val rawProgress =
+                            parts.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }?.toIntOrNull()?.coerceIn(0, 100)
+                        when (stateCode) {
+                            null, 0 -> terminalEmulator.updateProgress(null)
+                            1 -> terminalEmulator.updateProgress(
+                                TerminalProgress(TerminalProgressState.NORMAL, rawProgress ?: 0),
+                            )
+                            2 -> terminalEmulator.updateProgress(
+                                TerminalProgress(
+                                    TerminalProgressState.ERROR,
+                                    rawProgress ?: terminalEmulator.progress.value?.progress,
+                                ),
+                            )
+                            3 -> terminalEmulator.updateProgress(
+                                TerminalProgress(TerminalProgressState.INDETERMINATE, null),
+                            )
+                            4 -> terminalEmulator.updateProgress(
+                                TerminalProgress(
+                                    TerminalProgressState.PAUSED,
+                                    rawProgress ?: terminalEmulator.progress.value?.progress,
+                                ),
+                            )
+                            else -> Unit
+                        }
+                        log("OSC 9;4") { "Progress: $payload" }
+                    } else if (value.startsWith("9;")) {
                         val rawPath = value.substring(2).trim().removeSurrounding("\"")
                         if (rawPath.isNotEmpty()) {
                             terminalEmulator.updateWorkingDirectory(rawPath)
@@ -1766,6 +1808,10 @@ class AnsiParser(
                         log("GraphemeClustering", "Enabled (2027)")
                         screenBuffer.setGraphemeClusteringEnabled(true)
                     }
+                    2031 -> {
+                        log("ThemeReporting", "Enabled (2031)")
+                        terminalEmulator.themeReportingEnabled = true
+                    }
                     else -> log("UNKNOWN_DEC_SET") { "mode=$mode" }
                 }
             }
@@ -1841,6 +1887,10 @@ class AnsiParser(
                     2027 -> {
                         log("GraphemeClustering", "Disabled (2027)")
                         screenBuffer.setGraphemeClusteringEnabled(false)
+                    }
+                    2031 -> {
+                        log("ThemeReporting", "Disabled (2031)")
+                        terminalEmulator.themeReportingEnabled = false
                     }
                     else -> log("UNKNOWN_DEC_RESET") { "mode=$mode" }
                 }

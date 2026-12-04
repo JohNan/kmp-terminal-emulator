@@ -9,3 +9,25 @@ data class TerminalMatch(
     val endRow: Int,
     val endCol: Int,
 )
+
+/**
+ * Options controlling find-in-terminal search matching behavior.
+ */
+data class SearchOptions(
+    val ignoreCase: Boolean = true,
+    val useRegex: Boolean = false,
+    val wholeWord: Boolean = false,
+)
+
+/**
+ * Validates a regex search pattern, returning `null` if valid or an error message if compilation fails.
+ */
+fun validateSearchRegex(pattern: String): String? {
+    if (pattern.isEmpty()) return null
+    return try {
+        Regex(pattern)
+        null
+    } catch (e: Exception) {
+        e.message ?: "Invalid regular expression"
+    }
+}

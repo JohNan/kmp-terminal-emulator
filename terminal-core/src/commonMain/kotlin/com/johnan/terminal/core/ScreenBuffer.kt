@@ -1824,130 +1824,159 @@ class ScreenBuffer(
     fun search(
         query: String,
         ignoreCase: Boolean = true,
+    ): List<TerminalMatch> = search(query, SearchOptions(ignoreCase = ignoreCase))
+
+    /**
+     * Searches all visible and scrollback rows using the provided [SearchOptions],
+     * joining soft-wrapped physical rows into logical lines before matching.
+     */
+    fun search(
+        query: String,
+        options: SearchOptions,
     ): List<TerminalMatch> {
-        if (query.isEmpty()) return emptyList()
+        if (query.isEmpty() || cols <= 0) return emptyList()
 
-        val matches = mutableListOf<TerminalMatch>()
-        val scrollbackSize = scrollback.size
-        val isQueryOnlySpaces = query.all { it == ' ' }
-        val isAsciiQuery = query.all { it.code < 0x80 }
-
-        for (i in 0 until scrollbackSize) {
-            val sbRow = scrollback[i]
-            if (sbRow.isEmpty() && !isQueryOnlySpaces) continue
-            searchRow(i, sbRow, query, ignoreCase, isAsciiQuery, matches)
+        val compiledRegex = if (options.useRegex) {
+            try {
+                val regexOptions = if (options.ignoreCase) setOf(RegexOption.IGNORE_CASE) else emptySet()
+                Regex(query, regexOptions)
+            } catch (_: Exception) {
+                return emptyList()
+            }
+        } else {
+            null
         }
 
-        for (i in 0 until rows) {
-            val terminalRow = buffer[i]
-            if (terminalRow.isEmpty() && !isQueryOnlySpaces) continue
-            searchRow(scrollbackSize + i, terminalRow, query, ignoreCase, isAsciiQuery, matches)
+        val totalLines = scrollback.size + rows
+        if (totalLines <= 0) return emptyList()
+
+        fun getAbsRow(absIdx: Int): TerminalRow =
+            if (absIdx < scrollback.size) scrollback[absIdx] else buffer[absIdx - scrollback.size]
+
+        val isQueryOnlySpaces = !options.useRegex && query.all { it == ' ' }
+        val initialCapacity = maxOf(cols * 2, 16)
+        val logicalText = StringBuilder(initialCapacity)
+        var rowMap = IntArray(initialCapacity)
+        var colMap = IntArray(initialCapacity)
+        val matches = mutableListOf<TerminalMatch>()
+
+        var absRow = 0
+        while (absRow < totalLines) {
+            val startLine = absRow
+            var endLine = absRow
+            while (endLine + 1 < totalLines && getAbsRow(endLine).isWrapped) {
+                endLine++
+            }
+            absRow = endLine + 1
+
+            if (!isQueryOnlySpaces) {
+                var allEmpty = true
+                for (r in startLine..endLine) {
+                    if (!getAbsRow(r).isEmpty()) {
+                        allEmpty = false
+                        break
+                    }
+                }
+                if (allEmpty) continue
+            }
+
+            logicalText.setLength(0)
+            for (r in startLine..endLine) {
+                val rowObj = getAbsRow(r)
+                val colLimit = if (r < endLine) {
+                    if (rowObj.wrappedForWideChar && rowObj.cols >= 2 && rowObj.isCellDefault(rowObj.cols - 1)) {
+                        rowObj.cols - 1
+                    } else {
+                        rowObj.cols
+                    }
+                } else if (isQueryOnlySpaces) {
+                    rowObj.cols
+                } else {
+                    var lastUsed = -1
+                    for (c in rowObj.cols - 1 downTo 0) {
+                        if (!rowObj.isCellDefault(c)) {
+                            lastUsed = c
+                            break
+                        }
+                    }
+                    lastUsed + 1
+                }
+
+                for (c in 0 until colLimit) {
+                    if (rowObj.isWideSpacerAt(c)) continue
+                    val before = logicalText.length
+                    rowObj.appendGlyphTo(c, logicalText)
+                    val after = logicalText.length
+                    if (after > rowMap.size) {
+                        var newSize = rowMap.size * 2
+                        while (newSize < after) newSize *= 2
+                        rowMap = rowMap.copyOf(newSize)
+                        colMap = colMap.copyOf(newSize)
+                    }
+                    for (k in before until after) {
+                        rowMap[k] = r
+                        colMap[k] = c
+                    }
+                }
+            }
+
+            if (logicalText.isEmpty()) continue
+            val text = logicalText.toString()
+
+            fun emitMatch(matchStart: Int, matchEndExclusive: Int) {
+                if (matchEndExclusive <= matchStart) return
+                if (options.wholeWord && !isWholeWordBoundary(text, matchStart, matchEndExclusive)) return
+                val startRow = rowMap[matchStart]
+                val startCol = colMap[matchStart]
+                val lastCharIdx = matchEndExclusive - 1
+                val endRow = rowMap[lastCharIdx]
+                val lastCol = colMap[lastCharIdx]
+                val endCol = lastCol + getAbsRow(endRow).widthAt(lastCol).coerceAtLeast(1)
+                matches.add(
+                    TerminalMatch(
+                        startRow = startRow,
+                        startCol = startCol,
+                        endRow = endRow,
+                        endCol = endCol,
+                    ),
+                )
+            }
+
+            if (compiledRegex != null) {
+                for (m in compiledRegex.findAll(text)) {
+                    if (!m.range.isEmpty()) {
+                        emitMatch(m.range.first, m.range.last + 1)
+                    }
+                }
+            } else {
+                var searchStart = 0
+                val qLen = query.length
+                while (searchStart <= text.length - qLen) {
+                    val idx = text.indexOf(query, searchStart, ignoreCase = options.ignoreCase)
+                    if (idx < 0) break
+                    emitMatch(idx, idx + qLen)
+                    searchStart = idx + 1
+                }
+            }
         }
 
         return matches
     }
 
-    private fun searchRow(
-        rowIndex: Int,
-        row: TerminalRow,
-        query: String,
-        ignoreCase: Boolean,
-        isAsciiQuery: Boolean,
-        matches: MutableList<TerminalMatch>,
-    ) {
-        if (row.cols == 0) return
+    private fun isWordChar(ch: Char): Boolean = ch.isLetterOrDigit() || ch == '_'
 
-        if (row.extraClusters != null || !isAsciiQuery) {
-            searchRowGrapheme(rowIndex, row, query, ignoreCase, matches)
-            return
+    private fun isWholeWordBoundary(
+        text: String,
+        start: Int,
+        endExclusive: Int,
+    ): Boolean {
+        if (start > 0 && isWordChar(text[start]) && isWordChar(text[start - 1])) {
+            return false
         }
-
-        val queryLen = query.length
-        var searchStart = 0
-
-        while (true) {
-            val foundAt = row.indexOfQuery(query, searchStart, ignoreCase)
-            if (foundAt < 0) break
-
-            matches.add(
-                TerminalMatch(
-                    startRow = rowIndex,
-                    startCol = foundAt,
-                    endRow = rowIndex,
-                    endCol = foundAt + queryLen,
-                ),
-            )
-            searchStart = foundAt + 1
+        if (endExclusive < text.length && isWordChar(text[endExclusive - 1]) && isWordChar(text[endExclusive])) {
+            return false
         }
-    }
-
-    private fun searchRowGrapheme(
-        rowIndex: Int,
-        row: TerminalRow,
-        query: String,
-        ignoreCase: Boolean,
-        matches: MutableList<TerminalMatch>,
-    ) {
-        val rowText = StringBuilder(row.cols * 2)
-        var colMap = IntArray(row.cols * 2)
-        for (c in 0 until row.cols) {
-            if (row.isWideSpacerAt(c)) continue
-            val before = rowText.length
-            row.appendGlyphTo(c, rowText)
-            val after = rowText.length
-            if (after > colMap.size) {
-                var newSize = colMap.size * 2
-                while (newSize < after) newSize *= 2
-                colMap = colMap.copyOf(newSize)
-            }
-            for (k in before until after) {
-                colMap[k] = c
-            }
-        }
-
-        val text = rowText.toString()
-        val queryLen = query.length
-        if (queryLen > text.length) return
-
-        var searchStart = 0
-        while (searchStart <= text.length - queryLen) {
-            val foundIdx = text.indexOf(query, searchStart, ignoreCase)
-            if (foundIdx < 0) break
-            val startCol = colMap[foundIdx]
-            val lastCol = colMap[foundIdx + queryLen - 1]
-            val endCol = lastCol + row.widthAt(lastCol).coerceAtLeast(1)
-            matches.add(
-                TerminalMatch(
-                    startRow = rowIndex,
-                    startCol = startCol,
-                    endRow = rowIndex,
-                    endCol = endCol,
-                ),
-            )
-            searchStart = foundIdx + 1
-        }
-    }
-
-    private fun TerminalRow.indexOfQuery(query: String, startIndex: Int, ignoreCase: Boolean): Int {
-        val maxStart = cols - query.length
-        if (startIndex > maxStart) return -1
-
-        val firstChar = query[0]
-        val queryLen = query.length
-
-        for (i in startIndex..maxStart) {
-            if (charMatches(i, firstChar, ignoreCase)) {
-                var match = true
-                for (j in 1 until queryLen) {
-                    if (!charMatches(i + j, query[j], ignoreCase)) {
-                        match = false
-                        break
-                    }
-                }
-                if (match) return i
-            }
-        }
-        return -1
+        return true
     }
 
     /**
