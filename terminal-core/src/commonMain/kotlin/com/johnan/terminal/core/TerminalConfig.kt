@@ -25,6 +25,7 @@ data class TerminalConfig(
     val bellBehavior: BellBehavior = BellBehavior.VISUAL,
     val kittyGraphicsEnabled: Boolean = true,
     val maxImageMemoryBytes: Int = 32 * 1024 * 1024,
+    val graphemeClusteringDefault: Boolean = true,
 ) {
     init {
         require(initialRows > 0) { "initialRows must be positive: $initialRows" }
@@ -55,6 +56,7 @@ class TerminalConfigBuilder {
     var bellBehavior: BellBehavior = BellBehavior.VISUAL
     var kittyGraphicsEnabled: Boolean = true
     var maxImageMemoryBytes: Int = 32 * 1024 * 1024
+    var graphemeClusteringDefault: Boolean = true
 
     fun build(): TerminalConfig =
         TerminalConfig(
@@ -70,6 +72,7 @@ class TerminalConfigBuilder {
             bellBehavior = bellBehavior,
             kittyGraphicsEnabled = kittyGraphicsEnabled,
             maxImageMemoryBytes = maxImageMemoryBytes,
+            graphemeClusteringDefault = graphemeClusteringDefault,
         )
 }
 

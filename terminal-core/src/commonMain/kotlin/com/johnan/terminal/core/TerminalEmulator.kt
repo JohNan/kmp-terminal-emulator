@@ -60,6 +60,7 @@ class TerminalEmulator(
             maxImageMemoryBytes = config.maxImageMemoryBytes,
             autoWrapDefault = config.autoWrapDefault,
             tabStopInterval = config.tabStopInterval,
+            graphemeClusteringDefault = config.graphemeClusteringDefault,
         )
 
     var applicationCursorKeysEnabled = false
@@ -110,6 +111,9 @@ class TerminalEmulator(
 
     val kittyKeyboardFlags: Int
         get() = screenBuffer.kittyKeyboardFlags
+
+    val graphemeClusteringEnabled: Boolean
+        get() = screenBuffer.graphemeClusteringEnabled
 
     var cursorBlinking = config.cursorBlinkingDefault
         internal set
@@ -565,6 +569,7 @@ class TerminalEmulator(
             cursorBlinkingOverride = cursorBlinkingOverride,
             cursorShapeOverridden = cursorShapeOverridden,
             dynamicPaletteOverrides = buildDynamicPaletteOverridesSnapshot(),
+            graphemeClusteringEnabled = screenBuffer.graphemeClusteringEnabled,
         )
     }
 
@@ -645,6 +650,7 @@ class TerminalEmulator(
         cursorShapeOverridden = false
         cursorBlinking = config.cursorBlinkingDefault
         cursorBlinkingOverride = null
+        screenBuffer.setGraphemeClusteringEnabled(config.graphemeClusteringDefault)
         screenBuffer.resetKittyKeyboardFlags()
         resetAllDynamicColors()
         updateScreenState()
@@ -872,6 +878,7 @@ data class TerminalScreenState(
     val cursorBlinkingOverride: Boolean? = null,
     val cursorShapeOverridden: Boolean = false,
     val dynamicPaletteOverrides: Map<Int, Int> = emptyMap(),
+    val graphemeClusteringEnabled: Boolean = true,
 ) {
     companion object {
         fun from(
@@ -894,6 +901,7 @@ data class TerminalScreenState(
             cursorBlinkingOverride: Boolean? = null,
             cursorShapeOverridden: Boolean = false,
             dynamicPaletteOverrides: Map<Int, Int> = emptyMap(),
+            graphemeClusteringEnabled: Boolean = buffer.graphemeClusteringEnabled,
         ): TerminalScreenState {
             var contentHeight = 0
             for (i in 0 until buffer.rows) {
@@ -931,6 +939,7 @@ data class TerminalScreenState(
                 cursorBlinkingOverride = cursorBlinkingOverride,
                 cursorShapeOverridden = cursorShapeOverridden,
                 dynamicPaletteOverrides = dynamicPaletteOverrides,
+                graphemeClusteringEnabled = graphemeClusteringEnabled,
             )
         }
     }

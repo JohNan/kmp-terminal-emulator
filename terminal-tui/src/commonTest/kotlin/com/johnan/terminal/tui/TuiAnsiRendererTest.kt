@@ -1,8 +1,11 @@
 package com.johnan.terminal.tui
 
 import com.johnan.terminal.core.CursorShape
+import com.johnan.terminal.core.TerminalConfig
+import com.johnan.terminal.core.TerminalEmulator
 import com.johnan.terminal.core.UnderlineStyle
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -209,5 +212,63 @@ class TuiAnsiRendererTest {
         assertTrue(output.contains("\u001b[0;3;38;2;0;255;0;48;2;0;0;0mD"))
         assertTrue(output.contains("\u001b[0;4;38;2;255;255;255;48;2;0;0;0;58;2;17;34;51mE"))
         assertTrue(output.contains("\u001b[0;4;38;2;255;255;255;48;2;0;0;0mF"))
+    }
+
+    @Test
+    fun testGraphemeClusterRendering() {
+        val renderer = TuiAnsiRenderer()
+        val surface = TuiSurface(rows = 2, cols = 8)
+        val zwjEmoji = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
+        val flagEmoji = "\uD83C\uDDF8\uD83C\uDDEA"
+        surface.drawText(0, 0, "e\u0301 $zwjEmoji", 0xFFFFFF, 0x000000)
+        surface.drawText(1, 0, flagEmoji, 0xFFFFFF, 0x000000)
+
+        val output = renderer.render(surface)
+        assertTrue(output.contains("e\u0301"))
+        assertTrue(output.contains(zwjEmoji))
+        assertTrue(output.contains(flagEmoji))
+    }
+
+    @Test
+    fun testDifferentialRenderingExtraClusterChange() {
+        val renderer = TuiAnsiRenderer()
+        val surface = TuiSurface(rows = 1, cols = 4)
+        surface.setCell(0, 0, 'e', 0xFFFFFF, 0x000000)
+        renderer.render(surface)
+
+        // Only extraCluster changes ('e' -> 'e\u0301')
+        surface.setCell(0, 0, 'e', 0xFFFFFF, 0x000000, extraCluster = "\u0301")
+        val diff = renderer.render(surface)
+        assertFalse(diff.contains("\u001b[2J"))
+        assertTrue(diff.contains("\u001b[1;1H"))
+        assertTrue(diff.contains("e\u0301"))
+
+        val noChange = renderer.render(surface)
+        assertFalse(noChange.contains("e\u0301"))
+        assertFalse(noChange.contains("\u0301"))
+    }
+
+    @Test
+    fun testRoundTripWithTerminalEmulatorPreservesClusters() {
+        val surface = TuiSurface(rows = 2, cols = 12)
+        val zwjEmoji = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
+        val flagEmoji = "\uD83C\uDDF8\uD83C\uDDEA"
+        val warningEmoji = "\u26A0\uFE0F"
+        surface.drawText(0, 0, "cafe\u0301 $flagEmoji", 0xFFFFFF, 0x000000)
+        surface.drawText(1, 0, "$zwjEmoji $warningEmoji!", 0xFFFFFF, 0x000000)
+
+        val ansi = TuiAnsiRenderer().render(surface)
+        val emulator = TerminalEmulator(TerminalConfig(initialRows = 2, initialCols = 12))
+        emulator.processOutputSync(ansi)
+
+        val state = emulator.screenState.value
+        assertEquals("e\u0301", state.rows[0][3].glyphString())
+        assertEquals(flagEmoji, state.rows[0][5].glyphString())
+        assertTrue(state.rows[0][6].isWideSpacer)
+        assertEquals(zwjEmoji, state.rows[1][0].glyphString())
+        assertTrue(state.rows[1][1].isWideSpacer)
+        assertEquals(warningEmoji, state.rows[1][3].glyphString())
+        assertTrue(state.rows[1][4].isWideSpacer)
+        assertEquals("!", state.rows[1][5].glyphString())
     }
 }

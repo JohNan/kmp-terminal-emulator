@@ -57,6 +57,7 @@ class TuiSurface(
     private val styleArray = IntArray(totalCells)
     private val underlineRgbArray = IntArray(totalCells) { -1 }
     private val hyperlinkArray = arrayOfNulls<String>(totalCells)
+    private val extraClusterArray = arrayOfNulls<String>(totalCells)
 
     var cursorRow: Int = 0
     var cursorCol: Int = 0
@@ -78,6 +79,7 @@ class TuiSurface(
         styleArray.fill(TuiCellStyle.NONE)
         underlineRgbArray.fill(-1)
         hyperlinkArray.fill(null)
+        extraClusterArray.fill(null)
     }
 
     /**
@@ -93,6 +95,7 @@ class TuiSurface(
         codepoint: Int = char.code,
         underlineRgb: Int = -1,
         hyperlinkUrl: String? = null,
+        extraCluster: String? = null,
     ) {
         if (row in 0 until rows && col in 0 until cols) {
             val index = row * cols + col
@@ -103,6 +106,7 @@ class TuiSurface(
             styleArray[index] = style
             underlineRgbArray[index] = underlineRgb
             hyperlinkArray[index] = hyperlinkUrl
+            extraClusterArray[index] = extraCluster
         }
     }
 
@@ -126,6 +130,26 @@ class TuiSurface(
 
     fun getHyperlink(row: Int, col: Int): String? =
         if (row in 0 until rows && col in 0 until cols) hyperlinkArray[row * cols + col] else null
+
+    fun getExtraCluster(row: Int, col: Int): String? =
+        if (row in 0 until rows && col in 0 until cols) extraClusterArray[row * cols + col] else null
+
+    fun getGlyphString(row: Int, col: Int): String {
+        if (row !in 0 until rows || col !in 0 until cols) return ""
+        val index = row * cols + col
+        val cp = codepoints[index]
+        if (cp == 0) return ""
+        val extra = extraClusterArray[index]
+        if (cp <= 0xFFFF && extra == null) {
+            return cp.toChar().toString()
+        }
+        val sb = StringBuilder(if (extra != null) 2 + extra.length else 2)
+        UnicodeWidth.appendCodepoint(sb, cp)
+        if (extra != null) {
+            sb.append(extra)
+        }
+        return sb.toString()
+    }
 
     /**
      * Fills a rectangular region of the surface.
@@ -151,8 +175,9 @@ class TuiSurface(
 
     /**
      * Draws a line of text at [row] and [col] clipped by [maxWidth] and surface boundaries.
-     * Decodes UTF-16 surrogate pairs and advances by [UnicodeWidth.wcwidth], emitting wide spacer cells
-     * (`codepoint = 0`) for double-width glyphs and skipping zero-width codepoints.
+     * Iterates UAX #29 grapheme clusters via [UnicodeWidth.forEachGraphemeCluster], storing
+     * combining/ZWJ/modifier tails in `extraCluster`, emitting wide spacer cells (`codepoint = 0`)
+     * for double-width clusters, and clipping cleanly on display column boundaries.
      */
     fun drawText(
         row: Int,
@@ -164,31 +189,20 @@ class TuiSurface(
         maxWidth: Int = cols - col,
     ) {
         if (row !in 0 until rows || col >= cols || maxWidth <= 0) return
-        var i = 0
         var curCol = col
         var usedCols = 0
-        while (i < text.length) {
-            val ch = text[i]
-            val cp: Int
-            if (ch.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate()) {
-                cp = 0x10000 + ((ch.code - 0xD800) shl 10) + (text[i + 1].code - 0xDC00)
-                i += 2
-            } else {
-                cp = ch.code
-                i += 1
+        UnicodeWidth.forEachGraphemeCluster(text) { cp, extra, w ->
+            if (usedCols + w > maxWidth || curCol + w > cols) {
+                return@forEachGraphemeCluster false
             }
-
-            val w = UnicodeWidth.wcwidth(cp)
-            if (w <= 0) continue
-            if (usedCols + w > maxWidth || curCol + w > cols) break
-
             val cellChar = if (cp <= 0xFFFF) cp.toChar() else ' '
-            setCell(row, curCol, cellChar, fgRgb, bgRgb, style, codepoint = cp)
+            setCell(row, curCol, cellChar, fgRgb, bgRgb, style, codepoint = cp, extraCluster = extra)
             if (w == 2) {
                 setCell(row, curCol + 1, ' ', fgRgb, bgRgb, style, codepoint = 0)
             }
             curCol += w
             usedCols += w
+            true
         }
     }
 
@@ -232,12 +246,7 @@ class TuiSurface(
         if (!title.isNullOrEmpty() && width > 4) {
             val titleText = " $title "
             val maxTitleWidth = width - 4
-            val displayTitle = if (titleText.length > maxTitleWidth) {
-                titleText.take(maxTitleWidth)
-            } else {
-                titleText
-            }
-            drawText(row, col + 2, displayTitle, titleFgRgb, bgRgb)
+            drawText(row, col + 2, titleText, titleFgRgb, bgRgb, maxWidth = maxTitleWidth)
         }
     }
 
@@ -315,6 +324,7 @@ class TuiSurface(
                     cp,
                     underlineRgb = ulRgb,
                     hyperlinkUrl = cell.hyperlinkUrl,
+                    extraCluster = if (cell.isWideSpacer) null else cell.extraCluster,
                 )
             }
         }
@@ -363,11 +373,35 @@ class TuiSurface(
     }
 
     /**
-     * Extracts row text as a String.
+     * Extracts row text as a String, reconstructing supplementary codepoints and
+     * multi-codepoint grapheme clusters while omitting wide-character spacer cells.
      */
     fun extractRowText(row: Int): String {
         if (row !in 0 until rows) return ""
-        return chars.concatToString(row * cols, row * cols + cols)
+        val start = row * cols
+        val end = start + cols
+        var hasSpecial = false
+        for (idx in start until end) {
+            val cp = codepoints[idx]
+            if (extraClusterArray[idx] != null || cp > 0xFFFF || cp == 0) {
+                hasSpecial = true
+                break
+            }
+        }
+        if (!hasSpecial) {
+            return chars.concatToString(start, end)
+        }
+        val sb = StringBuilder(cols)
+        for (idx in start until end) {
+            val cp = codepoints[idx]
+            if (cp == 0) continue
+            UnicodeWidth.appendCodepoint(sb, cp)
+            val extra = extraClusterArray[idx]
+            if (extra != null) {
+                sb.append(extra)
+            }
+        }
+        return sb.toString()
     }
 
     /**
@@ -382,6 +416,7 @@ class TuiSurface(
         other.styleArray.copyInto(styleArray, 0, 0, count)
         other.underlineRgbArray.copyInto(underlineRgbArray, 0, 0, count)
         other.hyperlinkArray.copyInto(hyperlinkArray, 0, 0, count)
+        other.extraClusterArray.copyInto(extraClusterArray, 0, 0, count)
         cursorRow = other.cursorRow
         cursorCol = other.cursorCol
         cursorVisible = other.cursorVisible

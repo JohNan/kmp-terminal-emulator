@@ -144,8 +144,8 @@ A secure, high-performance Android SSH & SFTP client with hardware-backed encryp
 
 - **Decoupled Tiered Architecture**: 
   - `:terminal-core`: Pure Kotlin multiplatform terminal state machine, screen buffer, ANSI/VT100 parser, `TerminalPalette`, and text selection models (`TerminalSelection`, `TerminalSelectionLogic`, `PointerMouseEvent`, `MouseButton`). Zero UI dependencies. Compiles to native C-ABI shared (`libterminal_core.so` / `libterminal_core.dylib`) and static (`libterminal_core.a`) libraries on Linux and macOS.
-  - `:terminal-ui`: Hardware-accelerated Compose Multiplatform canvas renderer, desktop mouse & touch gesture recognizers, platform-native input capture with mouse soft-keyboard suppression, selection overlays, toolbar key bars, automatic DECSCUSR dynamic cursor shape mapping, OSC 10/11/12 live color overrides, OSC 133 prompt mark gutter indicators, and Kitty Progressive Keyboard + xterm hardware modifier input dispatch.
-  - `:terminal-tui`: Low-allocation differential ANSI terminal UI renderer, 24-bit TrueColor, offscreen grid surface (`TuiSurface`), extended underline styles (`UnderlineStyle` / SGR `4:x`), 24-bit underline RGB (SGR `58;2;r;g;b`), overline (SGR `53`), OSC 8 explicit hyperlinks, and raw VT100 / SGR input parser (`TuiInputParser`).
+  - `:terminal-ui`: Hardware-accelerated Compose Multiplatform canvas renderer, desktop mouse & touch gesture recognizers, platform-native input capture with mouse soft-keyboard suppression, selection overlays, toolbar key bars, automatic DECSCUSR dynamic cursor shape mapping, OSC 10/11/12 live color overrides, OSC 133 prompt mark gutter indicators, cluster-aware `TerminalGlyphCache` LRU, and Kitty Progressive Keyboard + xterm hardware modifier input dispatch.
+  - `:terminal-tui`: Low-allocation differential ANSI terminal UI renderer, 24-bit TrueColor, offscreen grid surface (`TuiSurface`) with full UAX #29 grapheme cluster tracking (`extraCluster`, `getGlyphString`), extended underline styles (`UnderlineStyle` / SGR `4:x`), 24-bit underline RGB (SGR `58;2;r;g;b`), overline (SGR `53`), OSC 8 explicit hyperlinks, and raw VT100 / SGR input parser (`TuiInputParser`).
 - **Native C-ABI & Zero-Allocation FFI Interop**:
   - Direct C-ABI dynamic and static library exports from `:terminal-core` for non-JVM / non-Compose runtimes.
   - Additive synchronous execution APIs (`processOutputSync`, `resizeSync`, `clearSync`, `resetSync`, `searchSync`).
@@ -170,6 +170,7 @@ A secure, high-performance Android SSH & SFTP client with hardware-backed encryp
   - Plain-text extraction with ANSI sequence stripping and scrollback boundary support.
 - **ANSI & Modern Terminal Standards**:
   - 16 standard/bright ANSI colors, 256 indexed colors, 24-bit TrueColor RGB, plus full SGR text attribute rendering (`bold`, `dim`, `italic`, `underline`, `blink`, `reverse`, `strikethrough`, `overline`, `conceal`).
+  - **Unicode Grapheme Cluster Support & DEC Mode 2027 (`\e[?2027h` / `\e[?2027l`)**: Full UAX #29 grapheme cluster segmentation and display width calculation via `UnicodeWidth` (`forEachGraphemeCluster`, `clusterWidth`) supporting combining marks, ZWJ emoji sequences, Fitzpatrick skin-tone modifiers, VS15/VS16 width demotion/promotion, regional-indicator flags, and emoji tag sequences. Configurable via `TerminalConfig.graphemeClusteringDefault`, toggleable at runtime with DEC Mode 2027 (and queryable via DECRQM `\e[?2027$p`), stored per-cell in `TerminalCell.extraCluster` (`glyphString()`), cached in `TerminalGlyphCache` cluster LRU, and rendered atomically by `TuiSurface` and `TuiAnsiRenderer`.
   - Cursor movement (`CUU`/`CUD`/`CUF`/`CUB`/`CNL`/`CPL`/`HPA`/`HPR`/`VPR`/`VPB`), programmable tab stops (`HTS`/`TBC`/`CHT`/`CBT` honoring `TerminalConfig.tabStopInterval`), scrolling regions (DECSTBM), alternate screen buffer (`altBuffer` for vim/htop/less without leaking into primary scrollback), and `CSI 3 J` scrollback clearing (`ScreenBuffer.clearScrollback()`).
   - Extended Underline Styles & Colors (SGR 4:x / 21 / 58:2): ITU-T T.416 sub-parameter styled underlines (`4:0` none, `4:1` single, `4:2`/`21` double, `4:3` curly, `4:4` dotted, `4:5` dashed) with 24-bit TrueColor underline coloring (`58:2::r:g:b` / `58:5:c` and reset `59`).
   - Dynamic Cursor Shapes & Blinking (DECSCUSR `\e[ q`): Dynamic cursor shape switching (`CursorShape.BLOCK`, `CursorShape.UNDERLINE`, `CursorShape.BEAM`), configurable blink animation (`TerminalCursorConfig.blink`, `blinkRateMs`, `lockStyle`), and hollow block cursor rendering when unfocused.
@@ -669,6 +670,44 @@ val ctrlShiftRight = encodeModifiedArrowKey(ArrowDirection.RIGHT, isShift = true
 // -> "\u001B[1;6C"
 val ctrlHome = encodeModifiedSpecialKey(baseEscapeCode = "H", isTildeSequence = false, modifierParam = 5)
 // -> "\u001B[1;5H"
+```
+
+### 11. Unicode Grapheme Clusters & DEC Mode 2027
+
+Configure default grapheme clustering in `TerminalConfig`, toggle at runtime via DEC Mode 2027, measure clusters with `UnicodeWidth`, and render multi-codepoint glyphs seamlessly in both `:terminal-core` and `:terminal-tui`:
+
+```kotlin
+import com.johnan.terminal.core.TerminalEmulator
+import com.johnan.terminal.core.UnicodeWidth
+import com.johnan.terminal.core.terminalConfig
+import com.johnan.terminal.tui.TuiAnsiRenderer
+import com.johnan.terminal.tui.TuiSurface
+
+val emulator = TerminalEmulator(
+    config = terminalConfig {
+        initialRows = 24
+        initialCols = 80
+        graphemeClusteringDefault = true
+    },
+)
+
+// Combining accents, ZWJ emoji, skin-tone modifiers, VS15/VS16, regional flags, and tag sequences
+emulator.processOutputSync("cafe\u0301 \uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66 \uD83C\uDDF8\uD83C\uDDEA")
+val state = emulator.screenState.value
+val accentedCell = state.rows[0][3] // extraCluster = "\u0301", glyphString() = "e\u0301"
+
+// Runtime toggling via DEC Mode 2027 (queryable via DECRQM \u001B[?2027$p)
+emulator.processOutputSync("\u001B[?2027l") // Disable grapheme clustering
+val clusteringActive = emulator.graphemeClusteringEnabled // false
+
+// Measure cluster column width directly
+val cols = UnicodeWidth.clusterWidth("\uD83D\uDC4D\uD83C\uDFFD") // 2
+
+// Render & extract grapheme clusters in TuiSurface / TuiAnsiRenderer
+val surface = TuiSurface(rows = 2, cols = 16)
+surface.drawText(0, 0, "cafe\u0301 \u26A0\uFE0F", fgRgb = 0xFFFFFF, bgRgb = 0x000000)
+val glyph = surface.getGlyphString(0, 3) // "e\u0301"
+val ansiFrame = TuiAnsiRenderer().render(surface)
 ```
 
 ---
