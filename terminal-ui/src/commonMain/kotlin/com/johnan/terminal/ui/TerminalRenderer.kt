@@ -111,10 +111,12 @@ fun TerminalRenderer(
                 ?: effectiveColorScheme.foreground,
         )
 
-    val measurementString = "0".repeat(80)
-    val cellMeasure = textMeasurer.measure(measurementString, baseTextStyle)
-    val cellWidth = cellMeasure.size.width.toFloat() / 80f
-    val cellHeight = cellMeasure.size.height.toFloat() * config.typography.lineHeightMultiplier.coerceAtLeast(0.5f)
+    val (cellWidth, cellHeight) = remember(baseTextStyle, density, config.typography.lineHeightMultiplier) {
+        val cellMeasure = textMeasurer.measure("0".repeat(80), baseTextStyle)
+        val width = cellMeasure.size.width.toFloat() / 80f
+        val height = cellMeasure.size.height.toFloat() * config.typography.lineHeightMultiplier.coerceAtLeast(0.5f)
+        width to height
+    }
 
     LaunchedEffect(cellWidth, cellHeight) {
         onCellMeasured(cellWidth, cellHeight)
