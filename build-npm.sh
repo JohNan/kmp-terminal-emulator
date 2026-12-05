@@ -14,7 +14,7 @@ cp -r demo-web/build/dist/wasmJs/productionExecutable/* npm-package/
 # Resolve package version from latest git tag (strip leading 'v' and pre-release suffix)
 LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
 if [ -z "$LATEST_TAG" ] || [ "$LATEST_TAG" = "null" ]; then
-  VERSION_NAME="1.2.0"
+  VERSION_NAME="1.2.1"
 else
   VERSION_NAME="${LATEST_TAG#v}"
   VERSION_NAME="${VERSION_NAME%%-*}"

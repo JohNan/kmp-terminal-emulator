@@ -1,6 +1,6 @@
 {
   "name": "@JohNan/kmp-terminal",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Kotlin Multiplatform Terminal Emulator compiled to WebAssembly",
   "main": "demo-web.js",
   "types": "index.d.ts",
