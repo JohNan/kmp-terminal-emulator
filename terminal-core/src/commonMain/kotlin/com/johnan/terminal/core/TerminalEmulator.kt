@@ -826,6 +826,7 @@ class TerminalEmulator(
                 screenBuffer.getTerminalRow(lineIdx - sbSize)
             }
             val wrappedBit = if (termRow.isWrapped) ATTR_ROW_WRAPPED else 0
+            val extraClusters = termRow.extraClusters
             val rowCols = termRow.cols
             val codepoints = termRow.codepoints
             val fgRawArr = termRow.fgRaw
@@ -838,6 +839,12 @@ class TerminalEmulator(
                 val rawFg = if (inBounds) fgRawArr[c] else TerminalColor.RAW_COLOR_DEFAULT
                 val rawBg = if (inBounds) bgRawArr[c] else TerminalColor.RAW_COLOR_DEFAULT
                 val cellAttrs = if (inBounds) rowAttrs[c] else 0
+                val clusterBit =
+                    if (inBounds && extraClusters != null && extraClusters.containsKey(c)) {
+                        ATTR_HAS_EXTRA_CLUSTER
+                    } else {
+                        0
+                    }
                 val isReverse = (cellAttrs and ATTR_REVERSE) != 0
                 val fgRgb = if (palette == null) {
                     rawFg
@@ -861,7 +868,7 @@ class TerminalEmulator(
                         isBackground = !isReverse,
                     )
                 }
-                writeCell(outOffset, codepoint, fgRgb, bgRgb, cellAttrs or wrappedBit)
+                writeCell(outOffset, codepoint, fgRgb, bgRgb, cellAttrs or wrappedBit or clusterBit)
                 outOffset += PACKED_CELL_INTS
                 cellsWritten++
             }
@@ -918,6 +925,7 @@ class TerminalEmulator(
         const val ATTR_WIDE_SPACER: Int = 1 shl 11
         const val ATTR_UNDERLINE_STYLE_SHIFT: Int = 12
         const val ATTR_UNDERLINE_STYLE_MASK: Int = 0x7 shl 12
+        const val ATTR_HAS_EXTRA_CLUSTER: Int = 1 shl 15
     }
 }
 

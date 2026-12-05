@@ -102,6 +102,54 @@ pub mod ffi {
             out_utf8: *mut i8,
             capacity: i32,
         ) -> i32;
+        pub fn terminal_get_progress_state(handle: *mut c_void) -> i32;
+        pub fn terminal_get_progress_value(handle: *mut c_void) -> i32;
+        pub fn terminal_is_theme_reporting_enabled(handle: *mut c_void) -> i32;
+        pub fn terminal_is_dark_theme(handle: *mut c_void) -> i32;
+        pub fn terminal_report_theme_changed(
+            handle: *mut c_void,
+            is_dark: i32,
+            out_utf8: *mut i8,
+            capacity: i32,
+        ) -> i32;
+        pub fn terminal_validate_search_regex(
+            pattern: *const i8,
+            pattern_len: i32,
+            out_error_utf8: *mut i8,
+            capacity: i32,
+        ) -> i32;
+        pub fn terminal_search(
+            handle: *mut c_void,
+            query: *const i8,
+            query_len: i32,
+            flags: i32,
+            out_matches: *mut i32,
+            max_matches: i32,
+        ) -> i32;
+        pub fn terminal_is_grapheme_clustering_enabled(handle: *mut c_void) -> i32;
+        pub fn terminal_get_cell_grapheme(
+            handle: *mut c_void,
+            row: i32,
+            col: i32,
+            scrollback_offset: i32,
+            out_utf8: *mut i8,
+            capacity: i32,
+        ) -> i32;
+        pub fn terminal_get_dynamic_foreground_rgb(handle: *mut c_void) -> i32;
+        pub fn terminal_get_dynamic_background_rgb(handle: *mut c_void) -> i32;
+        pub fn terminal_get_dynamic_cursor_rgb(handle: *mut c_void) -> i32;
+        pub fn terminal_get_dynamic_palette_rgb(handle: *mut c_void, index: i32) -> i32;
+        pub fn terminal_get_effective_palette_rgb(
+            handle: *mut c_void,
+            index: i32,
+            palette_ordinal: i32,
+        ) -> i32;
+        pub fn terminal_is_row_wrapped(handle: *mut c_void, row: i32) -> i32;
+        pub fn terminal_is_scrollback_row_wrapped(
+            handle: *mut c_void,
+            scrollback_index: i32,
+        ) -> i32;
+        pub fn terminal_is_line_wrapped(handle: *mut c_void, abs_line: i32) -> i32;
     }
 }
 
@@ -206,6 +254,7 @@ impl CellAttributes {
     pub const WIDE_SPACER: u32 = 1 << 11;
     pub const UNDERLINE_STYLE_SHIFT: u32 = 12;
     pub const UNDERLINE_STYLE_MASK: u32 = 0x7 << 12;
+    pub const HAS_EXTRA_CLUSTER: u32 = 1 << 15;
 
     #[inline]
     pub fn bold(&self) -> bool {
@@ -278,6 +327,107 @@ impl CellAttributes {
             _ => UnderlineStyle::None,
         }
     }
+
+    #[inline]
+    pub fn has_extra_cluster(&self) -> bool {
+        (self.0 & Self::HAS_EXTRA_CLUSTER) != 0
+    }
+}
+
+/// Progress indicator states defined by OSC 9;4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum ProgressState {
+    Normal = 1,
+    Error = 2,
+    Indeterminate = 3,
+    Paused = 4,
+}
+
+/// Active OSC 9;4 progress state and optional percentage (`0..=100`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalProgress {
+    pub state: ProgressState,
+    pub progress: Option<u8>,
+}
+
+/// Options controlling find-in-terminal search matching behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub ignore_case: bool,
+    pub use_regex: bool,
+    pub whole_word: bool,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            ignore_case: true,
+            use_regex: false,
+            whole_word: false,
+        }
+    }
+}
+
+/// Text match coordinate boundaries within the terminal buffer (0-indexed).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SearchMatch {
+    pub start_row: i32,
+    pub start_col: i32,
+    pub end_row: i32,
+    pub end_col: i32,
+}
+
+const _: () =
+    assert!(std::mem::size_of::<SearchMatch>() == 16 && std::mem::align_of::<SearchMatch>() == 4);
+
+/// Validates a regex search pattern using the Kotlin/Native regex engine.
+#[cfg(kmp_terminal_linked)]
+pub fn validate_search_regex(pattern: &str) -> Result<(), String> {
+    if pattern.is_empty() {
+        return Ok(());
+    }
+    let pat_len = pattern.len().min(i32::MAX as usize) as i32;
+    let mut initial_buf = [0u8; 256];
+    let len = unsafe {
+        ffi::terminal_validate_search_regex(
+            pattern.as_ptr() as *const i8,
+            pat_len,
+            initial_buf.as_mut_ptr() as *mut i8,
+            initial_buf.len() as i32,
+        )
+    };
+    if len < 0 {
+        return Ok(());
+    }
+    if len == 0 {
+        return Err(String::new());
+    }
+    let ulen = len as usize;
+    if ulen <= initial_buf.len() {
+        return Err(String::from_utf8_lossy(&initial_buf[..ulen]).into_owned());
+    }
+    let mut buf = vec![0u8; ulen];
+    let written = unsafe {
+        ffi::terminal_validate_search_regex(
+            pattern.as_ptr() as *const i8,
+            pat_len,
+            buf.as_mut_ptr() as *mut i8,
+            buf.len() as i32,
+        )
+    };
+    if written < 0 {
+        return Ok(());
+    }
+    buf.truncate(written as usize);
+    Err(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Stub regex validation when native library is not linked.
+#[cfg(not(kmp_terminal_linked))]
+pub fn validate_search_regex(_pattern: &str) -> Result<(), String> {
+    Ok(())
 }
 
 /// Packed cell format directly compatible with `terminal_read_grid` (4 x `i32` = 16 bytes).
@@ -296,6 +446,18 @@ pub struct PackedCell {
 
 const _: () =
     assert!(std::mem::size_of::<PackedCell>() == 16 && std::mem::align_of::<PackedCell>() == 4);
+
+impl Default for PackedCell {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            codepoint: ' ' as i32,
+            fg_rgb: 0,
+            bg_rgb: -1,
+            attributes: 0,
+        }
+    }
+}
 
 impl PackedCell {
     /// Returns the character glyph, or space if null/non-unicode.
@@ -678,6 +840,199 @@ impl Terminal {
         let handle = self.handle.as_ptr();
         self.read_ffi_string(|ptr, cap| unsafe { ffi::terminal_drain_response(handle, ptr, cap) })
     }
+
+    /// Returns the active OSC 9;4 progress state and optional percentage, or `None` if cleared.
+    pub fn progress(&self) -> Option<TerminalProgress> {
+        let state = match unsafe { ffi::terminal_get_progress_state(self.handle.as_ptr()) } {
+            1 => ProgressState::Normal,
+            2 => ProgressState::Error,
+            3 => ProgressState::Indeterminate,
+            4 => ProgressState::Paused,
+            _ => return None,
+        };
+        let value = unsafe { ffi::terminal_get_progress_value(self.handle.as_ptr()) };
+        let progress = if (0..=100).contains(&value) {
+            Some(value as u8)
+        } else {
+            None
+        };
+        Some(TerminalProgress { state, progress })
+    }
+
+    /// Returns whether DEC mode 2031 theme reporting is enabled.
+    pub fn theme_reporting_enabled(&self) -> bool {
+        unsafe { ffi::terminal_is_theme_reporting_enabled(self.handle.as_ptr()) != 0 }
+    }
+
+    /// Returns whether the terminal is currently in dark theme mode.
+    pub fn is_dark_theme(&self) -> bool {
+        unsafe { ffi::terminal_is_dark_theme(self.handle.as_ptr()) != 0 }
+    }
+
+    /// Updates theme polarity and returns the DSR 2031 notification sequence if theme reporting is enabled.
+    pub fn report_theme_changed(&mut self, is_dark: bool) -> Option<String> {
+        let mut buf = [0u8; 32];
+        let len = unsafe {
+            ffi::terminal_report_theme_changed(
+                self.handle.as_ptr(),
+                i32::from(is_dark),
+                buf.as_mut_ptr() as *mut i8,
+                buf.len() as i32,
+            )
+        };
+        if len < 0 {
+            return None;
+        }
+        let count = (len as usize).min(buf.len());
+        Some(String::from_utf8_lossy(&buf[..count]).into_owned())
+    }
+
+    /// Searches visible rows and scrollback using the provided [SearchOptions].
+    pub fn search(&self, query: &str, options: SearchOptions) -> Result<Vec<SearchMatch>, String> {
+        if options.use_regex {
+            validate_search_regex(query)?;
+        }
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let flags = i32::from(options.ignore_case)
+            | (i32::from(options.use_regex) << 1)
+            | (i32::from(options.whole_word) << 2);
+        let q_len = query.len().min(i32::MAX as usize) as i32;
+        let mut buf = vec![SearchMatch::default(); 64];
+        let total = unsafe {
+            ffi::terminal_search(
+                self.handle.as_ptr(),
+                query.as_ptr() as *const i8,
+                q_len,
+                flags,
+                buf.as_mut_ptr() as *mut i32,
+                buf.len() as i32,
+            )
+        };
+        if total < 0 {
+            return Err("Invalid regular expression".to_string());
+        }
+        let total_usize = total as usize;
+        if total_usize > buf.len() {
+            buf.resize(total_usize, SearchMatch::default());
+            let written = unsafe {
+                ffi::terminal_search(
+                    self.handle.as_ptr(),
+                    query.as_ptr() as *const i8,
+                    q_len,
+                    flags,
+                    buf.as_mut_ptr() as *mut i32,
+                    buf.len() as i32,
+                )
+            };
+            if written < 0 {
+                return Err("Invalid regular expression".to_string());
+            }
+            buf.truncate((written as usize).min(total_usize));
+        } else {
+            buf.truncate(total_usize);
+        }
+        Ok(buf)
+    }
+
+    /// Returns whether DEC mode 2027 grapheme clustering is enabled.
+    pub fn grapheme_clustering_enabled(&self) -> bool {
+        unsafe { ffi::terminal_is_grapheme_clustering_enabled(self.handle.as_ptr()) != 0 }
+    }
+
+    /// Extracts the full UTF-8 grapheme cluster at `(row, col)` on the active screen.
+    pub fn cell_grapheme(&self, row: i32, col: i32) -> Option<String> {
+        self.viewport_cell_grapheme(row, col, 0)
+    }
+
+    /// Extracts the full UTF-8 grapheme cluster at `(row, col)` in the scrolled viewport.
+    pub fn viewport_cell_grapheme(
+        &self,
+        row: i32,
+        col: i32,
+        scrollback_offset: usize,
+    ) -> Option<String> {
+        let handle = self.handle.as_ptr();
+        let offset = scrollback_offset.min(i32::MAX as usize) as i32;
+        self.read_ffi_string(|ptr, cap| unsafe {
+            ffi::terminal_get_cell_grapheme(handle, row, col, offset, ptr, cap)
+        })
+    }
+
+    /// Returns the OSC 10 dynamic foreground override RGB, or `None` if unset.
+    pub fn dynamic_foreground_rgb(&self) -> Option<u32> {
+        let rgb = unsafe { ffi::terminal_get_dynamic_foreground_rgb(self.handle.as_ptr()) };
+        if rgb < 0 {
+            None
+        } else {
+            Some(rgb as u32)
+        }
+    }
+
+    /// Returns the OSC 11 dynamic background override RGB, or `None` if unset.
+    pub fn dynamic_background_rgb(&self) -> Option<u32> {
+        let rgb = unsafe { ffi::terminal_get_dynamic_background_rgb(self.handle.as_ptr()) };
+        if rgb < 0 {
+            None
+        } else {
+            Some(rgb as u32)
+        }
+    }
+
+    /// Returns the OSC 12 dynamic cursor override RGB, or `None` if unset.
+    pub fn dynamic_cursor_rgb(&self) -> Option<u32> {
+        let rgb = unsafe { ffi::terminal_get_dynamic_cursor_rgb(self.handle.as_ptr()) };
+        if rgb < 0 {
+            None
+        } else {
+            Some(rgb as u32)
+        }
+    }
+
+    /// Returns the OSC 4 dynamic palette override RGB for `index`, or `None` if unset.
+    pub fn dynamic_palette_rgb(&self, index: u8) -> Option<u32> {
+        let rgb =
+            unsafe { ffi::terminal_get_dynamic_palette_rgb(self.handle.as_ptr(), index as i32) };
+        if rgb < 0 {
+            None
+        } else {
+            Some(rgb as u32)
+        }
+    }
+
+    /// Resolves the effective 24-bit RGB color for palette `index` under `palette`, applying any OSC 4 override.
+    pub fn effective_palette_rgb(&self, index: u8, palette: Palette) -> u32 {
+        let rgb = unsafe {
+            ffi::terminal_get_effective_palette_rgb(
+                self.handle.as_ptr(),
+                index as i32,
+                palette as i32,
+            )
+        };
+        if rgb < 0 {
+            0
+        } else {
+            rgb as u32
+        }
+    }
+
+    /// Returns whether the active screen row at `row` soft-wrapped into the next row.
+    pub fn is_row_wrapped(&self, row: i32) -> bool {
+        unsafe { ffi::terminal_is_row_wrapped(self.handle.as_ptr(), row) != 0 }
+    }
+
+    /// Returns whether the scrollback row at `scrollback_index` soft-wrapped into the next row.
+    pub fn is_scrollback_row_wrapped(&self, scrollback_index: i32) -> bool {
+        unsafe {
+            ffi::terminal_is_scrollback_row_wrapped(self.handle.as_ptr(), scrollback_index) != 0
+        }
+    }
+
+    /// Returns whether the absolute buffer line `abs_line` soft-wrapped into the next row.
+    pub fn is_line_wrapped(&self, abs_line: i32) -> bool {
+        unsafe { ffi::terminal_is_line_wrapped(self.handle.as_ptr(), abs_line) != 0 }
+    }
 }
 
 #[cfg(kmp_terminal_linked)]
@@ -880,6 +1235,91 @@ impl Terminal {
     /// Returns None in stub mode.
     pub fn drain_response(&mut self) -> Option<String> {
         None
+    }
+
+    /// Returns None in stub mode.
+    pub fn progress(&self) -> Option<TerminalProgress> {
+        None
+    }
+
+    /// Returns false in stub mode.
+    pub fn theme_reporting_enabled(&self) -> bool {
+        false
+    }
+
+    /// Returns true in stub mode.
+    pub fn is_dark_theme(&self) -> bool {
+        true
+    }
+
+    /// Returns None in stub mode.
+    pub fn report_theme_changed(&mut self, _is_dark: bool) -> Option<String> {
+        None
+    }
+
+    /// Returns empty results in stub mode.
+    pub fn search(&self, _query: &str, _options: SearchOptions) -> Result<Vec<SearchMatch>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Returns true in stub mode.
+    pub fn grapheme_clustering_enabled(&self) -> bool {
+        true
+    }
+
+    /// Returns None in stub mode.
+    pub fn cell_grapheme(&self, row: i32, col: i32) -> Option<String> {
+        self.viewport_cell_grapheme(row, col, 0)
+    }
+
+    /// Returns None in stub mode.
+    pub fn viewport_cell_grapheme(
+        &self,
+        _row: i32,
+        _col: i32,
+        _scrollback_offset: usize,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Returns None in stub mode.
+    pub fn dynamic_foreground_rgb(&self) -> Option<u32> {
+        None
+    }
+
+    /// Returns None in stub mode.
+    pub fn dynamic_background_rgb(&self) -> Option<u32> {
+        None
+    }
+
+    /// Returns None in stub mode.
+    pub fn dynamic_cursor_rgb(&self) -> Option<u32> {
+        None
+    }
+
+    /// Returns None in stub mode.
+    pub fn dynamic_palette_rgb(&self, _index: u8) -> Option<u32> {
+        None
+    }
+
+    /// Returns 0 in stub mode.
+    pub fn effective_palette_rgb(&self, _index: u8, _palette: Palette) -> u32 {
+        0
+    }
+
+    /// Returns false in stub mode.
+    pub fn is_row_wrapped(&self, _row: i32) -> bool {
+        false
+    }
+
+    /// Returns false in stub mode.
+    pub fn is_scrollback_row_wrapped(&self, _scrollback_index: i32) -> bool {
+        false
+    }
+
+    /// Returns false in stub mode.
+    pub fn is_line_wrapped(&self, _abs_line: i32) -> bool {
+        false
     }
 }
 
@@ -1402,5 +1842,271 @@ mod tests {
         assert_eq!(grid[0].ch(), 'C');
         assert!(grid[0].attrs().underline());
         assert_eq!(grid[0].attrs().underline_style(), UnderlineStyle::Curly);
+    }
+
+    #[test]
+    fn test_packed_cell_default_and_extra_cluster_bit() {
+        let cell = PackedCell::default();
+        assert_eq!(cell.codepoint, ' ' as i32);
+        assert_eq!(cell.fg_rgb, 0);
+        assert_eq!(cell.bg_rgb, -1);
+        assert_eq!(cell.attributes, 0);
+        assert!(!cell.attrs().has_extra_cluster());
+
+        let clustered = CellAttributes(CellAttributes::HAS_EXTRA_CLUSTER);
+        assert!(clustered.has_extra_cluster());
+
+        let search_opts = SearchOptions::default();
+        assert!(search_opts.ignore_case);
+        assert!(!search_opts.use_regex);
+        assert!(!search_opts.whole_word);
+    }
+
+    #[test]
+    fn test_progress_reporting() {
+        if !is_native_linked() {
+            return;
+        }
+        let mut term = Terminal::new(5, 20);
+        assert_eq!(term.progress(), None);
+
+        term.process_str("\x1b]9;4;1;42\x07");
+        assert_eq!(
+            term.progress(),
+            Some(TerminalProgress {
+                state: ProgressState::Normal,
+                progress: Some(42),
+            }),
+        );
+
+        term.process_str("\x1b]9;4;2;99\x07");
+        assert_eq!(
+            term.progress(),
+            Some(TerminalProgress {
+                state: ProgressState::Error,
+                progress: Some(99),
+            }),
+        );
+
+        term.process_str("\x1b]9;4;3\x07");
+        assert_eq!(
+            term.progress(),
+            Some(TerminalProgress {
+                state: ProgressState::Indeterminate,
+                progress: None,
+            }),
+        );
+
+        term.process_str("\x1b]9;4;4;15\x07");
+        assert_eq!(
+            term.progress(),
+            Some(TerminalProgress {
+                state: ProgressState::Paused,
+                progress: Some(15),
+            }),
+        );
+
+        term.process_str("\x1b]9;4;0\x07");
+        assert_eq!(term.progress(), None);
+    }
+
+    #[test]
+    fn test_theme_reporting() {
+        if !is_native_linked() {
+            return;
+        }
+        let mut term = Terminal::new(5, 20);
+        assert!(!term.theme_reporting_enabled());
+        assert!(term.is_dark_theme());
+        assert_eq!(term.report_theme_changed(false), None);
+        assert!(!term.is_dark_theme());
+
+        term.process_str("\x1b[?2031h");
+        assert!(term.theme_reporting_enabled());
+
+        term.process_str("\x1b[?996n");
+        assert_eq!(term.drain_response(), Some("\x1b[?997;2n".to_string()));
+
+        assert_eq!(
+            term.report_theme_changed(true),
+            Some("\x1b[?997;1n".to_string()),
+        );
+        assert!(term.is_dark_theme());
+        assert_eq!(term.drain_response(), Some("\x1b[?997;1n".to_string()));
+        assert_eq!(term.drain_response(), None);
+    }
+
+    #[test]
+    fn test_search_and_regex_validation() {
+        if !is_native_linked() {
+            return;
+        }
+        assert!(validate_search_regex("foo[0-9]+").is_ok());
+        assert!(validate_search_regex("[unclosed").is_err());
+
+        let mut term = Terminal::new(6, 20);
+        term.process_str("word a_word Word2\r\n");
+        term.process_str("012345678901234567abcdef foo123 foo456");
+
+        assert!(term
+            .search(
+                "[unclosed",
+                SearchOptions {
+                    ignore_case: false,
+                    use_regex: true,
+                    whole_word: false,
+                },
+            )
+            .is_err());
+
+        let whole = term
+            .search(
+                "WORD",
+                SearchOptions {
+                    ignore_case: true,
+                    use_regex: false,
+                    whole_word: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            whole,
+            vec![SearchMatch {
+                start_row: 0,
+                start_col: 0,
+                end_row: 0,
+                end_col: 4,
+            }],
+        );
+
+        let regex_matches = term
+            .search(
+                r"foo\d+",
+                SearchOptions {
+                    ignore_case: false,
+                    use_regex: true,
+                    whole_word: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(regex_matches.len(), 2);
+
+        let wrapped_matches = term
+            .search(
+                "abcdef",
+                SearchOptions {
+                    ignore_case: false,
+                    use_regex: false,
+                    whole_word: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            wrapped_matches,
+            vec![SearchMatch {
+                start_row: 1,
+                start_col: 18,
+                end_row: 2,
+                end_col: 4,
+            }],
+        );
+    }
+
+    #[test]
+    fn test_grapheme_cluster_extraction() {
+        if !is_native_linked() {
+            return;
+        }
+        let mut term = Terminal::with_config(2, 10, 10, Osc52Policy::AlwaysAllow);
+        assert!(term.grapheme_clustering_enabled());
+
+        let accent = "e\u{0301}";
+        let zwj_family = "👨\u{200D}👩\u{200D}👧";
+        term.process_str(accent);
+        term.process_str(zwj_family);
+        term.process_str("🚀");
+
+        let grid = term.read_grid(Palette::Default);
+        assert!(grid[0].attrs().has_extra_cluster());
+        assert!(grid[1].attrs().has_extra_cluster());
+        assert!(grid[2].attrs().wide_spacer());
+        assert!(!grid[3].attrs().has_extra_cluster());
+
+        assert_eq!(term.cell_grapheme(0, 0), Some(accent.to_string()));
+        assert_eq!(term.cell_grapheme(0, 1), Some(zwj_family.to_string()));
+        assert_eq!(term.cell_grapheme(0, 2), Some(String::new()));
+        assert_eq!(term.cell_grapheme(-1, 0), None);
+        assert_eq!(term.cell_grapheme(0, 10), None);
+
+        term.process_str("\r\nL1\r\nL2");
+        assert!(term.scrollback_size() >= 1);
+        assert_eq!(
+            term.viewport_cell_grapheme(0, 0, 1),
+            Some(accent.to_string()),
+        );
+
+        term.process_str("\x1b[?2027l");
+        assert!(!term.grapheme_clustering_enabled());
+        term.process_str("\x1b[?2027h");
+        assert!(term.grapheme_clustering_enabled());
+    }
+
+    #[test]
+    fn test_dynamic_and_effective_palette_rgb() {
+        if !is_native_linked() {
+            return;
+        }
+        let mut term = Terminal::new(5, 20);
+        assert_eq!(term.dynamic_foreground_rgb(), None);
+        assert_eq!(term.dynamic_background_rgb(), None);
+        assert_eq!(term.dynamic_cursor_rgb(), None);
+        assert_eq!(term.dynamic_palette_rgb(1), None);
+        assert_eq!(term.effective_palette_rgb(1, Palette::Default), 0xCD0000);
+        assert_eq!(term.effective_palette_rgb(1, Palette::Nord), 0xBF616A);
+
+        term.process_str(
+            "\x1b]4;1;rgb:12/34/56\x07\x1b]10;rgb:aa/bb/cc\x07\x1b]11;rgb:11/22/33\x07\x1b]12;rgb:44/55/66\x07",
+        );
+        assert_eq!(term.dynamic_palette_rgb(1), Some(0x123456));
+        assert_eq!(term.effective_palette_rgb(1, Palette::Default), 0x123456);
+        assert_eq!(term.dynamic_foreground_rgb(), Some(0xAABBCC));
+        assert_eq!(term.dynamic_background_rgb(), Some(0x112233));
+        assert_eq!(term.dynamic_cursor_rgb(), Some(0x445566));
+
+        term.process_str("\x1b]104;1\x07\x1b]110\x07\x1b]111\x07\x1b]112\x07");
+        assert_eq!(term.dynamic_palette_rgb(1), None);
+        assert_eq!(term.effective_palette_rgb(1, Palette::Default), 0xCD0000);
+        assert_eq!(term.dynamic_foreground_rgb(), None);
+        assert_eq!(term.dynamic_background_rgb(), None);
+        assert_eq!(term.dynamic_cursor_rgb(), None);
+    }
+
+    #[test]
+    fn test_wrapped_line_flags() {
+        if !is_native_linked() {
+            return;
+        }
+        let mut term = Terminal::with_config(2, 4, 10, Osc52Policy::AlwaysAllow);
+        term.process_str("123456\r\nABCDEF");
+
+        assert_eq!(term.scrollback_size(), 2);
+        assert!(term.is_scrollback_row_wrapped(0));
+        assert!(!term.is_scrollback_row_wrapped(1));
+        assert!(!term.is_scrollback_row_wrapped(-1));
+
+        assert!(term.is_row_wrapped(0));
+        assert!(!term.is_row_wrapped(1));
+        assert!(!term.is_row_wrapped(-1));
+
+        assert!(term.is_line_wrapped(0));
+        assert!(!term.is_line_wrapped(1));
+        assert!(term.is_line_wrapped(2));
+        assert!(!term.is_line_wrapped(3));
+        assert!(!term.is_line_wrapped(-1));
+        assert!(!term.is_line_wrapped(99));
+
+        let vp = term.read_viewport(2, Palette::Default);
+        assert!(vp[0].attrs().row_wrapped());
+        assert!(!vp[4].attrs().row_wrapped());
     }
 }

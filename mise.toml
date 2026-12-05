@@ -39,3 +39,11 @@ run = "./gradlew :terminal-core:linkReleaseSharedLinuxX64 && cargo test --manife
 [tasks.run-rust]
 description = "Build native shared library and run the Rust CLI terminal demo"
 run = "./gradlew :terminal-core:linkReleaseSharedLinuxX64 && cargo run --manifest-path demo-rust/Cargo.toml"
+
+[tasks.bench]
+description = "Run terminal-core and terminal-ui JVM microbenchmarks"
+run = "./gradlew :terminal-core:bench :terminal-ui:bench --console=plain"
+
+[tasks.typecheck-web]
+description = "Type-check and build the Vite + TypeScript web demo"
+run = "npm --prefix demo-vite run build"

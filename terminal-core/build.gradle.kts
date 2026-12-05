@@ -145,3 +145,16 @@ publishing {
 tasks.withType<AbstractPublishToMaven>().configureEach {
     dependsOn(tasks.withType<Sign>())
 }
+
+tasks.register<JavaExec>("bench") {
+    group = "verification"
+    description =
+        "Run terminal-core microbenchmarks (parser throughput, resize reflow, grid packing, scrollback RAM)"
+    val jvmTestCompilation = kotlin.jvm().compilations.getByName("test")
+    classpath(
+        jvmTestCompilation.output.allOutputs,
+        jvmTestCompilation.runtimeDependencyFiles,
+    )
+    mainClass.set("com.johnan.terminal.core.bench.CoreBenchmarkRunnerKt")
+    outputs.upToDateWhen { false }
+}

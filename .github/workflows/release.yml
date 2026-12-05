@@ -112,27 +112,7 @@ jobs:
         run: |
           mkdir -p npm-package
           cp -r demo-web/build/dist/wasmJs/productionExecutable/* npm-package/
-          
-          cat <<EOF > npm-package/package.json
-          {
-            "name": "@JohNan/kmp-terminal",
-            "version": "${{ env.version_name }}",
-            "description": "Kotlin Multiplatform Terminal Emulator compiled to WebAssembly",
-            "main": "demo-web.js",
-            "files": [
-              "demo-web.js",
-              "*.wasm",
-              "composeResources/**/*"
-            ],
-            "publishConfig": {
-              "registry": "https://npm.pkg.github.com"
-            },
-            "repository": {
-              "type": "git",
-              "url": "git@github.com:JohNan/kmp-terminal-emulator.git"
-            }
-          }
-          EOF
+          npm --prefix npm-package pkg set version="${{ env.version_name }}"
 
           cd npm-package
           npm publish --tag latest

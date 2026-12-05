@@ -1,34 +1,14 @@
 import './style.css'
+import type {
+  KmpAttentionEvent,
+  KmpProgress,
+  KmpPromptMark,
+  KmpSearchMatch,
+  KmpSearchOptions,
+  KmpTerminalInstance,
+} from '@JohNan/kmp-terminal';
 
-interface ExtendedWindow extends Window {
-  createKmpTerminal?: (config: {
-    containerId: string;
-    rows: number;
-    cols: number;
-    onInput: (input: string) => void;
-  }) => TerminalInstance;
-  writeToTerminal?: (text: string) => void;
-  resizeTerminal?: (rows: number, cols: number) => void;
-  focusTerminal?: () => void;
-  setTerminalTheme?: (themeName: string) => void;
-  setTerminalCursorStyle?: (cursorStyle: string) => void;
-  setTerminalFontSize?: (size: number) => void;
-  onTerminalInput?: (input: string) => void;
-}
-
-interface TerminalInstance {
-  write: (text: string) => void;
-  resize: (rows: number, cols: number) => void;
-  focus: () => void;
-  dispose: () => void;
-  setTheme?: (name: string) => void;
-  setCursorStyle?: (style: string) => void;
-  setFontSize?: (size: number) => void;
-}
-
-const extWindow = window as unknown as ExtendedWindow;
-
-let termInstance: TerminalInstance | null = null;
+let termInstance: KmpTerminalInstance | null = null;
 let currentFontSize = 14;
 let activeInterval: ReturnType<typeof setInterval> | null = null;
 let isInAltScreen = false;
@@ -52,8 +32,8 @@ function stopActiveAnimation() {
 function write(text: string) {
   if (termInstance) {
     termInstance.write(text);
-  } else if (extWindow.writeToTerminal) {
-    extWindow.writeToTerminal(text);
+  } else if (window.writeToTerminal) {
+    window.writeToTerminal(text);
   }
 }
 
@@ -138,11 +118,11 @@ function runProgressDemo() {
     const empty = 25 - filled;
     const bar = "█".repeat(filled) + "░".repeat(empty);
     const color = pct < 50 ? "\u001B[33m" : (pct < 80 ? "\u001B[36m" : "\u001B[32m");
-    write(`\r\u001B[K\u001B[35m${sp}\u001B[0m Downloading assets: [${color}${bar}\u001B[0m] \u001B[1m${pct}%\u001B[0m`);
+    write(`\r\u001B[K\u001B]9;4;1;${pct}\u0007\u001B[35m${sp}\u001B[0m Downloading assets: [${color}${bar}\u001B[0m] \u001B[1m${pct}%\u001B[0m`);
     if (pct >= 100) {
       if (activeInterval) clearInterval(activeInterval);
       activeInterval = null;
-      write("\r\n\u001B[32m✔ Download and asset verification complete!\u001B[0m\r\n\r\nkmp-vite-shell$ ");
+      write("\u001B]9;4;0\u0007\r\n\u001B[32m✔ Download and asset verification complete!\u001B[0m\r\n\r\nkmp-vite-shell$ ");
     }
   }, 30);
 }
@@ -247,6 +227,8 @@ function handleShellCommand(rawCmd: string) {
         "  \u001B[1;33mprogress\u001B[0m - Run animated progress bars and live spinners\r\n" +
         "  \u001B[1;33mmatrix\u001B[0m   - Digital rain animation with real-time cursor positioning\r\n" +
         "  \u001B[1;33mhtop\u001B[0m     - Live system monitor in Alternate Screen Buffer (press 'q')\r\n" +
+        "  \u001B[1;33msearch\u001B[0m   - Search terminal buffer (usage: search <pattern>)\r\n" +
+        "  \u001B[1;33msearch-clear\u001B[0m - Clear active search highlights\r\n" +
         "  \u001B[1;33mclear\u001B[0m    - Clear screen buffer\r\n" +
         "  \u001B[1;33mecho\u001B[0m     - Echo text back to terminal\r\n" +
         "  \u001B[1;33mping\u001B[0m     - Respond with pong\r\n"
@@ -272,6 +254,29 @@ function handleShellCommand(rawCmd: string) {
     case "top":
       runHtopDemo();
       return;
+    case "search": {
+      const pattern = parts.slice(1).join(" ");
+      if (!pattern) {
+        write("Usage: search <pattern>\r\n");
+      } else if (!termInstance) {
+        write("Terminal instance is not initialized.\r\n");
+      } else {
+        const isRegex = pattern.startsWith("/") && pattern.endsWith("/") && pattern.length > 2;
+        const query = isRegex ? pattern.slice(1, -1) : pattern;
+        const searchOptions: KmpSearchOptions = {
+          ignoreCase: true,
+          useRegex: isRegex,
+          wholeWord: false,
+        };
+        const matches: KmpSearchMatch[] = termInstance.search(query, searchOptions);
+        write(`Found ${matches.length} match(es) for '${query}'.\r\n`);
+      }
+      break;
+    }
+    case "search-clear":
+      termInstance?.clearSearch();
+      write("Search cleared.\r\n");
+      break;
     case "clear":
       write("\u001B[2J\u001B[H");
       break;
@@ -346,18 +351,32 @@ function processInput(input: string) {
 }
 
 // Setup input callback globally BEFORE window load completes, so Wasm registers it
-extWindow.onTerminalInput = (input: string) => {
+window.onTerminalInput = (input: string) => {
   processInput(input);
 };
 
 window.addEventListener('load', () => {
   setTimeout(() => {
-    if (typeof extWindow.createKmpTerminal === 'function') {
-      termInstance = extWindow.createKmpTerminal({
+    if (typeof window.createKmpTerminal === 'function') {
+      termInstance = window.createKmpTerminal({
         containerId: "compose-receiver",
         rows: 24,
         cols: 80,
-        onInput: (input: string) => processInput(input)
+        onInput: (input: string) => processInput(input),
+        onAttention: (event: KmpAttentionEvent) => {
+          console.debug('[kmp-terminal] attention', event);
+        },
+        onProgress: (progress: KmpProgress | null) => {
+          console.debug('[kmp-terminal] progress', progress);
+        },
+        onWorkingDirectoryChange: (cwd: string | null) => {
+          if (cwd !== null) {
+            console.debug('[kmp-terminal] cwd', cwd);
+          }
+        },
+        onPromptMark: (mark: KmpPromptMark) => {
+          console.debug('[kmp-terminal] promptMark', mark);
+        },
       });
     }
 
@@ -375,8 +394,8 @@ window.addEventListener('load', () => {
     const themeName = (e.target as HTMLSelectElement).value;
     if (termInstance?.setTheme) {
       termInstance.setTheme(themeName);
-    } else if (extWindow.setTerminalTheme) {
-      extWindow.setTerminalTheme(themeName);
+    } else if (window.setTerminalTheme) {
+      window.setTerminalTheme(themeName);
     }
   });
 
@@ -384,8 +403,8 @@ window.addEventListener('load', () => {
     const cursorStyle = (e.target as HTMLSelectElement).value;
     if (termInstance?.setCursorStyle) {
       termInstance.setCursorStyle(cursorStyle);
-    } else if (extWindow.setTerminalCursorStyle) {
-      extWindow.setTerminalCursorStyle(cursorStyle);
+    } else if (window.setTerminalCursorStyle) {
+      window.setTerminalCursorStyle(cursorStyle);
     }
   });
 
@@ -395,8 +414,8 @@ window.addEventListener('load', () => {
     if (label) label.textContent = `${currentFontSize}px`;
     if (termInstance?.setFontSize) {
       termInstance.setFontSize(currentFontSize);
-    } else if (extWindow.setTerminalFontSize) {
-      extWindow.setTerminalFontSize(currentFontSize);
+    } else if (window.setTerminalFontSize) {
+      window.setTerminalFontSize(currentFontSize);
     }
   });
 
@@ -406,8 +425,8 @@ window.addEventListener('load', () => {
     if (label) label.textContent = `${currentFontSize}px`;
     if (termInstance?.setFontSize) {
       termInstance.setFontSize(currentFontSize);
-    } else if (extWindow.setTerminalFontSize) {
-      extWindow.setTerminalFontSize(currentFontSize);
+    } else if (window.setTerminalFontSize) {
+      window.setTerminalFontSize(currentFontSize);
     }
   });
 
@@ -438,8 +457,8 @@ window.addEventListener('load', () => {
   document.querySelector('#btn-focus')?.addEventListener('click', () => {
     if (termInstance?.focus) {
       termInstance.focus();
-    } else if (extWindow.focusTerminal) {
-      extWindow.focusTerminal();
+    } else if (window.focusTerminal) {
+      window.focusTerminal();
     }
   });
 });

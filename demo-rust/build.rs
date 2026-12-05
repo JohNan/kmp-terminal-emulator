@@ -17,6 +17,20 @@ fn has_any_lib(dir: &Path) -> bool {
     has_static_lib(dir) || has_shared_lib(dir)
 }
 
+fn newest_lib_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    [
+        "libterminal_core.a",
+        "terminal_core.lib",
+        "libterminal_core.so",
+        "libterminal_core.dylib",
+        "terminal_core.dll",
+        "libterminal_core.dll.a",
+    ]
+    .iter()
+    .filter_map(|name| std::fs::metadata(dir.join(name)).and_then(|m| m.modified()).ok())
+    .max()
+}
+
 fn gradle_target_name(target_dir_name: &str) -> String {
     let mut chars = target_dir_name.chars();
     match chars.next() {
@@ -111,10 +125,12 @@ fn main() {
             )),
         ];
 
-        // Pick first candidate that exists and contains a library file
+        // Pick candidate containing the most recently built library (ties preserve static-first order)
         resolved_lib_dir = local_candidates
             .iter()
-            .find(|dir| dir.exists() && has_any_lib(dir))
+            .rev()
+            .filter(|dir| dir.exists() && has_any_lib(dir))
+            .max_by(|a, b| newest_lib_mtime(a).cmp(&newest_lib_mtime(b)))
             .cloned();
 
         // If none contained a library file yet, pick the first existing directory
@@ -138,7 +154,7 @@ fn main() {
                 resolved_lib_dir = Some(out_dir);
             } else {
                 let pkg_version =
-                    env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.3".to_string());
+                    env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.1.0".to_string());
                 let candidate_urls = if let Ok(custom_url) = env::var("KMP_TERMINAL_RELEASE_URL") {
                     vec![custom_url]
                 } else {

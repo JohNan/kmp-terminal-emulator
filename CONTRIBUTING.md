@@ -57,6 +57,15 @@ mise exec -- ./gradlew jvmTest
 
 # Run all multiplatform unit tests
 mise exec -- ./gradlew check
+
+# Run Rust FFI integration tests (builds libterminal_core and runs cargo test)
+mise run test-rust
+
+# Run JVM microbenchmarks (:terminal-core & :terminal-ui)
+mise run bench
+
+# Type-check and build Vite + TypeScript web demo
+mise run typecheck-web
 ```
 
 ### Code Formatting & Linting (KtLint)

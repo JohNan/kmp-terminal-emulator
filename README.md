@@ -3,8 +3,8 @@
 [![CI](https://github.com/JohNan/kmp-terminal-emulator/actions/workflows/ci.yml/badge.svg)](https://github.com/JohNan/kmp-terminal-emulator/actions/workflows/ci.yml)
 [![GitHub Pages](https://img.shields.io/badge/GitHub_Pages-Live_Demo-brightgreen.svg?logo=github)](https://johnan.github.io/kmp-terminal-emulator/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Kotlin Multiplatform](https://img.shields.io/badge/Kotlin_Multiplatform-2.4.20-purple.svg)](https://kotlinlang.org/docs/multiplatform.html)
-[![Compose Multiplatform](https://img.shields.io/badge/Compose_Multiplatform-1.11.1-blue.svg)](https://www.jetbrains.com/lp/compose-multiplatform/)
+[![Kotlin Multiplatform](https://img.shields.io/badge/Kotlin_Multiplatform-2.4.21-purple.svg)](https://kotlinlang.org/docs/multiplatform.html)
+[![Compose Multiplatform](https://img.shields.io/badge/Compose_Multiplatform-1.12.2-blue.svg)](https://www.jetbrains.com/lp/compose-multiplatform/)
 [![Android](https://img.shields.io/badge/Target-Android-3DDC84.svg?logo=android&logoColor=white)](https://developer.android.com)
 [![iOS](https://img.shields.io/badge/Target-iOS-000000.svg?logo=apple&logoColor=white)](https://developer.apple.com/ios/)
 [![macOS](https://img.shields.io/badge/Target-macOS-000000.svg?logo=apple&logoColor=white)](https://apple.com/macos/)
@@ -79,10 +79,10 @@ The repository includes multiple demo implementations targeting different enviro
 </details>
 
 <details>
-<summary><strong>5. Web Distribution Package (<code>npm-package</code>)</strong> &mdash; Pre-packaged NPM bundle</summary>
+<summary><strong>5. Web Distribution Package (<code>npm-package</code>)</strong> &mdash; Pre-packaged NPM bundle &amp; TypeScript types</summary>
 
 - **Directory**: [`npm-package`](npm-package)
-- A self-contained npm-ready package (`@JohNan/kmp-terminal`) generated via `./build-npm.sh` that bundles the production WebAssembly executable, JavaScript interop loader (`demo-web.js`), and Compose web resources for integration in web applications.
+- A self-contained npm-ready package (`@JohNan/kmp-terminal` `1.1.0`) generated via `./build-npm.sh` that bundles the production WebAssembly executable, JavaScript interop loader (`demo-web.js`), Compose web resources, and first-class TypeScript definitions (`index.d.ts`) for the expanded `window.createKmpTerminal()` API (`KmpTerminalConfig` callbacks and `KmpTerminalInstance` methods).
 
 </details>
 
@@ -143,14 +143,14 @@ A secure, high-performance Android SSH & SFTP client with hardware-backed encryp
 ## Key Features
 
 - **Decoupled Tiered Architecture**: 
-  - `:terminal-core`: Pure Kotlin multiplatform terminal state machine, screen buffer, ANSI/VT100 parser, `TerminalPalette`, `SixelDecoder`, `TerminalPointerShape`, and text selection models (`TerminalSelection`, `TerminalSelectionLogic`, `PointerMouseEvent`, `MouseButton`). Zero UI dependencies. Compiles to native C-ABI shared (`libterminal_core.so` / `libterminal_core.dylib`) and static (`libterminal_core.a`) libraries on Linux and macOS.
+  - `:terminal-core`: Pure Kotlin multiplatform terminal state machine, screen buffer, ANSI/VT100 parser, `TerminalPalette`, `SixelDecoder`, `TerminalPointerShape`, and text selection models (`TerminalSelection`, `TerminalSelectionLogic`, `PointerMouseEvent`, `MouseButton`). Zero UI dependencies. Compiles to native C-ABI shared (`libterminal_core.so` / `libterminal_core.dylib` / `terminal_core.dll`) and static (`libterminal_core.a`) libraries on Linux (`linuxX64`, `linuxArm64`), macOS (`macosArm64`, `macosX64`), and Windows (`mingwX64`).
   - `:terminal-ui`: Hardware-accelerated Compose Multiplatform canvas renderer, desktop mouse & touch gesture recognizers (including pinch-to-zoom via `enablePinchToZoom` / `onFontSizeChange`), platform-native input capture with inline IME composing overlay & mouse soft-keyboard suppression, selection overlays, `TerminalSearchBar` & multi-row `SearchOverlay`, `OSC 9;4` top progress bar, `DEC Mode 2031` dark/light theme reporting, `OSC 133` prompt mark gutter indicators & viewport navigation (`TerminalPromptActions`), `OSC 22` pointer shapes (`TerminalPointerShape`), hover-only URL underline & pill preview (`showUrlHoverPill`), accessibility semantics & live-region announcements (`enableAccessibilityLiveRegion`), toolbar key bars, automatic DECSCUSR dynamic cursor shape mapping, OSC 10/11/12 live color overrides, cluster-aware `TerminalGlyphCache` LRU, and Kitty Progressive Keyboard + xterm hardware modifier input dispatch.
   - `:terminal-tui`: Low-allocation differential ANSI terminal UI renderer, 24-bit TrueColor, offscreen grid surface (`TuiSurface`) with full UAX #29 grapheme cluster tracking (`extraCluster`, `getGlyphString`), Kitty `U=1` Unicode placeholder (`U+10EEEE`) passthrough, extended underline styles (`UnderlineStyle` / SGR `4:x`), 24-bit underline RGB (SGR `58;2;r;g;b`), overline (SGR `53`), OSC 8 explicit hyperlinks, and raw VT100 / SGR input parser (`TuiInputParser`).
 - **Native C-ABI & Zero-Allocation FFI Interop**:
   - Direct C-ABI dynamic and static library exports from `:terminal-core` for non-JVM / non-Compose runtimes.
   - Additive synchronous execution APIs (`processOutputSync`, `resizeSync`, `clearSync`, `resetSync`, `searchSync`).
   - Zero-allocation bulk grid serializer (`packGridToBuffer`) packing cell data into contiguous integers (codepoint, fg RGB, bg RGB, attribute bitmask) for high-throughput FFI consumers (Rust, C, C++).
-  - Full protocol parity across C-ABI and Rust FFI (`kmp-terminal-rs` in `demo-rust`), providing `CursorShape`, `UnderlineStyle`, response draining (`drain_response`), Kitty keyboard flags (`kitty_keyboard_flags`), key event encoding (`encode_key_event`), working directory tracking (`working_directory`), exit codes (`last_exit_code`), command execution status (`is_command_running`), and semantic output extraction (`extract_last_command_output`).
+  - Full protocol parity across C-ABI and Rust FFI (`kmp-terminal-rs` in `demo-rust`), providing `CursorShape`, `UnderlineStyle`, response draining (`drain_response`), Kitty keyboard flags (`kitty_keyboard_flags`), key event encoding (`encode_key_event`), working directory tracking (`working_directory`), exit codes (`last_exit_code`), command execution status (`is_command_running`), semantic output extraction (`extract_last_command_output`), `OSC 9;4` task progress (`progress`), `DEC Mode 2031` dark/light theme reporting (`theme_reporting_enabled`, `report_theme_changed`), regex/multi-line search (`search`), grapheme cluster extraction (`cell_grapheme`, `attrs().has_extra_cluster()`), dynamic palette RGB queries (`dynamic_foreground_rgb`, `effective_palette_rgb`), and scrollback soft-wrap flags (`is_scrollback_row_wrapped`).
 - **Type-Safe Configuration & Palette System**:
   - `TerminalConfig` & `terminalConfig { ... }` DSL for core engine dimensions, scrollback capacity, OSC 52 security policies, tab stops, and bell behavior.
   - `TerminalPalette`: Pure Kotlin 24-bit RGB color palette models and fast ANSI code resolution (`TerminalColor.toRgbInt`).
@@ -223,8 +223,9 @@ A secure, high-performance Android SSH & SFTP client with hardware-backed encryp
   - Android (`androidMain`)
   - iOS (`iosArm64`, `iosSimulatorArm64`)
   - macOS (`macosArm64`, `macosX64`)
-  - Linux (`linuxX64`)
-  - Native C-ABI / FFI (`linuxX64`, `macosArm64`, `macosX64`) via `libterminal_core`
+  - Linux (`linuxX64`, `linuxArm64`)
+  - Windows (`mingwX64`)
+  - Native C-ABI / FFI (`linuxX64`, `linuxArm64`, `macosArm64`, `macosX64`, `mingwX64`) via `libterminal_core`
 
 ---
 
@@ -255,13 +256,13 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             // Core ANSI engine, scrollback buffer, and text selection (zero UI dependencies)
-            implementation("io.github.johnan:terminal-core:0.3.11")
+            implementation("io.github.johnan:terminal-core:1.1.0")
 
             // Optional: Compose Multiplatform canvas renderer & gestures
-            implementation("io.github.johnan:terminal-ui:0.3.11")
+            implementation("io.github.johnan:terminal-ui:1.1.0")
 
             // Optional: Terminal User Interface (TUI) differential renderer & raw input engine
-            implementation("io.github.johnan:terminal-tui:0.3.11")
+            implementation("io.github.johnan:terminal-tui:1.1.0")
         }
     }
 }
@@ -438,54 +439,80 @@ val firstRowWraps = next.getScreenBuffer().isRowWrapped(0)
 `:terminal-core` exports a flat C-ABI allowing native runtimes (Rust, C, C++) to drive the terminal emulator without JVM overhead. The `demo-rust` crate (`kmp-terminal-rs`) provides safe, idiomatic Rust RAII bindings, zero-allocation bulk grid reading, and full protocol parity:
 
 ```rust
-use kmp_terminal_rs::{CursorShape, PackedCell, Palette, Terminal, UnderlineStyle};
+use kmp_terminal_rs::{
+    CursorShape, PackedCell, Palette, SearchOptions, Terminal,
+};
 
 fn main() {
     // Instantiate terminal emulator via C-ABI (rows, cols)
     let mut term = Terminal::new(24, 80);
 
     // Process ANSI byte stream synchronously
-    term.process_str("\x1b]133;A\x1b\\\x1b]7;file://localhost/home/user\x1b\\prompt$ \x1b]133;B\x1b\\cargo build\r\n\x1b]133;C\x1b\\Compiling...\r\n\x1b]133;D;0\x1b\\");
+    term.process_str(
+        "\x1b]133;A\x1b\\\x1b]7;file://localhost/home/user\x1b\\prompt$ \
+         \x1b]133;B\x1b\\cargo build\r\n\x1b]133;C\x1b\\Compiling cafe\u{0301}...\r\n\
+         \x1b]133;D;0\x1b\\\x1b]9;4;1;75\x1b\\\x1b[?2031h",
+    );
 
-    // Inspect semantic shell integration state
+    // Inspect semantic shell integration state & OSC 9;4 progress
     println!("Working directory: {:?}", term.working_directory());
     println!("Command running: {}", term.is_command_running());
     println!("Last exit code: {:?}", term.last_exit_code());
     println!("Last command output: {:?}", term.extract_last_command_output());
+    println!("Task progress: {:?}", term.progress());
 
-    // Drain pending terminal responses (DA1, CPR, DECRQM)
-    let mut resp = [0u8; 256];
-    if let Some(bytes) = term.drain_response(&mut resp) {
-        println!("Terminal response: {:?}", String::from_utf8_lossy(bytes));
+    // DEC Mode 2031 dark/light theme reporting & response draining
+    if term.theme_reporting_enabled() {
+        let _ = term.report_theme_changed(false);
+    }
+    if let Some(resp) = term.drain_response() {
+        println!("Terminal response: {:?}", resp);
     }
 
-    // Query active cursor shape and Kitty keyboard protocol flags
-    let cursor_shape: CursorShape = term.cursor_shape();
-    let kitty_flags = term.kitty_keyboard_flags();
+    // Query active cursor shape, Kitty keyboard flags, and dynamic/effective RGB colors
+    let _cursor_shape: CursorShape = term.cursor_shape();
+    let _kitty_flags = term.kitty_keyboard_flags();
+    let _dyn_fg = term.dynamic_foreground_rgb();
+    let _eff_red = term.effective_palette_rgb(1, Palette::Default);
+    let _wrapped = term.is_scrollback_row_wrapped(0);
+
+    // Regex & multi-line search across scrollback and viewport
+    let matches = term.search(
+        "Compiling.*",
+        SearchOptions {
+            ignore_case: false,
+            use_regex: true,
+            whole_word: false,
+        },
+    );
+    println!("Search matches: {:?}", matches);
 
     // Encode key events using Kitty progressive keyboard protocol
-    let encoded_key = term.encode_key_event(b'a' as i32, 0, 1, 0, None);
+    let _encoded_key = term.encode_key_event(b'a' as i32, 0, 1);
 
     // Zero-allocation bulk grid reading into pre-allocated buffer
-    let mut cells = vec![
-        PackedCell {
-            codepoint: ' ' as i32,
-            fg_rgb: 0,
-            bg_rgb: -1,
-            attributes: 0,
-        };
-        (term.rows() * term.cols()) as usize
-    ];
+    let total = (term.rows() * term.cols()) as usize;
+    let mut cells = vec![PackedCell::default(); total];
     let count = term.read_grid_into(&mut cells, Palette::Default);
 
-    for cell in &cells[..count] {
+    let cols = term.cols().max(1);
+    for (idx, cell) in cells[..count].iter().enumerate() {
         if cell.codepoint != 0 && cell.codepoint != 32 {
+            let row = idx as i32 / cols;
+            let col = idx as i32 % cols;
+            let glyph = if cell.attrs().has_extra_cluster() {
+                term.cell_grapheme(row, col)
+            } else {
+                cell.glyph()
+            };
             println!(
-                "Cell: char='{}', fg={:06x}, bg={:06x}, underline={:?}, overline={}",
-                cell.ch(),
+                "Cell ({},{}): glyph='{}', fg={:06x}, bg={:06x}, underline={:?}, overline={}",
+                row,
+                col,
+                glyph,
                 cell.fg_rgb,
                 cell.bg_rgb,
-                cell.underline_style(),
+                cell.attrs().underline_style(),
                 cell.attrs().overline()
             );
         }
@@ -767,18 +794,38 @@ fun SearchableTerminal(emulator: TerminalEmulator) {
                 searchState = searchState,
                 onQueryChange = { query ->
                     searchState = executeSearchState(
-                        currentState = searchState.copy(query = query),
+                        current = searchState,
+                        query = query,
+                        options = searchState.options,
                         search = { q, opts -> emulator.searchSync(q, opts) },
                     )
                 },
                 onOptionsChange = { newOptions ->
                     searchState = executeSearchState(
-                        currentState = searchState.copy(options = newOptions),
+                        current = searchState,
+                        query = searchState.query,
+                        options = newOptions,
                         search = { q, opts -> emulator.searchSync(q, opts) },
                     )
                 },
-                onNextMatch = { searchState = stepSearchMatchIndex(searchState, delta = 1) },
-                onPreviousMatch = { searchState = stepSearchMatchIndex(searchState, delta = -1) },
+                onNextMatch = {
+                    searchState = searchState.copy(
+                        currentMatchIndex = stepSearchMatchIndex(
+                            currentIndex = searchState.currentMatchIndex,
+                            matchCount = searchState.matches.size,
+                            forward = true,
+                        ),
+                    )
+                },
+                onPreviousMatch = {
+                    searchState = searchState.copy(
+                        currentMatchIndex = stepSearchMatchIndex(
+                            currentIndex = searchState.currentMatchIndex,
+                            matchCount = searchState.matches.size,
+                            forward = false,
+                        ),
+                    )
+                },
                 onClose = { searchState = searchState.copy(isVisible = false) },
             )
         }
@@ -923,6 +970,36 @@ In `:terminal-tui`, `TuiSurface` and `TuiAnsiRenderer` preserve `U=1` Kitty Unic
 - **Pinch-to-Zoom (`enablePinchToZoom` / `onFontSizeChange`)**: Multi-touch pinch gestures and `Ctrl`+wheel invoke `onFontSizeChange(newFontSize)` on `TerminalRenderer` when `TerminalGestureConfig.enablePinchToZoom = true`.
 - **Inline IME Composing Overlay & Accessibility (`enableAccessibilityLiveRegion`)**: Active IME pre-edit/composing text is rendered inline at the cursor position, and `TerminalRenderOptimizationConfig.enableAccessibilityLiveRegion` exposes live-region screen-reader updates for newly appended output.
 
+### 18. Web / TypeScript Integration (`@JohNan/kmp-terminal`)
+
+Consume the WebAssembly terminal in TypeScript or vanilla JS with full type definitions from [`npm-package/index.d.ts`](npm-package/index.d.ts), subscribing to reactive protocol events and invoking semantic shell / search helpers on `KmpTerminalInstance`:
+
+```ts
+import type { KmpTerminalConfig, KmpTerminalInstance } from "@JohNan/kmp-terminal";
+
+const config: KmpTerminalConfig = {
+  containerId: "terminal-container",
+  rows: 24,
+  cols: 80,
+  onInput: (data) => socket.send(data),
+  onAttention: (event) => {
+    if (event.type === "notification") console.log(event.title, event.message);
+  },
+  onProgress: (progress) => {
+    // OSC 9;4 task progress (NORMAL, ERROR, INDETERMINATE, PAUSED) or null
+    console.log("Progress:", progress);
+  },
+  onWorkingDirectoryChange: (cwd) => console.log("CWD:", cwd),
+  onPromptMark: (mark) => console.log("OSC 133 mark:", mark.type, mark.exitCode),
+};
+
+const term: KmpTerminalInstance = window.createKmpTerminal!(config);
+term.setTheme("nord");
+const matches = term.search("error", { ignoreCase: true, useRegex: false, wholeWord: false });
+const marks = term.getPromptMarks();
+const lastOutput = term.extractLastCommandOutput();
+```
+
 ---
 
 ## Tooling & Verification
@@ -932,6 +1009,9 @@ This project uses `mise` for reproducible toolchain management (JDK 21, Android 
 ```bash
 # Compile WebAssembly target
 mise run compile-wasm
+
+# Type-check and build Vite + TypeScript web demo
+mise run typecheck-web
 
 # Run local WebAssembly browser demo
 mise run run-demo
@@ -951,6 +1031,9 @@ mise run test-rust
 # Run Rust CLI showcase demo
 mise run run-rust
 
+# Run JVM microbenchmark suite (:terminal-core & :terminal-ui)
+mise run bench
+
 # Build all targets
 mise run build
 
@@ -963,6 +1046,14 @@ mise exec -- ./gradlew test
 # Verify Kotlin code formatting and linting
 mise exec -- ./gradlew ktlintCheck
 ```
+
+`mise run bench` executes [`CoreBenchmarkRunner.kt`](terminal-core/src/jvmTest/kotlin/com/johnan/terminal/core/bench/CoreBenchmarkRunner.kt) and [`UiBenchmarkRunner.kt`](terminal-ui/src/jvmTest/kotlin/com/johnan/terminal/ui/bench/UiBenchmarkRunner.kt) (both support `--quick` and `--json`), reporting:
+- **`vtebench/ascii-dense`**, **`vtebench/sgr-truecolor`**, **`vtebench/unicode-grapheme`**, **`vtebench/scrolling-fullscreen`**: headless parser throughput (**MB/s**) and latency (**median / p95 ms**).
+- **`core/resize-reflow-5k`**: 5,000-line `40x120 <-> 40x80` resize reflow round-trip (**median / p95 ms/round-trip**).
+- **`core/pack-grid-48x160`**: zero-allocation `packGridToBuffer` serialization (**us/frame** and **FPS**).
+- **`core/scrollback-memory-10k`**: 10,000 colored 80-col scrollback rows (**JVM heap delta MB / B/row** and deterministic **SoA payload MB / B/row**).
+- **`ui/batching-syntax-48x160`**, **`ui/batching-grapheme-48x160`**: `calculateBatches` + `resolveBatchColors` (**us/frame**, **p95**, **FPS**).
+- **`ui/glyph-cache-steady-48x160`**, **`ui/glyph-cache-cluster-style-48x160`**: `TerminalGlyphCache` & `TerminalStyleCache` lookups (**ns/op** and **us/frame**).
 
 ---
 
