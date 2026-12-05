@@ -24,6 +24,7 @@ data class TerminalConfig(
     val bracketedPasteEnabled: Boolean = true,
     val bellBehavior: BellBehavior = BellBehavior.VISUAL,
     val kittyGraphicsEnabled: Boolean = true,
+    val sixelGraphicsEnabled: Boolean = true,
     val maxImageMemoryBytes: Int = 32 * 1024 * 1024,
     val graphemeClusteringDefault: Boolean = true,
 ) {
@@ -55,6 +56,7 @@ class TerminalConfigBuilder {
     var bracketedPasteEnabled: Boolean = true
     var bellBehavior: BellBehavior = BellBehavior.VISUAL
     var kittyGraphicsEnabled: Boolean = true
+    var sixelGraphicsEnabled: Boolean = true
     var maxImageMemoryBytes: Int = 32 * 1024 * 1024
     var graphemeClusteringDefault: Boolean = true
 
@@ -71,6 +73,7 @@ class TerminalConfigBuilder {
             bracketedPasteEnabled = bracketedPasteEnabled,
             bellBehavior = bellBehavior,
             kittyGraphicsEnabled = kittyGraphicsEnabled,
+            sixelGraphicsEnabled = sixelGraphicsEnabled,
             maxImageMemoryBytes = maxImageMemoryBytes,
             graphemeClusteringDefault = graphemeClusteringDefault,
         )

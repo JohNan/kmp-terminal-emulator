@@ -1,6 +1,8 @@
 package com.johnan.terminal.ui
 
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -18,6 +20,7 @@ import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.input.pointer.isTertiaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.unit.dp
 import com.johnan.terminal.core.MouseButton
 import com.johnan.terminal.core.MouseEvent
@@ -1043,7 +1046,17 @@ internal fun Modifier.terminalMouseWheelForwarding(
 }
 
 /**
- * Tracks mouse hover over terminal URLs and notifies [onHoverUrlChanged] for cursor icon updates.
+ * Hovered URL span metadata and resolved link string for underline and preview pill rendering.
+ */
+internal data class HoveredUrl(
+    val row: Int,
+    val startCol: Int,
+    val endCol: Int,
+    val url: String,
+)
+
+/**
+ * Tracks mouse hover over terminal URLs and notifies [onHoveredUrlChanged] for cursor icon and pill updates.
  */
 internal fun Modifier.terminalUrlHoverDetection(
     allRowsState: State<List<Array<TerminalCell>>>,
@@ -1054,7 +1067,7 @@ internal fun Modifier.terminalUrlHoverDetection(
     terminalColsState: State<Int>,
     totalRowsState: State<Int>,
     scrollbackLineCountState: State<Int>,
-    onHoverUrlChanged: (Boolean) -> Unit,
+    onHoveredUrlChanged: (HoveredUrl?) -> Unit,
 ): Modifier = pointerInput(Unit) {
     val currentAllRows by allRowsState
     val currentGestureConfig by gestureConfigState
@@ -1069,7 +1082,7 @@ internal fun Modifier.terminalUrlHoverDetection(
         var lastHoverRow = -1
         var cachedRowData: Array<TerminalCell>? = null
         var cachedRanges: List<UrlRange> = emptyList()
-        var isHoveringUrl = false
+        var currentHoveredUrl: HoveredUrl? = null
         while (true) {
             val event = awaitPointerEvent(PointerEventPass.Main)
             when (event.type) {
@@ -1100,38 +1113,119 @@ internal fun Modifier.terminalUrlHoverDetection(
                                     cachedRowData = rowData
                                     cachedRanges = ScreenBuffer.getUrlRanges(rowData)
                                 }
-                                var hovering = false
+                                var matchedRange: UrlRange? = null
                                 for (i in 0 until cachedRanges.size) {
                                     val range = cachedRanges[i]
                                     if (col >= range.startCol && col < range.endCol) {
-                                        hovering = true
+                                        matchedRange = range
                                         break
                                     }
                                 }
-                                if (isHoveringUrl != hovering) {
-                                    isHoveringUrl = hovering
-                                    onHoverUrlChanged(hovering)
+                                if (matchedRange != null) {
+                                    val prev = currentHoveredUrl
+                                    if (prev == null ||
+                                        prev.row != row ||
+                                        prev.startCol != matchedRange.startCol ||
+                                        prev.endCol != matchedRange.endCol
+                                    ) {
+                                        val url = matchedRange.url
+                                            ?: ScreenBuffer.extractUrl(rowData, matchedRange)
+                                        val next = HoveredUrl(
+                                            row = row,
+                                            startCol = matchedRange.startCol,
+                                            endCol = matchedRange.endCol,
+                                            url = url,
+                                        )
+                                        currentHoveredUrl = next
+                                        onHoveredUrlChanged(next)
+                                    }
+                                } else if (currentHoveredUrl != null) {
+                                    currentHoveredUrl = null
+                                    onHoveredUrlChanged(null)
                                 }
-                            } else if (isHoveringUrl) {
-                                isHoveringUrl = false
-                                onHoverUrlChanged(false)
+                            } else if (currentHoveredUrl != null) {
+                                currentHoveredUrl = null
+                                onHoveredUrlChanged(null)
                             }
                         }
-                    } else if (isHoveringUrl) {
-                        isHoveringUrl = false
-                        onHoverUrlChanged(false)
+                    } else if (currentHoveredUrl != null) {
+                        currentHoveredUrl = null
+                        onHoveredUrlChanged(null)
                     }
                 }
                 PointerEventType.Exit -> {
                     lastHoverRow = -1
                     cachedRowData = null
                     cachedRanges = emptyList()
-                    if (isHoveringUrl) {
-                        isHoveringUrl = false
-                        onHoverUrlChanged(false)
+                    if (currentHoveredUrl != null) {
+                        currentHoveredUrl = null
+                        onHoveredUrlChanged(null)
                     }
                 }
             }
         }
+    }
+}
+
+/**
+ * Handles multi-touch pinch-to-zoom gestures to scale terminal font size within configured bounds.
+ */
+internal fun Modifier.terminalPinchToZoom(
+    gestureConfigState: State<TerminalGestureConfig>,
+    currentFontSizeSpState: State<Float>,
+    minFontSizeSp: Float,
+    maxFontSizeSp: Float,
+    onFontSizeChangeState: State<((Float) -> Unit)?>,
+): Modifier = pointerInput(minFontSizeSp, maxFontSizeSp) {
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false)
+        var baseFontSizeSp = currentFontSizeSpState.value
+        var accumulatedZoom = 1f
+        var isPinching = false
+        var lastEmittedSp = Float.NaN
+
+        do {
+            val event = awaitPointerEvent()
+            var pressedCount = 0
+            for (i in 0 until event.changes.size) {
+                if (event.changes[i].pressed) {
+                    pressedCount++
+                }
+            }
+            if (pressedCount >= 2 && gestureConfigState.value.enablePinchToZoom) {
+                if (!isPinching && accumulatedZoom == 1f) {
+                    baseFontSizeSp = currentFontSizeSpState.value
+                }
+                val zoom = event.calculateZoom()
+                if (zoom.isFinite() && zoom > 0f) {
+                    accumulatedZoom *= zoom
+                }
+                if (!isPinching && abs(accumulatedZoom - 1f) > 0.05f) {
+                    isPinching = true
+                }
+                if (isPinching) {
+                    val targetSp = calculatePinchedFontSizeSp(
+                        baseSp = baseFontSizeSp,
+                        zoomFactor = accumulatedZoom,
+                        minSp = minFontSizeSp,
+                        maxSp = maxFontSizeSp,
+                    )
+                    if (targetSp != lastEmittedSp) {
+                        lastEmittedSp = targetSp
+                        onFontSizeChangeState.value?.invoke(targetSp)
+                    }
+                    for (i in 0 until event.changes.size) {
+                        val change = event.changes[i]
+                        if (change.positionChanged()) {
+                            change.consume()
+                        }
+                    }
+                }
+            } else {
+                isPinching = false
+                accumulatedZoom = 1f
+                lastEmittedSp = Float.NaN
+            }
+        } while (event.changes.any { it.pressed })
     }
 }

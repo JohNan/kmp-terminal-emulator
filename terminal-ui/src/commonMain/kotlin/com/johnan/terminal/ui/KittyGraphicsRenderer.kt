@@ -10,6 +10,11 @@ import com.johnan.terminal.core.TerminalCell
 import com.johnan.terminal.core.TerminalImage
 import com.johnan.terminal.core.TerminalImagePlacement
 
+internal fun kittyFrameCacheKey(
+    imageId: Int,
+    frameIndex: Int,
+): Long = (imageId.toLong() shl 32) or (frameIndex.toLong() and 0xFFFF_FFFFL)
+
 internal enum class KittyPlacementPass {
     UNDER_BG,
     UNDER_TEXT,
@@ -47,12 +52,14 @@ internal fun DrawScope.drawKittyPlacement(
 
 internal fun DrawScope.drawKittyPlacementsPass(
     placements: List<TerminalImagePlacement>,
-    imageBitmapCache: Map<Int, Pair<Long, ImageBitmap>>,
+    images: Map<Int, TerminalImage>,
+    imageBitmapCache: Map<Long, Pair<Long, ImageBitmap>>,
     visibleFirst: Int,
     visibleLast: Int,
     cellWidth: Float,
     cellHeight: Float,
     pass: KittyPlacementPass,
+    activeAnimationFrames: Map<Int, Int>? = null,
 ) {
     if (placements.isEmpty() || visibleFirst > visibleLast) return
     for (i in 0 until placements.size) {
@@ -65,7 +72,10 @@ internal fun DrawScope.drawKittyPlacementsPass(
         }
         if (!matchesPass) continue
         if (p.anchorLine + p.rows - 1 < visibleFirst || p.anchorLine > visibleLast) continue
-        val bitmap = imageBitmapCache[p.imageId]?.second ?: continue
+        val frameIdx = activeAnimationFrames?.get(p.imageId) ?: images[p.imageId]?.currentFrameIndex ?: 0
+        val bitmap = imageBitmapCache[kittyFrameCacheKey(p.imageId, frameIdx)]?.second
+            ?: imageBitmapCache[kittyFrameCacheKey(p.imageId, 0)]?.second
+            ?: continue
         drawKittyPlacement(p, bitmap, cellWidth, cellHeight)
     }
 }
@@ -77,7 +87,8 @@ internal fun DrawScope.drawKittyUnicodePlaceholdersRow(
     cellHeight: Float,
     images: Map<Int, TerminalImage>,
     placements: List<TerminalImagePlacement>,
-    imageBitmapCache: Map<Int, Pair<Long, ImageBitmap>>,
+    imageBitmapCache: Map<Long, Pair<Long, ImageBitmap>>,
+    activeAnimationFrames: Map<Int, Int>? = null,
 ) {
     if (images.isEmpty()) return
 
@@ -133,7 +144,10 @@ internal fun DrawScope.drawKittyUnicodePlaceholdersRow(
         prevPlacementId = placementId
 
         val image = images[imageId] ?: continue
-        val bitmap = imageBitmapCache[imageId]?.second ?: continue
+        val frameIdx = activeAnimationFrames?.get(imageId) ?: image.currentFrameIndex
+        val bitmap = imageBitmapCache[kittyFrameCacheKey(imageId, frameIdx)]?.second
+            ?: imageBitmapCache[kittyFrameCacheKey(imageId, 0)]?.second
+            ?: continue
 
         // Look up matching virtual placement
         var matchingPlacement: TerminalImagePlacement? = null
@@ -205,23 +219,40 @@ internal fun DrawScope.drawKittyUnicodePlaceholdersRow(
 }
 
 internal fun syncImageBitmapCache(
-    imageBitmapCache: LinkedHashMap<Int, Pair<Long, ImageBitmap>>,
+    imageBitmapCache: LinkedHashMap<Long, Pair<Long, ImageBitmap>>,
     images: Map<Int, TerminalImage>,
+    activeAnimationFrames: Map<Int, Int>? = null,
     maxEntries: Int = 128,
 ) {
     for ((id, img) in images) {
-        val cached = imageBitmapCache[id]
+        val maxFrameIdx = (img.totalFrameCount - 1).coerceAtLeast(0)
+        val frameIdx = (activeAnimationFrames?.get(id) ?: img.currentFrameIndex).coerceIn(0, maxFrameIdx)
+        val key = kittyFrameCacheKey(id, frameIdx)
+        val cached = imageBitmapCache[key]
         if (cached == null || cached.first != img.version) {
-            val bmp = createTerminalImageBitmap(img)
+            val decodeImage = if (frameIdx > 0 && frameIdx < img.totalFrameCount) {
+                TerminalImage(
+                    id = img.id,
+                    widthPx = img.widthPx,
+                    heightPx = img.heightPx,
+                    rgbaBytes = img.getFrameRgbaBytes(frameIdx),
+                    version = img.version,
+                )
+            } else {
+                img
+            }
+            val bmp = createTerminalImageBitmap(decodeImage)
             if (bmp != null) {
-                imageBitmapCache[id] = Pair(img.version, bmp)
+                imageBitmapCache[key] = Pair(img.version, bmp)
             }
         }
     }
     val cacheIterator = imageBitmapCache.entries.iterator()
     while (cacheIterator.hasNext()) {
         val entry = cacheIterator.next()
-        if (!images.containsKey(entry.key)) {
+        val entryImageId = (entry.key ushr 32).toInt()
+        val img = images[entryImageId]
+        if (img == null || entry.value.first != img.version) {
             cacheIterator.remove()
         }
     }

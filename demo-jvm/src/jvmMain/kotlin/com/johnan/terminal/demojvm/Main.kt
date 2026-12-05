@@ -377,6 +377,63 @@ fun main() = application {
             }
         }
 
+        fun buildSixelCheckerboardSequence(): String = buildString {
+            // DCS 0;1;0q with 96x48 raster attributes and RGB color registers (0..100%)
+            append("\u001BP0;1;0q\"1;1;96;48")
+            val paletteRgb = arrayOf(
+                Triple(95, 25, 35),
+                Triple(95, 60, 15),
+                Triple(85, 85, 20),
+                Triple(20, 85, 45),
+                Triple(20, 75, 95),
+                Triple(55, 40, 95),
+            )
+            for (i in paletteRgb.indices) {
+                val (r, g, b) = paletteRgb[i]
+                append("#${i + 1};2;$r;$g;$b")
+            }
+            // 8 bands * 6 px = 48 px height; 8 blocks * 12 px = 96 px width
+            for (band in 0 until 8) {
+                for (reg in 1..6) {
+                    append("#$reg")
+                    for (block in 0 until 8) {
+                        val activeReg = 1 + ((block + band) % 6)
+                        val ch = if (activeReg == reg && (block + band) % 2 == 0) '~' else '?'
+                        append("!12").append(ch)
+                    }
+                    if (reg < 6) {
+                        append('$')
+                    }
+                }
+                if (band < 7) {
+                    append('-')
+                }
+            }
+            append("\u001B\\")
+        }
+
+        fun runSixelAndPointerDemo() {
+            stopActiveAnimation()
+            val sb = StringBuilder()
+            sb.append("\r\n\u001B[1;37m=== DEC Sixel Graphics, OSC 8 Hyperlink & OSC 22 Pointer ===\u001B[0m\r\n")
+            sb.append(buildSixelCheckerboardSequence())
+            sb.append("\r\n")
+            sb.append(
+                "  Link: \u001B]8;;https://github.com/JohNan/kmp-terminal-emulator\u001B\\" +
+                    "https://github.com/JohNan/kmp-terminal-emulator\u001B]8;;\u001B\\\r\n",
+            )
+            // Toggle mouse pointer shape via OSC 22
+            sb.append("\u001B]22;pointer\u001B\\")
+            sb.append(
+                "  \u001B[36mPointer shape set to 'pointer' via OSC 22 (\\\\e]22;pointer\\\\e\\\\).\u001B[0m\r\n",
+            )
+            sb.append(
+                "  \u001B[90mHint: run '\u001B[33mpointer-reset\u001B[90m' or emit \\\\e]22;default\\\\e\\\\ " +
+                    "to restore the default cursor.\u001B[0m\r\n\r\n",
+            )
+            writeToTerminal(sb.toString())
+        }
+
         fun executeCommand(rawCmd: String) {
             val cmd = rawCmd.trim()
             if (cmd.isNotEmpty()) {
@@ -397,6 +454,10 @@ fun main() = application {
                     sb.append("  \u001B[1;33mprogress\u001B[0m - Animated progress bars and live spinners\r\n")
                     sb.append("  \u001B[1;33mmatrix\u001B[0m   - Digital rain animation with cursor positioning\r\n")
                     sb.append("  \u001B[1;33mhtop\u001B[0m     - Live system monitor in Alternate Screen Buffer\r\n")
+                    sb.append(
+                        "  \u001B[1;33msixel\u001B[0m    - DEC Sixel RGB graphic, OSC 8 link & OSC 22 pointer\r\n"
+                    )
+                    sb.append("  \u001B[1;33mpointer-reset\u001B[0m - Reset OSC 22 pointer shape to default\r\n")
                     sb.append("  \u001B[1;33mclear\u001B[0m    - Clear screen buffer\r\n")
                     sb.append("  \u001B[1;33mecho\u001B[0m     - Echo text back to terminal\r\n")
                     sb.append("  \u001B[1;33mping\u001B[0m     - Respond with pong\r\n")
@@ -416,6 +477,10 @@ fun main() = application {
                 "htop", "top" -> {
                     runHtopDemo()
                     return
+                }
+                "sixel" -> runSixelAndPointerDemo()
+                "pointer-reset" -> {
+                    writeToTerminal("\u001B]22;default\u001B\\Pointer shape reset to default.\r\n")
                 }
                 "clear" -> writeToTerminal("\u001B[2J\u001B[H")
                 "ping" -> writeToTerminal("pong!\r\n")
@@ -488,6 +553,10 @@ fun main() = application {
                         onRunProgress = { runProgressDemo() },
                         onRunMatrix = { runMatrixDemo() },
                         onRunHtop = { runHtopDemo() },
+                        onRunSixelAndPointer = {
+                            runSixelAndPointerDemo()
+                            writeToTerminal("kmp-jvm-shell$ ")
+                        },
                         onClear = { writeToTerminal("\u001B[2J\u001B[Hkmp-jvm-shell$ ") },
                     )
 
@@ -576,8 +645,9 @@ fun main() = application {
                             },
                             onLog = {},
                             focusRequester = focusRequester,
-                            onResize = { r, c ->
-                                scope.launch { emulator.resize(r, c) }
+                            onFontSizeChange = { terminalFontSize = it },
+                            onTerminalResize = { cols, rows ->
+                                scope.launch { emulator.resize(rows, cols) }
                             },
                         )
                     }
@@ -627,6 +697,7 @@ fun TopToolbar(
     onRunProgress: () -> Unit,
     onRunMatrix: () -> Unit,
     onRunHtop: () -> Unit,
+    onRunSixelAndPointer: () -> Unit,
     onClear: () -> Unit,
 ) {
     var themeDropdownExpanded by remember { mutableStateOf(false) }
@@ -781,6 +852,7 @@ fun TopToolbar(
                     DemoChip("Progress Bar", Color(0xFFD29922), onRunProgress)
                     DemoChip("Matrix Rain", Color(0xFF238636), onRunMatrix)
                     DemoChip("Htop Alt-Buffer", Color(0xFFDA3633), onRunHtop)
+                    DemoChip("Sixel & Pointer", Color(0xFFA371F7), onRunSixelAndPointer)
                 }
 
                 Spacer(modifier = Modifier.weight(1f))

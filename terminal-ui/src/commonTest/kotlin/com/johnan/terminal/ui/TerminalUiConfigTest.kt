@@ -43,6 +43,9 @@ class TerminalUiConfigTest {
         assertTrue(config.gestures.enableMouseDirectSelection)
         assertTrue(config.gestures.suppressSoftKeyboardForMouse)
         assertEquals(3, config.gestures.mouseWheelLinesPerStep)
+        assertTrue(config.gestures.enablePinchToZoom)
+        assertEquals(8f, config.gestures.minFontSizeSp)
+        assertEquals(32f, config.gestures.maxFontSizeSp)
 
         // KeyBar
         assertTrue(config.keyBar.isVisible)
@@ -53,6 +56,9 @@ class TerminalUiConfigTest {
         assertEquals(200, config.render.cacheRowBatchCapacity)
         assertTrue(config.render.showPromptMarks)
         assertTrue(config.render.showProgressBar)
+        assertTrue(config.render.showUrlHoverPill)
+        assertTrue(config.render.enableAccessibilityLiveRegion)
+        assertEquals(500L, config.render.accessibilityAnnouncementThrottleMs)
     }
 
     @Test
@@ -81,6 +87,9 @@ class TerminalUiConfigTest {
                 enableMouseDirectSelection = false
                 suppressSoftKeyboardForMouse = false
                 mouseWheelLinesPerStep = 5
+                enablePinchToZoom = false
+                minFontSizeSp = 10f
+                maxFontSizeSp = 28f
             }
             keyBar {
                 isVisible = false
@@ -91,6 +100,9 @@ class TerminalUiConfigTest {
                 cacheRowBatchCapacity = 500
                 showPromptMarks = false
                 showProgressBar = false
+                showUrlHoverPill = false
+                enableAccessibilityLiveRegion = false
+                accessibilityAnnouncementThrottleMs = 750L
             }
             colorScheme = TerminalColorScheme.SOLARIZED_DARK
         }
@@ -114,6 +126,9 @@ class TerminalUiConfigTest {
         assertFalse(config.gestures.enableMouseDirectSelection)
         assertFalse(config.gestures.suppressSoftKeyboardForMouse)
         assertEquals(5, config.gestures.mouseWheelLinesPerStep)
+        assertFalse(config.gestures.enablePinchToZoom)
+        assertEquals(10f, config.gestures.minFontSizeSp)
+        assertEquals(28f, config.gestures.maxFontSizeSp)
 
         assertFalse(config.keyBar.isVisible)
         assertEquals(56.dp, config.keyBar.height)
@@ -123,6 +138,9 @@ class TerminalUiConfigTest {
         assertEquals(500, config.render.cacheRowBatchCapacity)
         assertFalse(config.render.showPromptMarks)
         assertFalse(config.render.showProgressBar)
+        assertFalse(config.render.showUrlHoverPill)
+        assertFalse(config.render.enableAccessibilityLiveRegion)
+        assertEquals(750L, config.render.accessibilityAnnouncementThrottleMs)
         assertEquals(TerminalColorScheme.SOLARIZED_DARK, config.colorScheme)
     }
 

@@ -21,6 +21,9 @@ enum class TerminalShortcut {
     OPEN_SEARCH,
     JUMP_PREVIOUS_PROMPT,
     JUMP_NEXT_PROMPT,
+    ZOOM_IN,
+    ZOOM_OUT,
+    ZOOM_RESET,
 }
 
 /**
@@ -95,6 +98,7 @@ fun resolveTerminalShortcut(
     isMeta: Boolean,
     hasSearchHandler: Boolean,
     hasPromptMarks: Boolean,
+    enableZoomShortcuts: Boolean = false,
 ): TerminalShortcut? =
     when {
         hasSearchHandler &&
@@ -106,5 +110,51 @@ fun resolveTerminalShortcut(
             TerminalShortcut.JUMP_PREVIOUS_PROMPT
         hasPromptMarks && isCtrl && isShift && !isAlt && !isMeta && key == Key.DirectionDown ->
             TerminalShortcut.JUMP_NEXT_PROMPT
+        enableZoomShortcuts && !isAlt && ((isCtrl && !isMeta) || (isMeta && !isCtrl)) ->
+            when (key) {
+                Key.Equals, Key.Plus, Key.NumPadAdd -> TerminalShortcut.ZOOM_IN
+                Key.Minus, Key.NumPadSubtract -> TerminalShortcut.ZOOM_OUT
+                Key.Zero, Key.NumPad0 -> TerminalShortcut.ZOOM_RESET
+                else -> null
+            }
         else -> null
     }
+
+/**
+ * Steps font size in sp by [deltaSp] and clamps to [[minSp], [maxSp]].
+ */
+fun stepFontSizeSp(
+    currentSp: Float,
+    deltaSp: Float,
+    minSp: Float = 8f,
+    maxSp: Float = 32f,
+): Float {
+    val low = minOf(minSp, maxSp)
+    val high = maxOf(minSp, maxSp)
+    if (!currentSp.isFinite()) return low
+    if (!deltaSp.isFinite()) return currentSp.coerceIn(low, high)
+    return (currentSp + deltaSp).coerceIn(low, high)
+}
+
+/**
+ * Scales [baseSp] by [zoomFactor], quantizes to the nearest [stepSp], and clamps to [[minSp], [maxSp]].
+ */
+fun calculatePinchedFontSizeSp(
+    baseSp: Float,
+    zoomFactor: Float,
+    minSp: Float = 8f,
+    maxSp: Float = 32f,
+    stepSp: Float = 0.5f,
+): Float {
+    val low = minOf(minSp, maxSp)
+    val high = maxOf(minSp, maxSp)
+    if (!baseSp.isFinite()) return low
+    if (!zoomFactor.isFinite() || zoomFactor <= 0f) return baseSp.coerceIn(low, high)
+    val raw = baseSp * zoomFactor
+    val quantized = if (stepSp.isFinite() && stepSp > 0f) {
+        (raw / stepSp).roundToInt() * stepSp
+    } else {
+        raw
+    }
+    return quantized.coerceIn(low, high)
+}

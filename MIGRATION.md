@@ -22,6 +22,8 @@ This document provides explicit, recipe-driven before-and-after migration instru
 14. **Unicode Grapheme Cluster Support & DEC Mode 2027**: Added UAX #29 grapheme cluster segmentation and width calculation in `UnicodeWidth` (`forEachGraphemeCluster`, `clusterWidth`), `TerminalConfig.graphemeClusteringDefault`, `TerminalCell.extraCluster` / `glyphString()`, DEC Mode 2027 (`\e[?2027h`/`\e[?2027l` + DECRQM) tracked via `ScreenBuffer.graphemeClusteringEnabled` / `TerminalEmulator.graphemeClusteringEnabled` / `TerminalScreenState.graphemeClusteringEnabled`, cluster-aware `TerminalGlyphCache` LRU & `TerminalBatchRenderer` in `:terminal-ui`, and full grapheme cluster storage/rendering in `TuiSurface` (`extraCluster`, `getExtraCluster`, `getGlyphString`) and `TuiAnsiRenderer`.
 15. **Search Enhancements, `OSC 9;4` Progress Bar, `DEC Mode 2031` Theme Reporting & `OSC 133` Viewport Navigation**: Added `SearchOptions`, `validateSearchRegex`, `SearchState(..., options, regexError)` and multi-line wrapped / non-BMP search in `:terminal-core`, paired with `TerminalSearchBar`, `stepSearchMatchIndex`, `executeSearchState`, multi-row `SearchOverlay(..., cols)`, and `TerminalRenderer` (`onSearch`, `onSearchStateChange`, `onSearchOpen`, `Ctrl+F`/`Cmd+F`/`Ctrl+Shift+F`). Added `OSC 9;4` progress reporting (`TerminalProgress`, `TerminalProgressState`, `TerminalEmulator.progress`, `TerminalScreenState.progress`, `TerminalRenderOptimizationConfig.showProgressBar`). Added `DEC Mode 2031` & `CSI ? 996 n` dark/light theme reporting (`themeReportingEnabled`, `isDarkTheme`, `reportThemeChanged`, `TerminalRenderer.onThemeChanged`). Added `TerminalScreenState.extractLastCommandOutput()`, `TerminalPromptActions`, `TerminalShortcut`, prompt scroll/shortcut helpers, `TerminalRenderer` `onCopyLastCommandOutput` / `onPromptActionsAvailable`, and `Ctrl+Shift+Up`/`Down` prompt navigation.
 
+16. **DEC Sixel, Kitty Animations & Relative Placements, TUI `U=1` Passthrough, `OSC 22` Pointer Shapes, Pinch-to-Zoom, Hover-Only URL Pill, IME Composing & Accessibility**: Added pure-KMP `SixelDecoder` / `DecodedSixelImage` and `TerminalConfig.sixelGraphicsEnabled`, Kitty animation frames (`a=f`/`a=a`, `TerminalImageFrame`, `KittyAnimationState`) and relative placements (`P=`/`Q=`/`H=`/`V=` on `TerminalImagePlacement`), `:terminal-tui` `U=1` Kitty placeholder passthrough, `OSC 22` mouse pointer shapes (`TerminalPointerShape`, `TerminalEmulator.pointerShape`, `TerminalScreenState.pointerShape`), `TerminalGestureConfig.enablePinchToZoom` + `TerminalRenderer.onFontSizeChange`, hover-only URL underline & pill preview (`TerminalRenderOptimizationConfig.showUrlHoverPill`), inline IME composing overlay, and accessibility live-region semantics (`TerminalRenderOptimizationConfig.enableAccessibilityLiveRegion`).
+
 ---
 
 ## Recipes
@@ -1176,3 +1178,111 @@ TerminalRenderer(
     onLog = {},
 )
 ```
+
+---
+
+### Recipe 19: DEC Sixel, Kitty Animations & Relative Placements, `OSC 22` Pointer Shapes, Pinch-to-Zoom, Hover-Only URL Pill, IME Composing & Accessibility
+
+#### 1. Behavior Change: Hover-Only URL Underlines & URL Hover Pill (`showUrlHoverPill`)
+
+Previously, `TerminalCanvas` unconditionally drew underlines beneath all detected URLs on every visible row. URL underlines now appear only on pointer hover alongside a floating URL preview pill when `TerminalRenderOptimizationConfig.showUrlHoverPill = true` (default).
+
+##### Before
+```kotlin
+// URLs were always underlined in the canvas even without pointer hover
+val uiConfig = terminalUiConfig {
+    gestures {
+        enableUrlClick = true
+    }
+}
+```
+
+##### After
+```kotlin
+val uiConfig = terminalUiConfig {
+    gestures {
+        enableUrlClick = true
+    }
+    render {
+        // Hover-only URL underline + floating URL preview pill (default: true)
+        // Set false to disable the hover pill overlay while keeping click-to-open
+        showUrlHoverPill = true
+    }
+}
+```
+
+#### 2. Pinch-to-Zoom (`enablePinchToZoom` & `TerminalRenderer.onFontSizeChange`)
+
+##### Before
+```kotlin
+// Font size was controlled strictly from external toolbar buttons
+TerminalRenderer(
+    terminalState = terminalState,
+    config = uiConfig,
+    onInput = { /* send to PTY */ },
+    onArrowKey = { _, _ -> },
+    onLog = {},
+)
+```
+
+##### After
+```kotlin
+var fontSizeSp by remember { mutableFloatStateOf(14f) }
+
+val uiConfig = terminalUiConfig {
+    typography { fontSize = fontSizeSp.sp }
+    gestures {
+        enablePinchToZoom = true // Enables multi-touch pinch & Ctrl+wheel zoom
+    }
+}
+
+TerminalRenderer(
+    terminalState = terminalState,
+    config = uiConfig,
+    onFontSizeChange = { updatedFontSize -> fontSizeSp = updatedFontSize },
+    onTerminalResize = { cols, rows -> scope.launch { emulator.resize(rows, cols) } },
+    onInput = { /* send to PTY */ },
+    onArrowKey = { _, _ -> },
+    onLog = {},
+)
+```
+
+#### 3. DEC Sixel Graphics (`sixelGraphicsEnabled`), Kitty Animations & Relative Placements, and `:terminal-tui` `U=1` Passthrough
+
+```kotlin
+import com.johnan.terminal.core.KittyAnimationState
+import com.johnan.terminal.core.SixelDecoder
+import com.johnan.terminal.core.TerminalEmulator
+import com.johnan.terminal.core.terminalConfig
+
+val emulator = TerminalEmulator(
+    config = terminalConfig {
+        initialRows = 24
+        initialCols = 80
+        kittyGraphicsEnabled = true
+        sixelGraphicsEnabled = true // Default: true; enables DCS P1;P2;P3 q Sixel raster graphics
+    },
+)
+
+// Kitty animation frames (a=f) and playback control (a=a) update TerminalImage.frames & animationState:
+// KittyAnimationState.STOPPED / LOADING / RUNNING
+// Kitty relative placements (P=, Q=, H=, V=) populate TerminalImagePlacement parentImageId / offsets
+// :terminal-tui TuiSurface / TuiAnsiRenderer preserve U=1 Kitty Unicode placeholders (U+10EEEE)
+```
+
+#### 4. `OSC 22` Mouse Pointer Shapes (`TerminalPointerShape`)
+
+`TerminalEmulator` and `TerminalScreenState` expose `pointerShape: TerminalPointerShape?` updated via `OSC 22` (`\u001B]22;pointer\u001B\\`, push `>name`, pop `<`, query `?name`, reset `default`). `TerminalCanvas` maps `terminalState.pointerShape` to platform `PointerIcon` automatically.
+
+#### 5. Inline IME Composing Overlay & Accessibility Semantics (`enableAccessibilityLiveRegion`)
+
+```kotlin
+val uiConfig = terminalUiConfig {
+    render {
+        // Enables live-region announcements for newly streamed terminal output (default: true)
+        enableAccessibilityLiveRegion = true
+    }
+}
+```
+
+Active IME pre-edit text is rendered inline at the cursor position during composition, and `TerminalRenderer` exposes screen-reader semantics for viewport text and live output announcements.

@@ -332,4 +332,123 @@ class TerminalPromptNavigationTest {
         assertEquals(0, validRegex.currentMatchIndex)
         assertNull(validRegex.regexError)
     }
+
+    @Test
+    fun `resolveTerminalShortcut matches zoom chords only when enabled`() {
+        assertNull(
+            resolveTerminalShortcut(
+                key = Key.Equals,
+                isCtrl = true,
+                isShift = false,
+                isAlt = false,
+                isMeta = false,
+                hasSearchHandler = false,
+                hasPromptMarks = false,
+                enableZoomShortcuts = false,
+            ),
+        )
+
+        val zoomInKeys = listOf(Key.Equals, Key.Plus, Key.NumPadAdd)
+        for (k in zoomInKeys) {
+            assertEquals(
+                TerminalShortcut.ZOOM_IN,
+                resolveTerminalShortcut(
+                    key = k,
+                    isCtrl = true,
+                    isShift = k == Key.Equals,
+                    isAlt = false,
+                    isMeta = false,
+                    hasSearchHandler = false,
+                    hasPromptMarks = false,
+                    enableZoomShortcuts = true,
+                ),
+            )
+            assertEquals(
+                TerminalShortcut.ZOOM_IN,
+                resolveTerminalShortcut(
+                    key = k,
+                    isCtrl = false,
+                    isShift = false,
+                    isAlt = false,
+                    isMeta = true,
+                    hasSearchHandler = false,
+                    hasPromptMarks = false,
+                    enableZoomShortcuts = true,
+                ),
+            )
+        }
+
+        for (k in listOf(Key.Minus, Key.NumPadSubtract)) {
+            assertEquals(
+                TerminalShortcut.ZOOM_OUT,
+                resolveTerminalShortcut(
+                    key = k,
+                    isCtrl = true,
+                    isShift = false,
+                    isAlt = false,
+                    isMeta = false,
+                    hasSearchHandler = false,
+                    hasPromptMarks = false,
+                    enableZoomShortcuts = true,
+                ),
+            )
+        }
+
+        for (k in listOf(Key.Zero, Key.NumPad0)) {
+            assertEquals(
+                TerminalShortcut.ZOOM_RESET,
+                resolveTerminalShortcut(
+                    key = k,
+                    isCtrl = false,
+                    isShift = false,
+                    isAlt = false,
+                    isMeta = true,
+                    hasSearchHandler = false,
+                    hasPromptMarks = false,
+                    enableZoomShortcuts = true,
+                ),
+            )
+        }
+
+        assertNull(
+            resolveTerminalShortcut(
+                key = Key.Equals,
+                isCtrl = true,
+                isShift = false,
+                isAlt = true,
+                isMeta = false,
+                hasSearchHandler = false,
+                hasPromptMarks = false,
+                enableZoomShortcuts = true,
+            ),
+        )
+        assertNull(
+            resolveTerminalShortcut(
+                key = Key.Minus,
+                isCtrl = true,
+                isShift = false,
+                isAlt = false,
+                isMeta = true,
+                hasSearchHandler = false,
+                hasPromptMarks = false,
+                enableZoomShortcuts = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `stepFontSizeSp and calculatePinchedFontSizeSp clamp and quantize`() {
+        assertEquals(15f, stepFontSizeSp(14f, 1f))
+        assertEquals(13f, stepFontSizeSp(14f, -1f))
+        assertEquals(32f, stepFontSizeSp(31.5f, 2f, minSp = 8f, maxSp = 32f))
+        assertEquals(8f, stepFontSizeSp(8.5f, -2f, minSp = 8f, maxSp = 32f))
+        assertEquals(8f, stepFontSizeSp(Float.NaN, 1f, minSp = 8f, maxSp = 32f))
+
+        assertEquals(15.5f, calculatePinchedFontSizeSp(14f, 1.1f))
+        assertEquals(14f, calculatePinchedFontSizeSp(14f, 1.01f))
+        assertEquals(32f, calculatePinchedFontSizeSp(20f, 3.0f, minSp = 8f, maxSp = 32f))
+        assertEquals(8f, calculatePinchedFontSizeSp(12f, 0.2f, minSp = 8f, maxSp = 32f))
+        assertEquals(14f, calculatePinchedFontSizeSp(14f, Float.NaN, minSp = 8f, maxSp = 32f))
+        assertEquals(14f, calculatePinchedFontSizeSp(14f, -1f, minSp = 8f, maxSp = 32f))
+    }
 }

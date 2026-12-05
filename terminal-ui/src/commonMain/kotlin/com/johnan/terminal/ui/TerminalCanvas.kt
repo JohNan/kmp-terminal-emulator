@@ -9,15 +9,23 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -25,16 +33,24 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.johnan.terminal.core.KittyAnimationState
 import com.johnan.terminal.core.MouseEvent
 import com.johnan.terminal.core.PointerMouseEvent
 import com.johnan.terminal.core.PromptMark
@@ -97,6 +113,14 @@ fun TerminalCanvas(
     cursorBlinkRateMs: Long = 500L,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     cacheRowBatchCapacity: Int = 200,
+    showUrlHoverPill: Boolean = true,
+    composingText: String = "",
+    currentFontSizeSp: Float = 14f,
+    onPinchFontSizeChange: ((Float) -> Unit)? = null,
+    minZoomFontSizeSp: Float = 8f,
+    maxZoomFontSizeSp: Float = 32f,
+    enableAccessibilityLiveRegion: Boolean = true,
+    accessibilityAnnouncementThrottleMs: Long = 500L,
 ) {
     val terminalCols = terminalState.cols
     val density = LocalDensity.current
@@ -277,7 +301,116 @@ fun TerminalCanvas(
         }
     }
 
-    var isHoveringUrl by remember { mutableStateOf(false) }
+    var hoveredUrl by remember { mutableStateOf<HoveredUrl?>(null) }
+
+    LaunchedEffect(allRows) {
+        val current = hoveredUrl ?: return@LaunchedEffect
+        val rowData = allRows.getOrNull(current.row)
+        if (rowData == null) {
+            hoveredUrl = null
+            return@LaunchedEffect
+        }
+        val ranges = ScreenBuffer.getUrlRanges(rowData)
+        val stillValid = ranges.any { r ->
+            r.startCol == current.startCol &&
+                r.endCol == current.endCol &&
+                (r.url ?: ScreenBuffer.extractUrl(rowData, r)) == current.url
+        }
+        if (!stillValid) {
+            hoveredUrl = null
+        }
+    }
+
+    val currentFontSizeSpState = rememberUpdatedState(currentFontSizeSp)
+    val onPinchFontSizeChangeState = rememberUpdatedState(onPinchFontSizeChange)
+
+    val composingLayout = remember(composingText, baseTextStyle) {
+        if (composingText.isEmpty()) null else textMeasurer.measure(composingText, baseTextStyle)
+    }
+
+    val accessibilityVisibleRange by remember(scrollState, cellHeight, viewportHeightPx) {
+        derivedStateOf {
+            val rows = allRowsState.value
+            val resolvedViewport = if (viewportHeightPx > 0f) {
+                viewportHeightPx
+            } else if (scrollState.viewportSize > 0) {
+                scrollState.viewportSize.toFloat()
+            } else {
+                (cellHeight * rows.size - scrollState.maxValue).coerceAtLeast(cellHeight)
+            }
+            calculateVisibleRowRange(
+                scrollOffset = scrollState.value.toFloat(),
+                viewportHeight = resolvedViewport,
+                cellHeight = cellHeight,
+                totalRows = rows.size,
+                overscanRows = 0,
+            )
+        }
+    }
+
+    val viewportAccessibilityText by remember {
+        derivedStateOf {
+            buildViewportAccessibilityText(allRowsState.value, accessibilityVisibleRange)
+        }
+    }
+
+    val activeAnimationFrames = remember { mutableStateMapOf<Int, Int>() }
+    LaunchedEffect(terminalState.images) {
+        val keysToRemove = activeAnimationFrames.keys.filter { id ->
+            val img = terminalState.images[id]
+            img == null || img.animationState != KittyAnimationState.RUNNING || img.totalFrameCount <= 1
+        }
+        for (k in keysToRemove) {
+            activeAnimationFrames.remove(k)
+        }
+
+        val runningIds = ArrayList<Int>()
+        val remainingMs = HashMap<Int, Long>()
+        val completedLoops = HashMap<Int, Int>()
+        for ((id, img) in terminalState.images) {
+            if (img.animationState == KittyAnimationState.RUNNING && img.totalFrameCount > 1) {
+                val startFrame = (activeAnimationFrames[id] ?: img.currentFrameIndex)
+                    .coerceIn(0, img.totalFrameCount - 1)
+                activeAnimationFrames[id] = startFrame
+                runningIds.add(id)
+                remainingMs[id] = img.getFrameGapMs(startFrame).toLong().coerceAtLeast(16L)
+                completedLoops[id] = 0
+            }
+        }
+        while (remainingMs.isNotEmpty()) {
+            var stepMs = Long.MAX_VALUE
+            for ((_, rem) in remainingMs) {
+                if (rem < stepMs) stepMs = rem
+            }
+            val delayMs = stepMs.coerceAtLeast(16L)
+            delay(delayMs)
+            for (i in 0 until runningIds.size) {
+                val id = runningIds[i]
+                val rem = remainingMs[id] ?: continue
+                val img = terminalState.images[id] ?: run {
+                    remainingMs.remove(id)
+                    continue
+                }
+                val nextRem = rem - delayMs
+                if (nextRem <= 0L) {
+                    val curFrame = activeAnimationFrames[id] ?: img.currentFrameIndex
+                    val nextFrame = (curFrame + 1) % img.totalFrameCount
+                    if (nextFrame == 0 && img.loopCount > 1) {
+                        val loops = (completedLoops[id] ?: 0) + 1
+                        completedLoops[id] = loops
+                        if (loops >= img.loopCount - 1) {
+                            remainingMs.remove(id)
+                            continue
+                        }
+                    }
+                    activeAnimationFrames[id] = nextFrame
+                    remainingMs[id] = img.getFrameGapMs(nextFrame).toLong().coerceAtLeast(16L)
+                } else {
+                    remainingMs[id] = nextRem
+                }
+            }
+        }
+    }
 
     Box(
         modifier =
@@ -290,7 +423,24 @@ fun TerminalCanvas(
             modifier =
                 Modifier
                     .fillMaxSize()
-                    .semantics { contentDescription = "Terminal canvas" }
+                    .semantics {
+                        contentDescription = "Terminal canvas"
+                        stateDescription = buildCursorContextDescription(terminalStateHolder.value)
+                        text = AnnotatedString(viewportAccessibilityText)
+                    }
+                    .then(
+                        if (onPinchFontSizeChange != null) {
+                            Modifier.terminalPinchToZoom(
+                                gestureConfigState = gestureConfigState,
+                                currentFontSizeSpState = currentFontSizeSpState,
+                                minFontSizeSp = minZoomFontSizeSp,
+                                maxFontSizeSp = maxZoomFontSizeSp,
+                                onFontSizeChangeState = onPinchFontSizeChangeState,
+                            )
+                        } else {
+                            Modifier
+                        },
+                    )
                     .verticalScroll(
                         scrollState,
                         enabled =
@@ -298,7 +448,12 @@ fun TerminalCanvas(
                                 selectionState is SelectionState.CopyModeActive,
                     )
                     .background(terminalBackgroundColor)
-                    .pointerHoverIcon(if (isHoveringUrl) PointerIcon.Hand else PointerIcon.Text)
+                    .pointerHoverIcon(
+                        resolveTerminalPointerIcon(
+                            isHoveringUrl = hoveredUrl != null,
+                            pointerShape = terminalState.pointerShape,
+                        ),
+                    )
                     .then(
                         if (isCopyMode) {
                             Modifier.terminalGestures(
@@ -368,15 +523,15 @@ fun TerminalCanvas(
                         terminalColsState = terminalColsState,
                         totalRowsState = totalRowsState,
                         scrollbackLineCountState = scrollbackLineCountState,
-                        onHoverUrlChanged = { hovering ->
-                            if (isHoveringUrl != hovering) {
-                                isHoveringUrl = hovering
+                        onHoveredUrlChanged = { next ->
+                            if (hoveredUrl != next) {
+                                hoveredUrl = next
                             }
                         },
                     ),
         ) {
-            val imageBitmapCache = remember { LinkedHashMap<Int, Pair<Long, ImageBitmap>>() }
-            syncImageBitmapCache(imageBitmapCache, terminalState.images)
+            val imageBitmapCache = remember { LinkedHashMap<Long, Pair<Long, ImageBitmap>>() }
+            syncImageBitmapCache(imageBitmapCache, terminalState.images, activeAnimationFrames)
 
             val reusablePath = remember { Path() }
 
@@ -412,12 +567,14 @@ fun TerminalCanvas(
                 if (hasPlacements && isVisibleRangeValid) {
                     drawKittyPlacementsPass(
                         placements = placements,
+                        images = terminalState.images,
                         imageBitmapCache = imageBitmapCache,
                         visibleFirst = vFirst,
                         visibleLast = vLast,
                         cellWidth = cellWidth,
                         cellHeight = cellHeight,
                         pass = KittyPlacementPass.UNDER_BG,
+                        activeAnimationFrames = activeAnimationFrames,
                     )
                 }
 
@@ -452,10 +609,10 @@ fun TerminalCanvas(
                         }
                     }
 
-                    for (i in 0 until cachedData.urls.size) {
-                        val range = cachedData.urls[i]
-                        val startX = range.startCol * cellWidth
-                        val endX = range.endCol * cellWidth
+                    val activeHover = hoveredUrl
+                    if (activeHover != null && activeHover.row == rowIndex) {
+                        val startX = activeHover.startCol * cellWidth
+                        val endX = activeHover.endCol * cellWidth
                         val underlineY = y + cellHeight - 2f
                         drawLine(
                             color = Color(0xFF448AFF),
@@ -489,6 +646,7 @@ fun TerminalCanvas(
                             images = terminalState.images,
                             placements = placements,
                             imageBitmapCache = imageBitmapCache,
+                            activeAnimationFrames = activeAnimationFrames,
                         )
                     }
                 }
@@ -496,12 +654,14 @@ fun TerminalCanvas(
                 if (hasPlacements && isVisibleRangeValid) {
                     drawKittyPlacementsPass(
                         placements = placements,
+                        images = terminalState.images,
                         imageBitmapCache = imageBitmapCache,
                         visibleFirst = vFirst,
                         visibleLast = vLast,
                         cellWidth = cellWidth,
                         cellHeight = cellHeight,
                         pass = KittyPlacementPass.UNDER_TEXT,
+                        activeAnimationFrames = activeAnimationFrames,
                     )
                 }
 
@@ -560,12 +720,14 @@ fun TerminalCanvas(
                 if (hasPlacements && isVisibleRangeValid) {
                     drawKittyPlacementsPass(
                         placements = placements,
+                        images = terminalState.images,
                         imageBitmapCache = imageBitmapCache,
                         visibleFirst = vFirst,
                         visibleLast = vLast,
                         cellWidth = cellWidth,
                         cellHeight = cellHeight,
                         pass = KittyPlacementPass.OVER_TEXT,
+                        activeAnimationFrames = activeAnimationFrames,
                     )
                 }
 
@@ -642,6 +804,37 @@ fun TerminalCanvas(
                         }
                     }
                 }
+
+                if (composingLayout != null && enabled) {
+                    val cursorX = terminalState.cursorCol * cellWidth
+                    val cursorY = (terminalState.cursorRow + scrollbackLineCount) * cellHeight
+                    val compWidth = composingLayout.size.width.toFloat().coerceAtLeast(cellWidth)
+                    val compHeight = cellHeight.coerceAtLeast(composingLayout.size.height.toFloat())
+                    val maxDrawX = (size.width - compWidth).coerceAtLeast(0f)
+                    val drawX = cursorX.coerceIn(0f, maxDrawX)
+
+                    drawRect(
+                        color = terminalBackgroundColor.copy(alpha = 0.92f),
+                        topLeft = Offset(drawX, cursorY),
+                        size = Size(compWidth, compHeight),
+                    )
+                    drawRect(
+                        color = cursorColor.copy(alpha = 0.25f),
+                        topLeft = Offset(drawX, cursorY),
+                        size = Size(compWidth, compHeight),
+                    )
+                    drawText(
+                        textLayoutResult = composingLayout,
+                        topLeft = Offset(drawX, cursorY),
+                    )
+                    val underlineY = cursorY + cellHeight - 2f
+                    drawLine(
+                        color = Color(0xFF448AFF),
+                        start = Offset(drawX, underlineY),
+                        end = Offset((drawX + compWidth).coerceAtMost(size.width), underlineY),
+                        strokeWidth = 2f,
+                    )
+                }
             }
 
             SelectionOverlay(
@@ -669,6 +862,61 @@ fun TerminalCanvas(
                     Modifier
                         .fillMaxWidth()
                         .height(totalHeight),
+            )
+        }
+
+        val currentHoveredUrl = hoveredUrl
+        if (showUrlHoverPill && currentHoveredUrl != null) {
+            Surface(
+                modifier =
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(8.dp)
+                        .widthIn(max = 420.dp),
+                shape = RoundedCornerShape(6.dp),
+                color = Color(0xCC161B22),
+                contentColor = Color(0xFFE6EDF3),
+                shadowElevation = 2.dp,
+            ) {
+                Text(
+                    text = currentHoveredUrl.url,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        var liveAnnouncement by remember { mutableStateOf("") }
+        if (enableAccessibilityLiveRegion) {
+            val throttleMs = accessibilityAnnouncementThrottleMs.coerceAtLeast(100L)
+            LaunchedEffect(enableAccessibilityLiveRegion, throttleMs) {
+                var previousLines: List<String>? = null
+                snapshotFlow { allRowsState.value to accessibilityVisibleRange }
+                    .collect { (snapshotRows, snapshotRange) ->
+                        val currentLines = extractViewportLines(snapshotRows, snapshotRange)
+                        val prev = previousLines
+                        if (prev == null) {
+                            previousLines = currentLines
+                            return@collect
+                        }
+                        val announcement = extractNewOutputAnnouncement(prev, currentLines)
+                        if (!announcement.isNullOrBlank()) {
+                            liveAnnouncement = announcement
+                        }
+                        previousLines = currentLines
+                        delay(throttleMs)
+                    }
+            }
+            Box(
+                modifier =
+                    Modifier
+                        .size(1.dp)
+                        .semantics {
+                            liveRegion = LiveRegionMode.Polite
+                            contentDescription = liveAnnouncement
+                        },
             )
         }
     }

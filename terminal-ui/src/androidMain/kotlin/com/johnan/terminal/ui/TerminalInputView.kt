@@ -21,9 +21,11 @@ class TerminalInputView(
     var onInput: ((String) -> Unit)? = null
     var onArrowKey: ((ArrowDirection, Boolean) -> Unit)? = null
     var onLog: ((String) -> Unit)? = null
+    var onComposingTextChange: ((String) -> Unit)? = null
     var suppressSoftKeyboardForMouse: Boolean = true
     var kittyKeyboardFlags: Int = 0
     private var lastTouchWasMouse: Boolean = false
+    private var activeComposingText: String = ""
 
     init {
         isFocusable = true
@@ -76,12 +78,16 @@ class TerminalInputView(
         previouslyFocusedRect: Rect?,
     ) {
         onLog?.invoke("onFocusChanged: gainFocus=$gainFocus, direction=$direction")
+        if (!gainFocus && activeComposingText.isNotEmpty()) {
+            activeComposingText = ""
+            onComposingTextChange?.invoke("")
+        }
         super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
     }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
-            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.initialCapsMode = 0
         outAttrs.imeOptions =
             EditorInfo.IME_ACTION_NONE or
@@ -91,9 +97,34 @@ class TerminalInputView(
         return object : BaseInputConnection(this, false) {
             override fun getCursorCapsMode(reqModes: Int): Int = 0
 
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                activeComposingText = text?.toString() ?: ""
+                onComposingTextChange?.invoke(activeComposingText)
+                return true
+            }
+
+            override fun finishComposingText(): Boolean {
+                if (activeComposingText.isNotEmpty()) {
+                    onInput?.invoke(activeComposingText.replace("\n", "\r"))
+                    activeComposingText = ""
+                    onComposingTextChange?.invoke("")
+                }
+                return true
+            }
+
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
                 if (beforeLength > 0) {
-                    onInput?.invoke(DELETE_CHAR)
+                    if (activeComposingText.isNotEmpty()) {
+                        val toDrop = minOf(beforeLength, activeComposingText.length)
+                        val remainingDeletes = beforeLength - toDrop
+                        activeComposingText = activeComposingText.dropLast(toDrop)
+                        onComposingTextChange?.invoke(activeComposingText)
+                        if (remainingDeletes > 0) {
+                            onInput?.invoke(DELETE_CHAR.repeat(remainingDeletes))
+                        }
+                    } else {
+                        onInput?.invoke(DELETE_CHAR.repeat(beforeLength))
+                    }
                     return true
                 }
                 return super.deleteSurroundingText(beforeLength, afterLength)
@@ -102,9 +133,19 @@ class TerminalInputView(
             override fun sendKeyEvent(event: KeyEvent): Boolean {
                 if (event.action == KeyEvent.ACTION_DOWN) {
                     if (event.keyCode == KeyEvent.KEYCODE_DEL) {
-                        onInput?.invoke(DELETE_CHAR)
+                        if (activeComposingText.isNotEmpty()) {
+                            activeComposingText = activeComposingText.dropLast(1)
+                            onComposingTextChange?.invoke(activeComposingText)
+                        } else {
+                            onInput?.invoke(DELETE_CHAR)
+                        }
                         return true
                     } else if (event.keyCode == KeyEvent.KEYCODE_ENTER) {
+                        if (activeComposingText.isNotEmpty()) {
+                            onInput?.invoke(activeComposingText.replace("\n", "\r"))
+                            activeComposingText = ""
+                            onComposingTextChange?.invoke("")
+                        }
                         onInput?.invoke("\r")
                         return true
                     }
@@ -113,6 +154,8 @@ class TerminalInputView(
             }
 
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                activeComposingText = ""
+                onComposingTextChange?.invoke("")
                 if (!text.isNullOrEmpty()) {
                     val normalized = text.toString().replace("\n", "\r")
                     onInput?.invoke(normalized)
@@ -121,6 +164,11 @@ class TerminalInputView(
             }
 
             override fun performEditorAction(editorAction: Int): Boolean {
+                if (activeComposingText.isNotEmpty()) {
+                    onInput?.invoke(activeComposingText.replace("\n", "\r"))
+                    activeComposingText = ""
+                    onComposingTextChange?.invoke("")
+                }
                 onInput?.invoke("\r")
                 return true
             }

@@ -40,6 +40,7 @@ actual fun TerminalInputCapture(
     focusOnlySignal: Int,
     suppressSoftKeyboardForMouse: Boolean,
     kittyKeyboardFlags: Int,
+    onComposingTextChange: (String) -> Unit,
 ) {
     LaunchedEffect(showKeyboardSignal) {
         if (showKeyboardSignal > 0) {
@@ -60,28 +61,10 @@ actual fun TerminalInputCapture(
     BasicTextField(
         value = textFieldValue,
         onValueChange = { newValue ->
-            val newText = newValue.text
-            val oldText = " "
-
-            if (newText.length > oldText.length) {
-                var added = if (newText.startsWith(oldText)) {
-                    newText.substring(oldText.length)
-                } else if (newText.endsWith(oldText)) {
-                    newText.substring(0, newText.length - oldText.length)
-                } else {
-                    newText
-                }
-
-                if (added.length > 1 && added.endsWith(" ") && added.trim().isNotEmpty()) {
-                    added = added.substring(0, added.length - 1)
-                }
-
-                onInput(added)
-            } else if (newText.length < oldText.length) {
-                onInput("\u007f")
-            }
-
-            textFieldValue = TextFieldValue(" ", selection = androidx.compose.ui.text.TextRange(1))
+            val update = processWasmImeChange(textFieldValue, newValue)
+            textFieldValue = update.nextValue
+            onComposingTextChange(update.composingText)
+            update.committedInput?.let(onInput)
         },
         keyboardOptions = KeyboardOptions(
             capitalization = KeyboardCapitalization.None,
