@@ -765,43 +765,51 @@ fun TerminalCanvas(
                     }
                 }
 
-                if (terminalState.cursorVisible && enabled) {
+                val cursorRenderMode =
+                    resolveCursorRenderMode(
+                        cursorVisible = terminalState.cursorVisible,
+                        enabled = enabled,
+                        isFocused = isFocused,
+                        cursorBlinkVisible = cursorBlinkVisible,
+                        cursorStyle = cursorStyle,
+                    )
+                if (cursorRenderMode != CursorRenderMode.HIDDEN) {
                     val cursorX = terminalState.cursorCol * cellWidth
                     val cursorY = (terminalState.cursorRow + scrollbackLineCount) * cellHeight
 
-                    if (!isFocused && cursorStyle == TerminalCursorStyle.BLOCK) {
-                        drawRect(
-                            color = cursorColor,
-                            topLeft = Offset(cursorX, cursorY),
-                            size = Size(cellWidth, cellHeight),
-                            style = Stroke(width = 1.dp.toPx().coerceAtLeast(1f)),
-                        )
-                    } else if (!isFocused || cursorBlinkVisible) {
-                        when (cursorStyle) {
-                            TerminalCursorStyle.BLOCK -> {
-                                drawRect(
-                                    color = cursorColor,
-                                    topLeft = Offset(cursorX, cursorY),
-                                    size = Size(cellWidth, cellHeight),
-                                )
-                            }
-                            TerminalCursorStyle.UNDERLINE -> {
-                                val underlineHeight = 2.dp.toPx().coerceAtLeast(1f)
-                                drawRect(
-                                    color = cursorColor,
-                                    topLeft = Offset(cursorX, cursorY + cellHeight - underlineHeight),
-                                    size = Size(cellWidth, underlineHeight),
-                                )
-                            }
-                            TerminalCursorStyle.BEAM -> {
-                                val beamWidth = 2.dp.toPx().coerceAtLeast(1f)
-                                drawRect(
-                                    color = cursorColor,
-                                    topLeft = Offset(cursorX, cursorY),
-                                    size = Size(beamWidth, cellHeight),
-                                )
-                            }
+                    when (cursorRenderMode) {
+                        CursorRenderMode.HOLLOW_BLOCK -> {
+                            drawRect(
+                                color = cursorColor,
+                                topLeft = Offset(cursorX, cursorY),
+                                size = Size(cellWidth, cellHeight),
+                                style = Stroke(width = 1.dp.toPx().coerceAtLeast(1f)),
+                            )
                         }
+                        CursorRenderMode.FILLED_BLOCK -> {
+                            drawRect(
+                                color = cursorColor,
+                                topLeft = Offset(cursorX, cursorY),
+                                size = Size(cellWidth, cellHeight),
+                            )
+                        }
+                        CursorRenderMode.UNDERLINE -> {
+                            val underlineHeight = 2.dp.toPx().coerceAtLeast(1f)
+                            drawRect(
+                                color = cursorColor,
+                                topLeft = Offset(cursorX, cursorY + cellHeight - underlineHeight),
+                                size = Size(cellWidth, underlineHeight),
+                            )
+                        }
+                        CursorRenderMode.BEAM -> {
+                            val beamWidth = 2.dp.toPx().coerceAtLeast(1f)
+                            drawRect(
+                                color = cursorColor,
+                                topLeft = Offset(cursorX, cursorY),
+                                size = Size(beamWidth, cellHeight),
+                            )
+                        }
+                        CursorRenderMode.HIDDEN -> Unit
                     }
                 }
 
@@ -919,5 +927,30 @@ fun TerminalCanvas(
                         },
             )
         }
+    }
+}
+
+internal enum class CursorRenderMode {
+    HIDDEN,
+    HOLLOW_BLOCK,
+    FILLED_BLOCK,
+    UNDERLINE,
+    BEAM,
+}
+
+internal fun resolveCursorRenderMode(
+    cursorVisible: Boolean,
+    enabled: Boolean,
+    isFocused: Boolean,
+    cursorBlinkVisible: Boolean,
+    cursorStyle: TerminalCursorStyle,
+): CursorRenderMode {
+    if (!cursorVisible || !enabled) return CursorRenderMode.HIDDEN
+    if (!isFocused && cursorStyle == TerminalCursorStyle.BLOCK) return CursorRenderMode.HOLLOW_BLOCK
+    if (isFocused && !cursorBlinkVisible) return CursorRenderMode.HIDDEN
+    return when (cursorStyle) {
+        TerminalCursorStyle.BLOCK -> CursorRenderMode.FILLED_BLOCK
+        TerminalCursorStyle.UNDERLINE -> CursorRenderMode.UNDERLINE
+        TerminalCursorStyle.BEAM -> CursorRenderMode.BEAM
     }
 }

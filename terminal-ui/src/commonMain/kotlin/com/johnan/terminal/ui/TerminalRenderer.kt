@@ -601,19 +601,21 @@ fun TerminalRenderer(
                 modifier =
                     Modifier
                         .fillMaxSize()
-                        .onFocusChanged {
-                            if (!it.isFocused && composingText.isNotEmpty()) {
+                        .onFocusChanged { focusState ->
+                            val transition =
+                                resolveFocusTransition(
+                                    hasFocus = focusState.hasFocus,
+                                    focusInitialized = focusInitialized,
+                                    previousFocused = isFocusedState,
+                                    hasComposingText = composingText.isNotEmpty(),
+                                    focusReportingEnabled = currentTerminalState.focusReportingEnabled,
+                                )
+                            focusInitialized = true
+                            if (transition.shouldClearComposing) {
                                 composingText = ""
                             }
-                            if (!focusInitialized) {
-                                focusInitialized = true
-                                isFocusedState = it.isFocused
-                            } else if (isFocusedState != it.isFocused) {
-                                isFocusedState = it.isFocused
-                                if (terminalState.focusReportingEnabled) {
-                                    onInput(if (it.isFocused) "\u001B[I" else "\u001B[O")
-                                }
-                            }
+                            isFocusedState = transition.isFocused
+                            transition.focusReportSequence?.let(currentOnInput)
                         },
                 focusOnlySignal = localFocusOnlySignal,
                 suppressSoftKeyboardForMouse = config.gestures.suppressSoftKeyboardForMouse,
@@ -840,6 +842,47 @@ fun TerminalRenderer(
             )
         }
     }
+}
+
+internal data class FocusTransitionResult(
+    val isFocused: Boolean,
+    val shouldClearComposing: Boolean,
+    val focusReportSequence: String?,
+)
+
+internal fun resolveFocusTransition(
+    hasFocus: Boolean,
+    focusInitialized: Boolean,
+    previousFocused: Boolean,
+    hasComposingText: Boolean,
+    focusReportingEnabled: Boolean,
+): FocusTransitionResult {
+    val shouldClearComposing = !hasFocus && hasComposingText
+    if (!focusInitialized) {
+        return FocusTransitionResult(
+            isFocused = hasFocus,
+            shouldClearComposing = shouldClearComposing,
+            focusReportSequence = null,
+        )
+    }
+    if (previousFocused != hasFocus) {
+        val report =
+            if (focusReportingEnabled) {
+                if (hasFocus) "\u001B[I" else "\u001B[O"
+            } else {
+                null
+            }
+        return FocusTransitionResult(
+            isFocused = hasFocus,
+            shouldClearComposing = shouldClearComposing,
+            focusReportSequence = report,
+        )
+    }
+    return FocusTransitionResult(
+        isFocused = previousFocused,
+        shouldClearComposing = shouldClearComposing,
+        focusReportSequence = null,
+    )
 }
 
 /**
