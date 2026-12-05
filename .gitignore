@@ -114,7 +114,10 @@ marketing_site.zip
 .mise.xml
 .mise.toml.node-version
 kotlin-js-store/
-npm-package/
+npm-package/*
+!npm-package/package.json
+!npm-package/index.d.ts
+!npm-package/README.md
 
 # Rust Cargo build artifacts
 demo-rust/target/

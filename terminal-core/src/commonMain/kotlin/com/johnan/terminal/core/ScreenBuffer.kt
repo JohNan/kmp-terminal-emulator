@@ -225,6 +225,22 @@ class ScreenBuffer(
      */
     fun isRowWrapped(row: Int): Boolean = row in 0 until rows && buffer[row].isWrapped
 
+    /**
+     * Returns true if the scrollback row at [index] (`0 until scrollbackSize`) soft-wrapped into the next row.
+     */
+    fun isScrollbackRowWrapped(index: Int): Boolean =
+        index in scrollback.indices && scrollback[index].isWrapped
+
+    /**
+     * Returns true if the absolute line [absLine] (`0 until scrollbackSize + rows`) soft-wrapped into the next row.
+     */
+    fun isLineWrapped(absLine: Int): Boolean = when {
+        absLine < 0 -> false
+        absLine < scrollback.size -> scrollback[absLine].isWrapped
+        absLine < scrollback.size + rows -> buffer[absLine - scrollback.size].isWrapped
+        else -> false
+    }
+
     internal fun getTerminalRow(row: Int): TerminalRow = buffer[row]
 
     /**
@@ -496,8 +512,6 @@ class ScreenBuffer(
     internal fun getScrollbackRow(index: Int): Array<TerminalCell> = scrollback[index].copyOf()
 
     internal fun getScrollbackTerminalRow(index: Int): TerminalRow = scrollback[index]
-
-    internal fun isScrollbackRowWrapped(index: Int): Boolean = scrollback.getOrNull(index)?.isWrapped ?: false
 
     private fun cleanPairedHalf(row: TerminalRow, col: Int) {
         if (col < 0 || col >= cols) return

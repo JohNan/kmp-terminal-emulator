@@ -5,33 +5,22 @@ echo "Building production WebAssembly bundle..."
 mise exec -- ./gradlew :demo-web:wasmJsBrowserDistribution --no-daemon
 
 echo "Preparing npm package directory..."
-rm -rf npm-package
 mkdir -p npm-package
+rm -rf npm-package/*.wasm npm-package/demo-web.js* npm-package/composeResources npm-package/index.html
 
 # Copy build outputs
 cp -r demo-web/build/dist/wasmJs/productionExecutable/* npm-package/
 
-# Create package.json inside the npm package
-cat <<EOF > npm-package/package.json
-{
-  "name": "@JohNan/kmp-terminal",
-  "version": "0.3.0",
-  "description": "Kotlin Multiplatform Terminal Emulator compiled to WebAssembly",
-  "main": "demo-web.js",
-  "files": [
-    "demo-web.js",
-    "*.wasm",
-    "composeResources/**/*"
-  ],
-  "publishConfig": {
-    "registry": "https://npm.pkg.github.com"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git@github.com:JohNan/kmp-terminal-emulator.git"
-  }
-}
-EOF
+# Resolve package version from latest git tag (strip leading 'v' and pre-release suffix)
+LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
+if [ -z "$LATEST_TAG" ] || [ "$LATEST_TAG" = "null" ]; then
+  VERSION_NAME="1.1.0"
+else
+  VERSION_NAME="${LATEST_TAG#v}"
+  VERSION_NAME="${VERSION_NAME%%-*}"
+fi
+
+npm --prefix npm-package pkg set version="$VERSION_NAME"
 
 # Create .npmrc for publishing
 cat <<EOF > npm-package/.npmrc
@@ -39,4 +28,4 @@ cat <<EOF > npm-package/.npmrc
 //npm.pkg.github.com/:_authToken=\${GH_TOKEN_PKG}
 EOF
 
-echo "NPM Package prepared under npm-package/!"
+echo "NPM Package prepared under npm-package/ (version $VERSION_NAME)!"

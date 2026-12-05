@@ -6,6 +6,7 @@ import com.johnan.terminal.core.TerminalEmulator
 import com.johnan.terminal.core.TerminalPalette
 import com.johnan.terminal.core.UnderlineStyle
 import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.IntVar
@@ -31,6 +32,14 @@ class TerminalNativeBridgeTest {
 
     private fun MemScope.allocString(str: String): CPointer<ByteVar> =
         allocBytes(str.encodeToByteArray())
+
+    private fun MemScope.feedText(
+        handle: COpaquePointer,
+        text: String,
+    ) {
+        val bytes = text.encodeToByteArray()
+        terminalProcessBytes(handle, allocBytes(bytes), bytes.size)
+    }
 
     @Test
     fun testTerminalCreateAndProperties() {
@@ -549,6 +558,303 @@ class TerminalNativeBridgeTest {
             val styleOrdinal = (attrs and TerminalEmulator.ATTR_UNDERLINE_STYLE_MASK) shr
                 TerminalEmulator.ATTR_UNDERLINE_STYLE_SHIFT
             assertEquals(UnderlineStyle.CURLY.ordinal, styleOrdinal)
+        } finally {
+            terminalDestroy(handle)
+        }
+    }
+
+    @Test
+    fun testTerminalProgressFfi() = memScoped {
+        val handle = terminalCreate(rows = 5, cols = 20, maxScrollback = 10, osc52PolicyOrdinal = 0)
+        try {
+            assertEquals(0, terminalGetProgressState(handle))
+            assertEquals(-1, terminalGetProgressValue(handle))
+
+            // Normal 50%
+            feedText(handle, "\u001B]9;4;1;50\u0007")
+            assertEquals(1, terminalGetProgressState(handle))
+            assertEquals(50, terminalGetProgressValue(handle))
+
+            // Error 75%
+            feedText(handle, "\u001B]9;4;2;75\u0007")
+            assertEquals(2, terminalGetProgressState(handle))
+            assertEquals(75, terminalGetProgressValue(handle))
+
+            // Indeterminate
+            feedText(handle, "\u001B]9;4;3\u0007")
+            assertEquals(3, terminalGetProgressState(handle))
+            assertEquals(-1, terminalGetProgressValue(handle))
+
+            // Paused 25%
+            feedText(handle, "\u001B]9;4;4;25\u0007")
+            assertEquals(4, terminalGetProgressState(handle))
+            assertEquals(25, terminalGetProgressValue(handle))
+
+            // Clear progress (state 0)
+            feedText(handle, "\u001B]9;4;0\u0007")
+            assertEquals(0, terminalGetProgressState(handle))
+            assertEquals(-1, terminalGetProgressValue(handle))
+        } finally {
+            terminalDestroy(handle)
+        }
+    }
+
+    @Test
+    fun testTerminalThemeReportingFfi() = memScoped {
+        val handle = terminalCreate(rows = 5, cols = 20, maxScrollback = 10, osc52PolicyOrdinal = 0)
+        try {
+            assertEquals(0, terminalIsThemeReportingEnabled(handle))
+            assertEquals(1, terminalIsDarkTheme(handle))
+
+            val outBuf = allocArray<ByteVar>(32)
+            // When disabled, reportThemeChanged still updates isDarkTheme but returns -1
+            assertEquals(-1, terminalReportThemeChanged(handle, 0, outBuf, 32))
+            assertEquals(0, terminalIsDarkTheme(handle))
+            assertEquals(-1, terminalDrainResponse(handle, null, 0))
+
+            // Enable DEC 2031 theme reporting
+            feedText(handle, "\u001B[?2031h")
+            assertEquals(1, terminalIsThemeReportingEnabled(handle))
+
+            // CSI ? 996 n queries current theme -> DSR ?997;2n (light)
+            feedText(handle, "\u001B[?996n")
+            val dsrLen = terminalDrainResponse(handle, outBuf, 32)
+            assertEquals(9, dsrLen)
+            assertEquals("\u001B[?997;2n", outBuf.readBytes(dsrLen).decodeToString())
+
+            // Single call to terminalReportThemeChanged switches to dark and returns \u001B[?997;1n once
+            val repLen = terminalReportThemeChanged(handle, 1, outBuf, 32)
+            assertEquals(9, repLen)
+            assertEquals("\u001B[?997;1n", outBuf.readBytes(repLen).decodeToString())
+            assertEquals(1, terminalIsDarkTheme(handle))
+
+            // Verify response buffer received exactly one sequence
+            val drained = terminalDrainResponse(handle, outBuf, 32)
+            assertEquals(9, drained)
+            assertEquals("\u001B[?997;1n", outBuf.readBytes(drained).decodeToString())
+
+            // Disable DEC 2031
+            feedText(handle, "\u001B[?2031l")
+            assertEquals(0, terminalIsThemeReportingEnabled(handle))
+        } finally {
+            terminalDestroy(handle)
+        }
+    }
+
+    @Test
+    fun testTerminalRegexAndMultilineSearchFfi() = memScoped {
+        val handle = terminalCreate(rows = 6, cols = 4, maxScrollback = 10, osc52PolicyOrdinal = 0)
+        try {
+            val errBuf = allocArray<ByteVar>(256)
+            val validPattern = "foo[0-9]+"
+            val validBytes = validPattern.encodeToByteArray()
+            assertEquals(
+                -1,
+                terminalValidateSearchRegex(allocBytes(validBytes), validBytes.size, errBuf, 256),
+            )
+
+            val invalidPattern = "[unclosed"
+            val invalidBytes = invalidPattern.encodeToByteArray()
+            val errLen = terminalValidateSearchRegex(
+                allocBytes(invalidBytes),
+                invalidBytes.size,
+                errBuf,
+                256,
+            )
+            assertTrue(errLen > 0)
+
+            val matchBuf = allocArray<IntVar>(16 * 4)
+            // Invalid regex with useRegex flag (2) returns -1
+            assertEquals(
+                -1,
+                terminalSearch(handle, allocBytes(invalidBytes), invalidBytes.size, 2, matchBuf, 16),
+            )
+
+            // Row 0..1: "abcdef" wraps at col 4 -> row 0 "abcd" (wrapped), row 1 "ef"
+            // Row 2..3: "foo1" + "23  " -> let's test simpler rows: resize to 10 cols
+            terminalResize(handle, rows = 6, cols = 20)
+            // Row 0: "word a_word word2"
+            // Row 1..2: "12345678901234567890" wraps into "abcdef" (wait: 20 cols)
+            feedText(handle, "word a_word Word2\r\n")
+            // Resize back? Instead, write 20 chars to wrap onto row 2
+            feedText(handle, "012345678901234567ab")
+            feedText(handle, "cdef foo123 foo456")
+
+            // Case-sensitive (flags = 0) vs ignore-case (flags = 1)
+            val wordBytes = "WORD".encodeToByteArray()
+            assertEquals(0, terminalSearch(handle, allocBytes(wordBytes), wordBytes.size, 0, matchBuf, 16))
+            assertEquals(3, terminalSearch(handle, allocBytes(wordBytes), wordBytes.size, 1, matchBuf, 16))
+
+            // Whole-word + ignore-case (flags = 1 | 4 = 5) matches only standalone "word" at (0,0..4)
+            val wholeCount = terminalSearch(handle, allocBytes(wordBytes), wordBytes.size, 5, matchBuf, 16)
+            assertEquals(1, wholeCount)
+            assertEquals(0, matchBuf[0])
+            assertEquals(0, matchBuf[1])
+            assertEquals(0, matchBuf[2])
+            assertEquals(4, matchBuf[3])
+
+            // Regex search (flags = 2): "foo\\d+"
+            val regexBytes = "foo\\d+".encodeToByteArray()
+            val regexCount = terminalSearch(handle, allocBytes(regexBytes), regexBytes.size, 2, matchBuf, 16)
+            assertEquals(2, regexCount)
+            assertEquals(2, matchBuf[0])
+            assertEquals(5, matchBuf[1])
+            assertEquals(2, matchBuf[2])
+            assertEquals(11, matchBuf[3])
+            assertEquals(2, matchBuf[4])
+            assertEquals(12, matchBuf[5])
+            assertEquals(2, matchBuf[6])
+            assertEquals(18, matchBuf[7])
+
+            // Wrapped multi-line match spanning row 1 col 18..20 and row 2 col 0..4
+            val multiBytes = "abcdef".encodeToByteArray()
+            val multiCount = terminalSearch(handle, allocBytes(multiBytes), multiBytes.size, 0, matchBuf, 16)
+            assertEquals(1, multiCount)
+            assertEquals(1, matchBuf[0])
+            assertEquals(18, matchBuf[1])
+            assertEquals(2, matchBuf[2])
+            assertEquals(4, matchBuf[3])
+        } finally {
+            terminalDestroy(handle)
+        }
+    }
+
+    @Test
+    fun testTerminalGraphemeClusterExtractionFfi() = memScoped {
+        val handle = terminalCreate(rows = 2, cols = 10, maxScrollback = 10, osc52PolicyOrdinal = 0)
+        try {
+            assertEquals(1, terminalIsGraphemeClusteringEnabled(handle))
+
+            val accent = "e\u0301"
+            val zwjFamily = "👨\u200D👩\u200D👧"
+            val rocket = "🚀"
+            feedText(handle, "$accent$zwjFamily$rocket")
+
+            val bufSize = 20 * 4
+            val gridBuf = allocArray<IntVar>(bufSize)
+            val viewBuf = allocArray<IntVar>(bufSize)
+            assertEquals(20, terminalReadGrid(handle, gridBuf, 20, 0))
+            assertEquals(20, terminalReadViewport(handle, viewBuf, 20, 0, 0))
+
+            // Cell 0 ('e' + combining acute) has ATTR_HAS_EXTRA_CLUSTER
+            assertTrue((gridBuf[3] and TerminalEmulator.ATTR_HAS_EXTRA_CLUSTER) != 0)
+            assertTrue((viewBuf[3] and TerminalEmulator.ATTR_HAS_EXTRA_CLUSTER) != 0)
+            // Cell 1 (ZWJ family emoji, wide) has ATTR_HAS_EXTRA_CLUSTER, cell 2 is spacer
+            assertTrue((gridBuf[7] and TerminalEmulator.ATTR_HAS_EXTRA_CLUSTER) != 0)
+            assertTrue((viewBuf[7] and TerminalEmulator.ATTR_HAS_EXTRA_CLUSTER) != 0)
+            assertTrue((gridBuf[11] and TerminalEmulator.ATTR_WIDE_SPACER) != 0)
+            // Cell 3 (rocket without extra cluster) does not have ATTR_HAS_EXTRA_CLUSTER
+            assertEquals(0, gridBuf[15] and TerminalEmulator.ATTR_HAS_EXTRA_CLUSTER)
+
+            val outUtf8 = allocArray<ByteVar>(64)
+            val accentLen = terminalGetCellGrapheme(handle, 0, 0, 0, outUtf8, 64)
+            assertEquals(accent.encodeToByteArray().size, accentLen)
+            assertEquals(accent, outUtf8.readBytes(accentLen).decodeToString())
+
+            val zwjLen = terminalGetCellGrapheme(handle, 0, 1, 0, outUtf8, 64)
+            assertEquals(zwjFamily.encodeToByteArray().size, zwjLen)
+            assertEquals(zwjFamily, outUtf8.readBytes(zwjLen).decodeToString())
+
+            // Wide spacer cell returns 0
+            assertEquals(0, terminalGetCellGrapheme(handle, 0, 2, 0, outUtf8, 64))
+
+            // Out-of-bounds returns -1
+            assertEquals(-1, terminalGetCellGrapheme(handle, -1, 0, 0, outUtf8, 64))
+            assertEquals(-1, terminalGetCellGrapheme(handle, 2, 0, 0, outUtf8, 64))
+            assertEquals(-1, terminalGetCellGrapheme(handle, 0, -1, 0, outUtf8, 64))
+            assertEquals(-1, terminalGetCellGrapheme(handle, 0, 10, 0, outUtf8, 64))
+
+            // Push row 0 into scrollback and verify scrollbackOffset lookup
+            feedText(handle, "\r\nLine1\r\nLine2")
+            assertTrue(terminalGetScrollbackSize(handle) >= 1)
+            val sbLen = terminalGetCellGrapheme(handle, 0, 0, 1, outUtf8, 64)
+            assertEquals(accent.encodeToByteArray().size, sbLen)
+            assertEquals(accent, outUtf8.readBytes(sbLen).decodeToString())
+
+            // Toggle DEC 2027 grapheme clustering off and back on
+            feedText(handle, "\u001B[?2027l")
+            assertEquals(0, terminalIsGraphemeClusteringEnabled(handle))
+            feedText(handle, "\u001B[?2027h")
+            assertEquals(1, terminalIsGraphemeClusteringEnabled(handle))
+        } finally {
+            terminalDestroy(handle)
+        }
+    }
+
+    @Test
+    fun testTerminalDynamicPaletteRgbFfi() = memScoped {
+        val handle = terminalCreate(rows = 5, cols = 20, maxScrollback = 10, osc52PolicyOrdinal = 0)
+        try {
+            assertEquals(-1, terminalGetDynamicForegroundRgb(handle))
+            assertEquals(-1, terminalGetDynamicBackgroundRgb(handle))
+            assertEquals(-1, terminalGetDynamicCursorRgb(handle))
+            assertEquals(-1, terminalGetDynamicPaletteRgb(handle, 1))
+            assertEquals(-1, terminalGetEffectivePaletteRgb(handle, -1, 0))
+            assertEquals(-1, terminalGetEffectivePaletteRgb(handle, 256, 0))
+
+            assertEquals(TerminalPalette.DEFAULT.red, terminalGetEffectivePaletteRgb(handle, 1, 0))
+            assertEquals(TerminalPalette.NORD.red, terminalGetEffectivePaletteRgb(handle, 1, 4))
+
+            // Apply OSC 4, 10, 11, 12 overrides
+            feedText(
+                handle,
+                "\u001B]4;1;rgb:12/34/56\u0007" +
+                    "\u001B]10;rgb:aa/bb/cc\u0007" +
+                    "\u001B]11;rgb:11/22/33\u0007" +
+                    "\u001B]12;rgb:44/55/66\u0007",
+            )
+            assertEquals(0x123456, terminalGetDynamicPaletteRgb(handle, 1))
+            assertEquals(0x123456, terminalGetEffectivePaletteRgb(handle, 1, 0))
+            assertEquals(0x123456, terminalGetEffectivePaletteRgb(handle, 1, 4))
+            assertEquals(0xAABBCC, terminalGetDynamicForegroundRgb(handle))
+            assertEquals(0x112233, terminalGetDynamicBackgroundRgb(handle))
+            assertEquals(0x445566, terminalGetDynamicCursorRgb(handle))
+
+            // Reset via OSC 104, 110, 111, 112
+            feedText(handle, "\u001B]104;1\u0007\u001B]110\u0007\u001B]111\u0007\u001B]112\u0007")
+            assertEquals(-1, terminalGetDynamicPaletteRgb(handle, 1))
+            assertEquals(TerminalPalette.DEFAULT.red, terminalGetEffectivePaletteRgb(handle, 1, 0))
+            assertEquals(-1, terminalGetDynamicForegroundRgb(handle))
+            assertEquals(-1, terminalGetDynamicBackgroundRgb(handle))
+            assertEquals(-1, terminalGetDynamicCursorRgb(handle))
+        } finally {
+            terminalDestroy(handle)
+        }
+    }
+
+    @Test
+    fun testTerminalScrollbackWrappedFlagsFfi() = memScoped {
+        val handle = terminalCreate(rows = 2, cols = 4, maxScrollback = 10, osc52PolicyOrdinal = 0)
+        try {
+            // "123456\r\n" creates wrapped line "1234" + unwrapped "56", then "ABCDEF" wraps on active screen
+            // pushing "1234" (wrapped) and "56" (unwrapped) into scrollback.
+            feedText(handle, "123456\r\nABCDEF")
+
+            assertEquals(2, terminalGetScrollbackSize(handle))
+            assertEquals(1, terminalIsScrollbackRowWrapped(handle, 0))
+            assertEquals(0, terminalIsScrollbackRowWrapped(handle, 1))
+            assertEquals(0, terminalIsScrollbackRowWrapped(handle, -1))
+            assertEquals(0, terminalIsScrollbackRowWrapped(handle, 2))
+
+            assertEquals(1, terminalIsRowWrapped(handle, 0))
+            assertEquals(0, terminalIsRowWrapped(handle, 1))
+            assertEquals(0, terminalIsRowWrapped(handle, -1))
+            assertEquals(0, terminalIsRowWrapped(handle, 2))
+
+            // Absolute lines: 0 ("1234", wrapped), 1 ("56", unwrapped), 2 ("ABCD", wrapped), 3 ("EF", unwrapped)
+            assertEquals(1, terminalIsLineWrapped(handle, 0))
+            assertEquals(0, terminalIsLineWrapped(handle, 1))
+            assertEquals(1, terminalIsLineWrapped(handle, 2))
+            assertEquals(0, terminalIsLineWrapped(handle, 3))
+            assertEquals(0, terminalIsLineWrapped(handle, -1))
+            assertEquals(0, terminalIsLineWrapped(handle, 4))
+
+            // Viewport at scrollbackOffset = 2 starts at scrollback row 0 ("1234"), which has ATTR_ROW_WRAPPED
+            val viewBuf = allocArray<IntVar>(8 * 4)
+            assertEquals(8, terminalReadViewport(handle, viewBuf, 8, scrollbackOffset = 2, paletteOrdinal = 0))
+            assertTrue((viewBuf[3] and TerminalEmulator.ATTR_ROW_WRAPPED) != 0)
+            // Viewport row 1 ("56") is not wrapped
+            assertEquals(0, viewBuf[4 * 4 + 3] and TerminalEmulator.ATTR_ROW_WRAPPED)
         } finally {
             terminalDestroy(handle)
         }

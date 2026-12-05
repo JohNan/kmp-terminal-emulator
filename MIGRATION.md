@@ -23,6 +23,7 @@ This document provides explicit, recipe-driven before-and-after migration instru
 15. **Search Enhancements, `OSC 9;4` Progress Bar, `DEC Mode 2031` Theme Reporting & `OSC 133` Viewport Navigation**: Added `SearchOptions`, `validateSearchRegex`, `SearchState(..., options, regexError)` and multi-line wrapped / non-BMP search in `:terminal-core`, paired with `TerminalSearchBar`, `stepSearchMatchIndex`, `executeSearchState`, multi-row `SearchOverlay(..., cols)`, and `TerminalRenderer` (`onSearch`, `onSearchStateChange`, `onSearchOpen`, `Ctrl+F`/`Cmd+F`/`Ctrl+Shift+F`). Added `OSC 9;4` progress reporting (`TerminalProgress`, `TerminalProgressState`, `TerminalEmulator.progress`, `TerminalScreenState.progress`, `TerminalRenderOptimizationConfig.showProgressBar`). Added `DEC Mode 2031` & `CSI ? 996 n` dark/light theme reporting (`themeReportingEnabled`, `isDarkTheme`, `reportThemeChanged`, `TerminalRenderer.onThemeChanged`). Added `TerminalScreenState.extractLastCommandOutput()`, `TerminalPromptActions`, `TerminalShortcut`, prompt scroll/shortcut helpers, `TerminalRenderer` `onCopyLastCommandOutput` / `onPromptActionsAvailable`, and `Ctrl+Shift+Up`/`Down` prompt navigation.
 
 16. **DEC Sixel, Kitty Animations & Relative Placements, TUI `U=1` Passthrough, `OSC 22` Pointer Shapes, Pinch-to-Zoom, Hover-Only URL Pill, IME Composing & Accessibility**: Added pure-KMP `SixelDecoder` / `DecodedSixelImage` and `TerminalConfig.sixelGraphicsEnabled`, Kitty animation frames (`a=f`/`a=a`, `TerminalImageFrame`, `KittyAnimationState`) and relative placements (`P=`/`Q=`/`H=`/`V=` on `TerminalImagePlacement`), `:terminal-tui` `U=1` Kitty placeholder passthrough, `OSC 22` mouse pointer shapes (`TerminalPointerShape`, `TerminalEmulator.pointerShape`, `TerminalScreenState.pointerShape`), `TerminalGestureConfig.enablePinchToZoom` + `TerminalRenderer.onFontSizeChange`, hover-only URL underline & pill preview (`TerminalRenderOptimizationConfig.showUrlHoverPill`), inline IME composing overlay, and accessibility live-region semantics (`TerminalRenderOptimizationConfig.enableAccessibilityLiveRegion`).
+17. **Web/TS API & `@JohNan/kmp-terminal` Types, Expanded C-ABI / Rust FFI Parity, Scrollback Wrap Queries & Microbenchmarks**: Added [`npm-package/index.d.ts`](npm-package/index.d.ts) TypeScript definitions (`KmpTerminalConfig`, `KmpTerminalInstance`) and expanded `window.createKmpTerminal()` callbacks/methods (`onAttention`, `onProgress`, `onWorkingDirectoryChange`, `onPromptMark`, `search`, `getPromptMarks`, `extractLastCommandOutput`), brought C-ABI and `kmp-terminal-rs` to full protocol parity (`progress`, `theme_reporting_enabled`, `report_theme_changed`, `search`, `cell_grapheme`, `has_extra_cluster`, dynamic/effective palette RGB, `is_scrollback_row_wrapped`), exposed `ScreenBuffer.isScrollbackRowWrapped` / `isLineWrapped`, and added `mise run bench` (`CoreBenchmarkRunner.kt`, `UiBenchmarkRunner.kt`).
 
 ---
 
@@ -770,26 +771,25 @@ let exit_code = term.last_exit_code(); // Option<i32>
 let output = term.extract_last_command_output(); // Option<String>
 
 // Drain terminal responses (CPR cursor position, DA1 device attributes, etc.)
-let mut resp_buf = [0u8; 512];
-if let Some(resp) = term.drain_response(&mut resp_buf) {
-    println!("Response: {:?}", String::from_utf8_lossy(resp));
+if let Some(resp) = term.drain_response() {
+    println!("Response: {:?}", resp);
 }
 
 // Query active DECSCUSR cursor shape and Kitty Progressive Keyboard flags
 let shape: CursorShape = term.cursor_shape(); // CursorShape::Block, Underline, Beam
-let kitty_flags: u32 = term.kitty_keyboard_flags();
+let kitty_flags: i32 = term.kitty_keyboard_flags();
 
 // Encode key event via Kitty progressive keyboard protocol
-let encoded: Option<String> = term.encode_key_event(b'x' as i32, 0, 1, 0, None);
+let encoded: String = term.encode_key_event(b'x' as i32, 0, 1);
 
 // Read cell grid with styled underline and overline support
 let mut cells = vec![PackedCell::default(); (term.rows() * term.cols()) as usize];
 let count = term.read_grid_into(&mut cells, Palette::Default);
 
 for cell in &cells[..count] {
-    let ul_style: UnderlineStyle = cell.underline_style();
+    let ul_style: UnderlineStyle = cell.attrs().underline_style();
     let is_overline: bool = cell.attrs().overline();
-    let is_hyperlink: bool = cell.attrs().hyperlink();
+    let has_cluster: bool = cell.attrs().has_extra_cluster();
 }
 ```
 
@@ -881,7 +881,7 @@ val lineState = TerminalSelectionLogic.selectLine(row, cols)
 
 ---
 
-### Recipe 14: v1.1.x Cursor Lock/Blinking, Rendering Attributes, Tab Stops & Security Hardening
+### Recipe 22: v1.1.x Cursor Lock/Blinking, Rendering Attributes, Tab Stops & Security Hardening
 
 #### 1. `TerminalCursorConfig.lockStyle` & `TerminalScreenState` Cursor/Palette Fields
 - `TerminalCursorConfig` adds `val lockStyle: Boolean = false`. Leave `false` (default) to allow `DECSCUSR` to override the cursor shape at runtime, or set `lockStyle = true` inside `terminalUiConfig { cursor { ... } }` to pin the configured `style`:
@@ -906,7 +906,7 @@ val uiConfig = terminalUiConfig {
 
 ---
 
-### Recipe 15: Modular `terminal-ui` Renderer, Shared Glyph LRU Cache & Vector Glyphs (Track 2A)
+### Recipe 23: Modular `terminal-ui` Renderer, Shared Glyph LRU Cache & Vector Glyphs (Track 2A)
 
 - `TerminalCanvas` now caches measured glyph layouts in a shared bounded LRU `TerminalGlyphCache` (2,048 entries) and `TextStyle` variants in `TerminalStyleCache` (256 entries), eliminating per-batch `TextLayoutResult` duplication and per-frame `TextStyle.copy` / `TextDecoration` list allocations.
 - `TerminalRenderer` memoizes `"0".repeat(80)` cell metric measurement across recompositions.
@@ -914,7 +914,7 @@ val uiConfig = terminalUiConfig {
 
 ---
 
-### Recipe 16: Compact SoA `TerminalRow` Storage & `promptMarksVersion` Caching (Track 2B)
+### Recipe 24: Compact SoA `TerminalRow` Storage & `promptMarksVersion` Caching (Track 2B)
 
 - `ScreenBuffer` now exposes `val promptMarksVersion: Long` alongside `scrollbackVersion` and `graphicsVersion`; `TerminalEmulator.createScreenState()` caches `promptMarks` by version so frames without OSC 133 updates reuse the existing list reference.
 - Internal `TerminalRow` storage uses Struct-of-Arrays (SoA) primitive `IntArray` buffers (`codepoints`, `fgRaw`, `bgRaw`, `attrs`) with lazy sparse side-tables for `underlineColor`, `kittyPlaceholderInfo`, and `hyperlinkUrl`, and `TerminalColor` adds `RAW_COLOR_DEFAULT` / `fromRawColorInt(raw)` for zero-allocation round-tripping in `ScreenBuffer.writeText`, `writeCodepoint`, `search`, and `TerminalEmulator.packViewportCells`.
@@ -922,7 +922,7 @@ val uiConfig = terminalUiConfig {
 
 ---
 
-### Recipe 17: Unicode Grapheme Clusters & DEC Mode 2027
+### Recipe 25: Unicode Grapheme Clusters & DEC Mode 2027
 
 #### 1. Configuration, Cell Model & `UnicodeWidth` Segmentation
 
@@ -986,7 +986,7 @@ val ansi = TuiAnsiRenderer().render(surface)   // Emits base codepoint + extraCl
 
 ---
 
-### Recipe 18: Search Enhancements, `OSC 9;4` Progress, `DEC Mode 2031` Theme Reporting & `OSC 133` Prompt Navigation
+### Recipe 26: Search Enhancements, `OSC 9;4` Progress, `DEC Mode 2031` Theme Reporting & `OSC 133` Prompt Navigation
 
 #### 1. Regex, Whole-Word & Multi-Line Search (`SearchOptions` & `TerminalSearchBar`)
 
@@ -1034,18 +1034,38 @@ TerminalSearchBar(
     searchState = searchState,
     onQueryChange = { query ->
         searchState = executeSearchState(
-            currentState = searchState.copy(query = query),
+            current = searchState,
+            query = query,
+            options = searchState.options,
             search = { q, opts -> emulator.searchSync(q, opts) },
         )
     },
     onOptionsChange = { newOpts ->
         searchState = executeSearchState(
-            currentState = searchState.copy(options = newOpts),
+            current = searchState,
+            query = searchState.query,
+            options = newOpts,
             search = { q, opts -> emulator.searchSync(q, opts) },
         )
     },
-    onNextMatch = { searchState = stepSearchMatchIndex(searchState, delta = 1) },
-    onPreviousMatch = { searchState = stepSearchMatchIndex(searchState, delta = -1) },
+    onNextMatch = {
+        searchState = searchState.copy(
+            currentMatchIndex = stepSearchMatchIndex(
+                currentIndex = searchState.currentMatchIndex,
+                matchCount = searchState.matches.size,
+                forward = true,
+            ),
+        )
+    },
+    onPreviousMatch = {
+        searchState = searchState.copy(
+            currentMatchIndex = stepSearchMatchIndex(
+                currentIndex = searchState.currentMatchIndex,
+                matchCount = searchState.matches.size,
+                forward = false,
+            ),
+        )
+    },
     onClose = { searchState = searchState.copy(isVisible = false) },
 )
 
@@ -1181,7 +1201,7 @@ TerminalRenderer(
 
 ---
 
-### Recipe 19: DEC Sixel, Kitty Animations & Relative Placements, `OSC 22` Pointer Shapes, Pinch-to-Zoom, Hover-Only URL Pill, IME Composing & Accessibility
+### Recipe 27: DEC Sixel, Kitty Animations & Relative Placements, `OSC 22` Pointer Shapes, Pinch-to-Zoom, Hover-Only URL Pill, IME Composing & Accessibility
 
 #### 1. Behavior Change: Hover-Only URL Underlines & URL Hover Pill (`showUrlHoverPill`)
 
@@ -1286,3 +1306,53 @@ val uiConfig = terminalUiConfig {
 ```
 
 Active IME pre-edit text is rendered inline at the cursor position during composition, and `TerminalRenderer` exposes screen-reader semantics for viewport text and live output announcements.
+
+---
+
+### Recipe 28: `@JohNan/kmp-terminal` TypeScript Definitions, Expanded C-ABI / Rust FFI Parity, Scrollback Wrap Queries & Benchmarks
+
+#### 1. `@JohNan/kmp-terminal` TypeScript Definitions & Expanded Web API
+
+##### Before
+```ts
+// Only basic write/resize/focus/theme/cursor/fontSize methods; no typed callbacks or search/prompt APIs
+const term = window.createKmpTerminal!({
+  containerId: "compose-receiver",
+  rows: 24,
+  cols: 80,
+  onInput: (input: string) => sendToPty(input),
+});
+```
+
+##### After
+```ts
+import type { KmpTerminalConfig, KmpTerminalInstance } from "@JohNan/kmp-terminal";
+
+const config: KmpTerminalConfig = {
+  containerId: "compose-receiver",
+  rows: 24,
+  cols: 80,
+  onInput: (input) => sendToPty(input),
+  onAttention: (event) => console.log(event),
+  onProgress: (progress) => console.log(progress),
+  onWorkingDirectoryChange: (cwd) => console.log("CWD:", cwd),
+  onPromptMark: (mark) => console.log("Prompt mark:", mark),
+};
+
+const term: KmpTerminalInstance = window.createKmpTerminal!(config);
+const matches = term.search("error", { ignoreCase: true, useRegex: false, wholeWord: false });
+const marks = term.getPromptMarks();
+const lastOutput = term.extractLastCommandOutput();
+```
+
+#### 2. Expanded C-ABI & Rust FFI Protocol Parity (`kmp-terminal-rs`)
+
+`TerminalNativeBridge.kt` and `demo-rust/src/lib.rs` now expose full parity for `OSC 9;4` progress (`progress()`), `DEC Mode 2031` theme reporting (`theme_reporting_enabled()`, `is_dark_theme()`, `report_theme_changed(is_dark)`), regex/multi-line search (`search()`, `validate_search_regex()`), grapheme cluster extraction (`grapheme_clustering_enabled()`, `cell_grapheme(row, col)`, `viewport_cell_grapheme(row, col, scrollback_offset)`, `attrs().has_extra_cluster()`), dynamic/effective palette RGB (`dynamic_foreground_rgb()`, `dynamic_background_rgb()`, `dynamic_cursor_rgb()`, `dynamic_palette_rgb()`, `effective_palette_rgb()`), and scrollback soft-wrap queries (`is_row_wrapped()`, `is_scrollback_row_wrapped()`, `is_line_wrapped()`).
+
+#### 3. `ScreenBuffer.isScrollbackRowWrapped` & `isLineWrapped`
+
+`ScreenBuffer` adds public `isScrollbackRowWrapped(index)` and `isLineWrapped(absLine)` alongside `isRowWrapped(row)` so consumers can reconstruct wrapped logical lines across both scrollback history and the active screen.
+
+#### 4. JVM Microbenchmark Suite (`mise run bench`)
+
+Run `:terminal-core:bench` and `:terminal-ui:bench` via `mise run bench` (`CoreBenchmarkRunner.kt`, `UiBenchmarkRunner.kt`; both accept `--quick` and `--json`) to track `vtebench/*` parser throughput, 5K resize reflow, `48x160` `packGridToBuffer`, 10K SoA scrollback memory, and `terminal-ui` batching / LRU cache timings.

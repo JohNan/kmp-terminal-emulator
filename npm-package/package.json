@@ -1,0 +1,21 @@
+{
+  "name": "@JohNan/kmp-terminal",
+  "version": "1.1.0",
+  "description": "Kotlin Multiplatform Terminal Emulator compiled to WebAssembly",
+  "main": "demo-web.js",
+  "types": "index.d.ts",
+  "files": [
+    "demo-web.js",
+    "index.d.ts",
+    "README.md",
+    "*.wasm",
+    "composeResources/**/*"
+  ],
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git@github.com:JohNan/kmp-terminal-emulator.git"
+  }
+}
