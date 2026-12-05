@@ -1,8 +1,12 @@
 package com.johnan.terminal.tui
 
 import com.johnan.terminal.core.CursorShape
+import com.johnan.terminal.core.KITTY_PLACEHOLDER_CODEPOINT
+import com.johnan.terminal.core.KittyUnicodePlaceholders
 import com.johnan.terminal.core.TerminalCell
 import com.johnan.terminal.core.TerminalColor
+import com.johnan.terminal.core.TerminalImage
+import com.johnan.terminal.core.TerminalImagePlacement
 import com.johnan.terminal.core.TerminalPalette
 import com.johnan.terminal.core.TerminalScreenState
 import com.johnan.terminal.core.UnderlineStyle
@@ -58,6 +62,9 @@ class TuiSurface(
     private val underlineRgbArray = IntArray(totalCells) { -1 }
     private val hyperlinkArray = arrayOfNulls<String>(totalCells)
     private val extraClusterArray = arrayOfNulls<String>(totalCells)
+    private val kittyPlaceholderInfoArray = IntArray(totalCells)
+    private val kittyImages = LinkedHashMap<Int, TerminalImage>()
+    private val kittyVirtualPlacements = ArrayList<TerminalImagePlacement>()
 
     var cursorRow: Int = 0
     var cursorCol: Int = 0
@@ -80,6 +87,8 @@ class TuiSurface(
         underlineRgbArray.fill(-1)
         hyperlinkArray.fill(null)
         extraClusterArray.fill(null)
+        kittyPlaceholderInfoArray.fill(0)
+        clearKittyGraphics()
     }
 
     /**
@@ -96,6 +105,7 @@ class TuiSurface(
         underlineRgb: Int = -1,
         hyperlinkUrl: String? = null,
         extraCluster: String? = null,
+        kittyPlaceholderInfo: Int = 0,
     ) {
         if (row in 0 until rows && col in 0 until cols) {
             val index = row * cols + col
@@ -107,6 +117,7 @@ class TuiSurface(
             underlineRgbArray[index] = underlineRgb
             hyperlinkArray[index] = hyperlinkUrl
             extraClusterArray[index] = extraCluster
+            kittyPlaceholderInfoArray[index] = kittyPlaceholderInfo
         }
     }
 
@@ -133,6 +144,31 @@ class TuiSurface(
 
     fun getExtraCluster(row: Int, col: Int): String? =
         if (row in 0 until rows && col in 0 until cols) extraClusterArray[row * cols + col] else null
+
+    fun getKittyPlaceholderInfo(row: Int, col: Int): Int =
+        if (row in 0 until rows && col in 0 until cols) kittyPlaceholderInfoArray[row * cols + col] else 0
+
+    fun setKittyImage(image: TerminalImage) {
+        kittyImages[image.id] = image
+    }
+
+    fun addKittyVirtualPlacement(placement: TerminalImagePlacement) {
+        kittyVirtualPlacements.removeAll {
+            it.imageId == placement.imageId && it.placementId == placement.placementId
+        }
+        kittyVirtualPlacements.add(placement)
+    }
+
+    fun getKittyImages(): Map<Int, TerminalImage> =
+        if (kittyImages.isEmpty()) emptyMap() else LinkedHashMap(kittyImages)
+
+    fun getKittyVirtualPlacements(): List<TerminalImagePlacement> =
+        if (kittyVirtualPlacements.isEmpty()) emptyList() else kittyVirtualPlacements.toList()
+
+    fun clearKittyGraphics() {
+        kittyImages.clear()
+        kittyVirtualPlacements.clear()
+    }
 
     fun getGlyphString(row: Int, col: Int): String {
         if (row !in 0 until rows || col !in 0 until cols) return ""
@@ -265,6 +301,7 @@ class TuiSurface(
         val startLine = maxOf(0, state.scrollback.size - scrollOffset)
         val renderHeight = minOf(height, rows - destRow)
         val renderWidth = minOf(width, cols - destCol)
+        var referencedKittyImageIds: HashSet<Int>? = null
 
         for (r in 0 until renderHeight) {
             val lineIndex = startLine + r
@@ -275,12 +312,26 @@ class TuiSurface(
 
             for (c in 0 until renderWidth) {
                 val cell = terminalRow?.getOrNull(c) ?: TerminalCell.EMPTY
-                val fg = resolveBlitColor(
-                    cell.getEffectiveForegroundColor(),
-                    palette,
-                    state,
-                    isBackground = cell.reverse,
-                )
+                val isPlaceholder = !cell.isWideSpacer && cell.codepoint == KITTY_PLACEHOLDER_CODEPOINT
+                val fg = if (isPlaceholder) {
+                    val imageId = KittyUnicodePlaceholders.resolveImageId(
+                        cell.foregroundColor,
+                        cell.kittyPlaceholderInfo,
+                    )
+                    if (imageId > 0) {
+                        val ids = referencedKittyImageIds
+                            ?: HashSet<Int>().also { referencedKittyImageIds = it }
+                        ids.add(imageId)
+                    }
+                    imageId and 0x00FF_FFFF
+                } else {
+                    resolveBlitColor(
+                        cell.getEffectiveForegroundColor(),
+                        palette,
+                        state,
+                        isBackground = cell.reverse,
+                    )
+                }
                 val bg = resolveBlitColor(
                     cell.getEffectiveBackgroundColor(),
                     palette,
@@ -300,7 +351,10 @@ class TuiSurface(
                     style = TuiCellStyle.withUnderlineStyle(style, cell.underlineStyle)
                 }
 
-                val ulRgb = if (cell.underlineColor === TerminalColor.Default) {
+                val ulRgb = if (isPlaceholder) {
+                    val placementId = KittyUnicodePlaceholders.resolvePlacementId(cell.underlineColor)
+                    if (placementId > 0) (placementId and 0x00FF_FFFF) else -1
+                } else if (cell.underlineColor === TerminalColor.Default) {
                     -1
                 } else {
                     resolveBlitColor(cell.underlineColor, palette, state, isBackground = false)
@@ -325,8 +379,22 @@ class TuiSurface(
                     underlineRgb = ulRgb,
                     hyperlinkUrl = cell.hyperlinkUrl,
                     extraCluster = if (cell.isWideSpacer) null else cell.extraCluster,
+                    kittyPlaceholderInfo = if (isPlaceholder) cell.kittyPlaceholderInfo else 0,
                 )
             }
+        }
+
+        if (state.imagePlacements.isNotEmpty()) {
+            for (i in 0 until state.imagePlacements.size) {
+                val p = state.imagePlacements[i]
+                if (p.isVirtual) {
+                    addKittyVirtualPlacement(p)
+                    state.images[p.imageId]?.let { setKittyImage(it) }
+                }
+            }
+        }
+        referencedKittyImageIds?.forEach { imgId ->
+            state.images[imgId]?.let { setKittyImage(it) }
         }
 
         if (scrollOffset == 0 && state.cursorVisible) {
@@ -417,6 +485,11 @@ class TuiSurface(
         other.underlineRgbArray.copyInto(underlineRgbArray, 0, 0, count)
         other.hyperlinkArray.copyInto(hyperlinkArray, 0, 0, count)
         other.extraClusterArray.copyInto(extraClusterArray, 0, 0, count)
+        other.kittyPlaceholderInfoArray.copyInto(kittyPlaceholderInfoArray, 0, 0, count)
+        kittyImages.clear()
+        kittyImages.putAll(other.kittyImages)
+        kittyVirtualPlacements.clear()
+        kittyVirtualPlacements.addAll(other.kittyVirtualPlacements)
         cursorRow = other.cursorRow
         cursorCol = other.cursorCol
         cursorVisible = other.cursorVisible

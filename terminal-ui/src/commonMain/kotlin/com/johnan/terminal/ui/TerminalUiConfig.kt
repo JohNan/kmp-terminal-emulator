@@ -58,6 +58,9 @@ data class TerminalGestureConfig(
     val enableMouseDirectSelection: Boolean = true,
     val suppressSoftKeyboardForMouse: Boolean = true,
     val mouseWheelLinesPerStep: Int = 3,
+    val enablePinchToZoom: Boolean = true,
+    val minFontSizeSp: Float = 8f,
+    val maxFontSizeSp: Float = 32f,
 )
 
 /**
@@ -79,6 +82,9 @@ data class TerminalRenderOptimizationConfig(
     val contentPadding: PaddingValues = PaddingValues(0.dp),
     val showPromptMarks: Boolean = true,
     val showProgressBar: Boolean = true,
+    val showUrlHoverPill: Boolean = true,
+    val enableAccessibilityLiveRegion: Boolean = true,
+    val accessibilityAnnouncementThrottleMs: Long = 500L,
 )
 
 /**
@@ -148,6 +154,9 @@ class TerminalUiConfigBuilder {
             enableMouseDirectSelection = gestures.enableMouseDirectSelection
             suppressSoftKeyboardForMouse = gestures.suppressSoftKeyboardForMouse
             mouseWheelLinesPerStep = gestures.mouseWheelLinesPerStep
+            enablePinchToZoom = gestures.enablePinchToZoom
+            minFontSizeSp = gestures.minFontSizeSp
+            maxFontSizeSp = gestures.maxFontSizeSp
         }
         builder.init()
         gestures = builder.build()
@@ -169,6 +178,9 @@ class TerminalUiConfigBuilder {
             contentPadding = render.contentPadding
             showPromptMarks = render.showPromptMarks
             showProgressBar = render.showProgressBar
+            showUrlHoverPill = render.showUrlHoverPill
+            enableAccessibilityLiveRegion = render.enableAccessibilityLiveRegion
+            accessibilityAnnouncementThrottleMs = render.accessibilityAnnouncementThrottleMs
         }
         builder.init()
         render = builder.build()
@@ -214,6 +226,9 @@ class TerminalGestureConfigBuilder {
     var enableMouseDirectSelection: Boolean = true
     var suppressSoftKeyboardForMouse: Boolean = true
     var mouseWheelLinesPerStep: Int = 3
+    var enablePinchToZoom: Boolean = true
+    var minFontSizeSp: Float = 8f
+    var maxFontSizeSp: Float = 32f
 
     fun build() =
         TerminalGestureConfig(
@@ -226,6 +241,9 @@ class TerminalGestureConfigBuilder {
             enableMouseDirectSelection = enableMouseDirectSelection,
             suppressSoftKeyboardForMouse = suppressSoftKeyboardForMouse,
             mouseWheelLinesPerStep = mouseWheelLinesPerStep,
+            enablePinchToZoom = enablePinchToZoom,
+            minFontSizeSp = minFontSizeSp,
+            maxFontSizeSp = maxFontSizeSp,
         )
 }
 
@@ -242,6 +260,9 @@ class TerminalRenderOptimizationConfigBuilder {
     var contentPadding: PaddingValues = PaddingValues(0.dp)
     var showPromptMarks: Boolean = true
     var showProgressBar: Boolean = true
+    var showUrlHoverPill: Boolean = true
+    var enableAccessibilityLiveRegion: Boolean = true
+    var accessibilityAnnouncementThrottleMs: Long = 500L
 
     fun build() =
         TerminalRenderOptimizationConfig(
@@ -249,6 +270,9 @@ class TerminalRenderOptimizationConfigBuilder {
             contentPadding = contentPadding,
             showPromptMarks = showPromptMarks,
             showProgressBar = showProgressBar,
+            showUrlHoverPill = showUrlHoverPill,
+            enableAccessibilityLiveRegion = enableAccessibilityLiveRegion,
+            accessibilityAnnouncementThrottleMs = accessibilityAnnouncementThrottleMs,
         )
 }
 

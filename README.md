@@ -143,9 +143,9 @@ A secure, high-performance Android SSH & SFTP client with hardware-backed encryp
 ## Key Features
 
 - **Decoupled Tiered Architecture**: 
-  - `:terminal-core`: Pure Kotlin multiplatform terminal state machine, screen buffer, ANSI/VT100 parser, `TerminalPalette`, and text selection models (`TerminalSelection`, `TerminalSelectionLogic`, `PointerMouseEvent`, `MouseButton`). Zero UI dependencies. Compiles to native C-ABI shared (`libterminal_core.so` / `libterminal_core.dylib`) and static (`libterminal_core.a`) libraries on Linux and macOS.
-  - `:terminal-ui`: Hardware-accelerated Compose Multiplatform canvas renderer, desktop mouse & touch gesture recognizers, platform-native input capture with mouse soft-keyboard suppression, selection overlays, `TerminalSearchBar` & multi-row `SearchOverlay`, `OSC 9;4` top progress bar, `DEC Mode 2031` dark/light theme reporting, `OSC 133` prompt mark gutter indicators & viewport navigation (`TerminalPromptActions`), toolbar key bars, automatic DECSCUSR dynamic cursor shape mapping, OSC 10/11/12 live color overrides, cluster-aware `TerminalGlyphCache` LRU, and Kitty Progressive Keyboard + xterm hardware modifier input dispatch.
-  - `:terminal-tui`: Low-allocation differential ANSI terminal UI renderer, 24-bit TrueColor, offscreen grid surface (`TuiSurface`) with full UAX #29 grapheme cluster tracking (`extraCluster`, `getGlyphString`), extended underline styles (`UnderlineStyle` / SGR `4:x`), 24-bit underline RGB (SGR `58;2;r;g;b`), overline (SGR `53`), OSC 8 explicit hyperlinks, and raw VT100 / SGR input parser (`TuiInputParser`).
+  - `:terminal-core`: Pure Kotlin multiplatform terminal state machine, screen buffer, ANSI/VT100 parser, `TerminalPalette`, `SixelDecoder`, `TerminalPointerShape`, and text selection models (`TerminalSelection`, `TerminalSelectionLogic`, `PointerMouseEvent`, `MouseButton`). Zero UI dependencies. Compiles to native C-ABI shared (`libterminal_core.so` / `libterminal_core.dylib`) and static (`libterminal_core.a`) libraries on Linux and macOS.
+  - `:terminal-ui`: Hardware-accelerated Compose Multiplatform canvas renderer, desktop mouse & touch gesture recognizers (including pinch-to-zoom via `enablePinchToZoom` / `onFontSizeChange`), platform-native input capture with inline IME composing overlay & mouse soft-keyboard suppression, selection overlays, `TerminalSearchBar` & multi-row `SearchOverlay`, `OSC 9;4` top progress bar, `DEC Mode 2031` dark/light theme reporting, `OSC 133` prompt mark gutter indicators & viewport navigation (`TerminalPromptActions`), `OSC 22` pointer shapes (`TerminalPointerShape`), hover-only URL underline & pill preview (`showUrlHoverPill`), accessibility semantics & live-region announcements (`enableAccessibilityLiveRegion`), toolbar key bars, automatic DECSCUSR dynamic cursor shape mapping, OSC 10/11/12 live color overrides, cluster-aware `TerminalGlyphCache` LRU, and Kitty Progressive Keyboard + xterm hardware modifier input dispatch.
+  - `:terminal-tui`: Low-allocation differential ANSI terminal UI renderer, 24-bit TrueColor, offscreen grid surface (`TuiSurface`) with full UAX #29 grapheme cluster tracking (`extraCluster`, `getGlyphString`), Kitty `U=1` Unicode placeholder (`U+10EEEE`) passthrough, extended underline styles (`UnderlineStyle` / SGR `4:x`), 24-bit underline RGB (SGR `58;2;r;g;b`), overline (SGR `53`), OSC 8 explicit hyperlinks, and raw VT100 / SGR input parser (`TuiInputParser`).
 - **Native C-ABI & Zero-Allocation FFI Interop**:
   - Direct C-ABI dynamic and static library exports from `:terminal-core` for non-JVM / non-Compose runtimes.
   - Additive synchronous execution APIs (`processOutputSync`, `resizeSync`, `clearSync`, `resetSync`, `searchSync`).
@@ -190,12 +190,14 @@ A secure, high-performance Android SSH & SFTP client with hardware-backed encryp
   - **OSC 104 / 110 / 111 / 112 Color Resets**: Restores original palette definitions dynamically for indexed colors (`OSC 104 [; <idx>]`), foreground (`OSC 110`), background (`OSC 111`), and cursor (`OSC 112`).
   - **DCS Capability Negotiation (XTGETTCAP `DCS + q`)**: Terminal capability query support returning hex-encoded key-value pairs for `TN` (`xterm-256color`), `Co` (`256`), `RGB`/`Tc` (TrueColor), `Smulx` (styled underlines), `Setulc` (underline color), `Sync` (synchronized output), and `Ms` (OSC 52 clipboard).
   - **DCS Request Status String (DECRQSS `DCS $ q`)**: Reports active terminal modes and graphic renditions (`m`), 1-indexed scrolling margins (`r`), and active cursor shape (` q`).
-- **Kitty Graphics Protocol & Unicode Placeholders**:
+- **Kitty Graphics Protocol, DEC Sixel & Unicode Placeholders**:
   - Full APC control sequence handling (`\e_G...;\e\`) for inline images with hardware-accelerated canvas rendering.
+  - **DEC Sixel Graphics (`DCS P1;P2;P3 q <data> ST`)**: Pure-KMP two-pass `SixelDecoder` (`DecodedSixelImage`) supporting RGB/HLS color registers, repeat counts (`!`), raster attributes (`"`), and transparent background selection (`P2 = 1`), configurable via `TerminalConfig.sixelGraphicsEnabled`.
   - Protocol formats: 24-bit RGB (`f=24`), 32-bit RGBA (`f=32`), and pure KMP zero-dependency PNG (`f=100`).
   - Compression: Pure Kotlin RFC 1950/1951 Deflate/zlib decompressor (`o=z`) supporting single-chunk and multi-chunk (`m=1`/`m=0`) transfers.
-  - Control commands: Transmit (`a=t`), Transmit & Display (`a=T`), Place (`a=p`), Delete (`a=d`), and Query (`a=q`).
-  - Unicode Placeholders (`U=1`, `U+10EEEE`) using the canonical 297-diacritic encoding table for seamless scrolling and reflow inside `tmux` and `zellij`.
+  - Control commands: Transmit (`a=t`), Transmit & Display (`a=T`), Place (`a=p`), Animation Frame (`a=f`), Animation Control (`a=a`), Delete (`a=d`), and Query (`a=q`).
+  - **Animated Images & Relative Placements**: Supports frame composition (`TerminalImageFrame`, `KittyAnimationState`: `STOPPED`, `LOADING`, `RUNNING`, loop counts) and relative parent/child cell offsets (`P=`, `Q=`, `H=`, `V=` in `TerminalImagePlacement`) with cycle detection.
+  - **Unicode Placeholders & TUI `U=1` Passthrough**: `U=1`, `U+10EEEE` using the canonical 297-diacritic encoding table for seamless scrolling and reflow inside `tmux`, `zellij`, and `:terminal-tui` surfaces/renderers.
   - Layering and z-index ordering: 3-pass draw loop respecting negative, background, text, and overlay z-indices.
   - Safety & Geometry: Configurable `maxImageMemoryBytes` with automatic LRU texture eviction, inflation bomb protection, and subpixel cell geometry via `setCellDimensionsPx`.
 - **Kitty Progressive Keyboard Protocol**:
@@ -207,8 +209,10 @@ A secure, high-performance Android SSH & SFTP client with hardware-backed encryp
   - UI input dispatch: `:terminal-ui` `applyModifierToChar` and `handleHardwareKeyEvent` accept `kittyKeyboardFlags` to transparently emit unambiguous escape codes (`\e[<code-point>;<modifiers>u`).
   - TUI integration: `:terminal-tui` `TuiInputParser` parses `CSI u` sequences and functional keys with `:<eventType>` sub-parameters, and encodes keys using `toAnsiSequence(..., kittyKeyboardFlags = flags)`.
 - **Mobile & Desktop Responsive Features**:
-  - Soft keyboard modifier toggle integration (Ctrl, Alt, Shift states) and `suppressSoftKeyboardForMouse` focus-only routing so mouse clicks focus without popping up on-screen keyboards.
-  - Desktop mouse ergonomics: `enableMouseDirectSelection`, `mouseWheelLinesPerStep` wheel forwarding, `Ctrl`+wheel zoom passthrough, right/middle-click parent bubbling when tracking is off, and dynamic URL hover cursor (`PointerIcon.Hand` over URLs, `PointerIcon.Text` over text).
+  - Soft keyboard modifier toggle integration (Ctrl, Alt, Shift states), inline IME composing overlay at the active cursor cell, and `suppressSoftKeyboardForMouse` focus-only routing so mouse clicks focus without popping up on-screen keyboards.
+  - Pinch-to-zoom font scaling via `TerminalGestureConfig.enablePinchToZoom` (multi-touch pinch and `Ctrl`+wheel) paired with `TerminalRenderer(..., onFontSizeChange = ...)`.
+  - Desktop mouse ergonomics: `enableMouseDirectSelection`, `mouseWheelLinesPerStep` wheel forwarding, `Ctrl`+wheel zoom passthrough, right/middle-click parent bubbling when tracking is off, `OSC 22` pointer shape control (`TerminalPointerShape`), and hover-only URL underlines with floating pill preview (`TerminalRenderOptimizationConfig.showUrlHoverPill`) and `PointerIcon.Hand` / `PointerIcon.Text` cursor transitions.
+  - Accessibility semantics: Screen-reader cell/viewport metadata and optional live-region output announcements controlled by `TerminalRenderOptimizationConfig.enableAccessibilityLiveRegion`.
   - Enhanced hardware keyboard handling: xterm modifier sequences (`computeXtermModifierParam`, `encodeModifiedArrowKey`, `encodeModifiedSpecialKey`) for Ctrl/Alt+Arrow, F1–F12, Home/End/Insert/Delete/PageUp/PageDown, `Ctrl+Space`/`Ctrl+2` (`NUL`), `Alt+A..Z`/`Alt+0..9`, `Shift+Tab` (`\e[Z`), and `Alt+Tab`.
   - Monospace cell measurement memoized across recompositions with sub-pixel precision to eliminate column drift.
   - Modular low-allocation rendering pipeline (`TerminalGlyphCache`, `TerminalStyleCache`, `TerminalBatchRenderer`, `BoxDrawingRenderer`, `KittyGraphicsRenderer`, `TerminalPointerInput`) with crisp vector rendering for Box Drawing (`U+2500–U+257F`), Block Elements (`U+2580–U+259F`), Braille Patterns (`U+2800–U+28FF`), and Powerline glyphs (`U+E0B0–U+E0B3`).
@@ -285,6 +289,7 @@ val config = terminalConfig {
     osc52Policy = Osc52Policy.ALWAYS_ALLOW
     bellBehavior = BellBehavior.VISUAL
     kittyGraphicsEnabled = true
+    sixelGraphicsEnabled = true
     maxImageMemoryBytes = 32 * 1024 * 1024 // 32MB LRU image cache
 }
 
@@ -338,10 +343,13 @@ fun TerminalScreen(emulator: TerminalEmulator) {
             enableMouseDirectSelection = true // Immediate mouse drag, double-click word, triple-click line
             suppressSoftKeyboardForMouse = true // Focus via mouse without opening soft keyboard
             mouseWheelLinesPerStep = 3 // Lines per wheel step forwarded when mouse tracking is active
+            enablePinchToZoom = true // Multi-touch pinch and Ctrl+wheel font size scaling
         }
         render {
             showPromptMarks = true // 3dp left gutter indicators for OSC 133 semantic prompts
             showProgressBar = true // 3dp top progress indicator for OSC 9;4 progress reporting
+            showUrlHoverPill = true // Hover-only URL underline & floating URL preview pill
+            enableAccessibilityLiveRegion = true // Announce new terminal output to screen readers
         }
     }
 
@@ -353,6 +361,12 @@ fun TerminalScreen(emulator: TerminalEmulator) {
         },
         onArrowKey = { arrow, shift ->
             // Forward arrow navigation
+        },
+        onFontSizeChange = { newFontSize ->
+            // Persist or apply updated font size from pinch-to-zoom / Ctrl+wheel
+        },
+        onTerminalResize = { cols, rows ->
+            // Resize emulator to match measured viewport columns and rows
         },
         onCellMeasured = { widthPx, heightPx ->
             emulator.setCellDimensionsPx(widthPx.toInt(), heightPx.toInt())
@@ -872,6 +886,42 @@ TerminalRenderer(
 ```
 
 Lower-level helpers (`findPreviousPromptLine`, `findNextPromptLine`, `currentViewportTopLine`, `calculatePromptScrollTargetPx`, `resolveTerminalShortcut`, and `TerminalShortcut`) are also exposed in `:terminal-ui` for custom keybindings and toolbars.
+
+### 16. DEC Sixel Graphics, Kitty Animations & Relative Placements, and TUI `U=1` Passthrough
+
+`:terminal-core`, `:terminal-ui`, and `:terminal-tui` support inline DEC Sixel raster images, animated Kitty graphics frames, relative parent/child placements, and TUI `U=1` Unicode placeholder passthrough:
+
+```kotlin
+import com.johnan.terminal.core.KittyAnimationState
+import com.johnan.terminal.core.TerminalEmulator
+import com.johnan.terminal.core.terminalConfig
+
+val emulator = TerminalEmulator(
+    config = terminalConfig {
+        initialRows = 24
+        initialCols = 80
+        kittyGraphicsEnabled = true
+        sixelGraphicsEnabled = true
+    },
+)
+
+// Render an inline DEC Sixel raster image (DCS 0;1;0q ... ST)
+emulator.processOutputSync("\u001BP0;1;0q\"1;1;24;12#1;2;20;85;45!24~-!24~\u001B\\")
+
+// Inspect Kitty animation playback state & relative placement offsets
+val state = emulator.screenState.value
+val animatedImg = state.images.values.firstOrNull { it.animationState == KittyAnimationState.RUNNING }
+val childPlacement = state.imagePlacements.firstOrNull { it.parentImageId != 0 }
+```
+
+In `:terminal-tui`, `TuiSurface` and `TuiAnsiRenderer` preserve `U=1` Kitty Unicode placeholders (`U+10EEEE`) and combining-diacritic cell metadata across differential frame updates.
+
+### 17. OSC 22 Pointer Shapes, Pinch-to-Zoom, Hover-Only URL Pill, IME Composing & Accessibility
+
+- **OSC 22 Pointer Shapes (`TerminalPointerShape`)**: Shells and TUI apps can emit `\u001B]22;pointer\u001B\\` (set), `\u001B]22;>wait\u001B\\` (push), `\u001B]22;<\u001B\\` (pop), `\u001B]22;?pointer\u001B\\` (query), or `\u001B]22;default\u001B\\` (reset). Active shape is published in `TerminalEmulator.pointerShape` and `TerminalScreenState.pointerShape` and mapped to Compose `PointerIcon` in `TerminalCanvas`.
+- **Hover-Only URL Underlines & Pill (`showUrlHoverPill`)**: When `TerminalRenderOptimizationConfig.showUrlHoverPill = true` (default), URLs are underlined only while hovered and accompanied by a floating URL preview pill, keeping resting terminal text uncluttered.
+- **Pinch-to-Zoom (`enablePinchToZoom` / `onFontSizeChange`)**: Multi-touch pinch gestures and `Ctrl`+wheel invoke `onFontSizeChange(newFontSize)` on `TerminalRenderer` when `TerminalGestureConfig.enablePinchToZoom = true`.
+- **Inline IME Composing Overlay & Accessibility (`enableAccessibilityLiveRegion`)**: Active IME pre-edit/composing text is rendered inline at the cursor position, and `TerminalRenderOptimizationConfig.enableAccessibilityLiveRegion` exposes live-region screen-reader updates for newly appended output.
 
 ---
 

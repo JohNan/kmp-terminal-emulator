@@ -20,4 +20,5 @@ expect fun TerminalInputCapture(
     focusOnlySignal: Int = 0,
     suppressSoftKeyboardForMouse: Boolean = true,
     kittyKeyboardFlags: Int = 0,
+    onComposingTextChange: (String) -> Unit = {},
 )

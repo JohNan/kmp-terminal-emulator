@@ -40,6 +40,7 @@ actual fun TerminalInputCapture(
     focusOnlySignal: Int,
     suppressSoftKeyboardForMouse: Boolean,
     kittyKeyboardFlags: Int,
+    onComposingTextChange: (String) -> Unit,
 ) {
     val keyboardController = LocalSoftwareKeyboardController.current
 
@@ -61,20 +62,15 @@ actual fun TerminalInputCapture(
     BasicTextField(
         value = textFieldValue,
         onValueChange = { newValue ->
-            val newText = newValue.text
-            val oldText = textFieldValue.text
-            if (newText.length > oldText.length) {
-                val added = newText.substring(oldText.length)
-                onInput(added)
-            } else if (newText.length < oldText.length) {
-                onInput("\u007f")
-            }
-            textFieldValue = TextFieldValue("")
+            val update = processComposeImeChange(textFieldValue, newValue)
+            textFieldValue = update.nextValue
+            onComposingTextChange(update.composingText)
+            update.committedInput?.let(onInput)
         },
         keyboardOptions =
             KeyboardOptions(
                 autoCorrectEnabled = false,
-                keyboardType = KeyboardType.Ascii,
+                keyboardType = KeyboardType.Text,
                 imeAction = ImeAction.None,
             ),
         keyboardActions =

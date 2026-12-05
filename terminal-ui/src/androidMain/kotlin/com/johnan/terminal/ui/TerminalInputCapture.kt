@@ -27,6 +27,7 @@ actual fun TerminalInputCapture(
     focusOnlySignal: Int,
     suppressSoftKeyboardForMouse: Boolean,
     kittyKeyboardFlags: Int,
+    onComposingTextChange: (String) -> Unit,
 ) {
     var inputView by remember { mutableStateOf<TerminalInputView?>(null) }
 
@@ -61,6 +62,7 @@ actual fun TerminalInputCapture(
             view.onInput = onInput
             view.onArrowKey = onArrowKey
             view.onLog = onLog
+            view.onComposingTextChange = onComposingTextChange
             view.suppressSoftKeyboardForMouse = suppressSoftKeyboardForMouse
             view.kittyKeyboardFlags = kittyKeyboardFlags
 

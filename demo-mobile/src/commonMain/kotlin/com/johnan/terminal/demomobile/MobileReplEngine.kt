@@ -147,6 +147,7 @@ class MobileReplEngine(
             "htop" -> runHtopDemo()
             "matrix" -> runMatrixDemo()
             "progress" -> runProgressDemo()
+            "sixel" -> runSixelDemo()
             "about" -> {
                 printAbout()
                 shouldPrintPrompt = true
@@ -184,6 +185,7 @@ class MobileReplEngine(
             append("  \u001B[33mhtop\u001B[0m      - Alternate screen buffer simulation\r\n")
             append("  \u001B[33mmatrix\u001B[0m    - Live streaming matrix digital rain\r\n")
             append("  \u001B[33mprogress\u001B[0m  - Streaming progress bars & autoscroll check\r\n")
+            append("  \u001B[33msixel\u001B[0m     - Inline DEC Sixel graphic & OSC 8 hyperlink\r\n")
             append("  \u001B[33mclear\u001B[0m     - Clear terminal screen\r\n")
             append("  \u001B[33mabout\u001B[0m     - Architecture & library metadata\r\n")
         }
@@ -329,6 +331,48 @@ class MobileReplEngine(
             emulator.processOutput("\r\n\u001B[32mDownload complete!\u001B[0m\r\n")
             printPrompt()
             activeJob = null
+        }
+    }
+
+    fun runSixelDemo() {
+        stopActiveAnimation()
+        scope.launch {
+            val sixel = buildString {
+                append("\u001BP0;1;0q\"1;1;72;36")
+                val paletteRgb = arrayOf(
+                    Triple(95, 30, 40),
+                    Triple(90, 70, 20),
+                    Triple(25, 85, 50),
+                    Triple(25, 75, 95),
+                )
+                for (i in paletteRgb.indices) {
+                    val (r, g, b) = paletteRgb[i]
+                    append("#${i + 1};2;$r;$g;$b")
+                }
+                for (band in 0 until 6) {
+                    for (reg in 1..4) {
+                        append("#$reg")
+                        for (block in 0 until 6) {
+                            val activeReg = 1 + ((block + band) % 4)
+                            val ch = if (activeReg == reg) '~' else '?'
+                            append("!12").append(ch)
+                        }
+                        if (reg < 4) append('$')
+                    }
+                    if (band < 5) append('-')
+                }
+                append("\u001B\\")
+            }
+            val sb = StringBuilder()
+            sb.append("\r\n\u001B[1mDEC Sixel Graphics & OSC 8 Hyperlink:\u001B[0m\r\n")
+            sb.append(sixel)
+            sb.append("\r\n")
+            sb.append(
+                "  \u001B]8;;https://github.com/JohNan/kmp-terminal-emulator\u001B\\" +
+                    "https://github.com/JohNan/kmp-terminal-emulator\u001B]8;;\u001B\\\r\n\r\n",
+            )
+            emulator.processOutput(sb.toString())
+            printPrompt()
         }
     }
 }

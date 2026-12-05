@@ -158,6 +158,23 @@ class TerminalEmulator(
     var isDarkTheme: Boolean = true
         internal set
 
+    var pointerShape: TerminalPointerShape? = null
+        internal set
+    private val pointerShapeStack = ArrayDeque<TerminalPointerShape?>()
+
+    internal fun updatePointerShape(shape: TerminalPointerShape?) {
+        pointerShape = shape
+    }
+
+    internal fun pushPointerShape(shape: TerminalPointerShape?) {
+        pointerShapeStack.addLast(pointerShape)
+        pointerShape = shape
+    }
+
+    internal fun popPointerShape() {
+        pointerShape = if (pointerShapeStack.isNotEmpty()) pointerShapeStack.removeLast() else null
+    }
+
     var cursorShape: CursorShape = CursorShape.BLOCK
         internal set
 
@@ -454,6 +471,8 @@ class TerminalEmulator(
         clone.focusReportingEnabled = focusReportingEnabled
         clone.themeReportingEnabled = themeReportingEnabled
         clone.isDarkTheme = isDarkTheme
+        clone.pointerShape = pointerShape
+        clone.pointerShapeStack.addAll(pointerShapeStack)
         clone.cursorShape = cursorShape
         clone.dynamicForegroundRgb = dynamicForegroundRgb
         clone.dynamicBackgroundRgb = dynamicBackgroundRgb
@@ -603,6 +622,7 @@ class TerminalEmulator(
             graphemeClusteringEnabled = screenBuffer.graphemeClusteringEnabled,
             progress = _progress.value,
             themeReportingEnabled = themeReportingEnabled,
+            pointerShape = pointerShape,
         )
     }
 
@@ -688,6 +708,8 @@ class TerminalEmulator(
         screenBuffer.setGraphemeClusteringEnabled(config.graphemeClusteringDefault)
         screenBuffer.resetKittyKeyboardFlags()
         resetAllDynamicColors()
+        pointerShape = null
+        pointerShapeStack.clear()
         updateScreenState()
     }
 
@@ -934,6 +956,7 @@ data class TerminalScreenState(
     val graphemeClusteringEnabled: Boolean = true,
     val progress: TerminalProgress? = null,
     val themeReportingEnabled: Boolean = false,
+    val pointerShape: TerminalPointerShape? = null,
 ) {
     companion object {
         fun from(
@@ -959,6 +982,7 @@ data class TerminalScreenState(
             graphemeClusteringEnabled: Boolean = buffer.graphemeClusteringEnabled,
             progress: TerminalProgress? = null,
             themeReportingEnabled: Boolean = false,
+            pointerShape: TerminalPointerShape? = null,
         ): TerminalScreenState {
             var contentHeight = 0
             for (i in 0 until buffer.rows) {
@@ -999,6 +1023,7 @@ data class TerminalScreenState(
                 graphemeClusteringEnabled = graphemeClusteringEnabled,
                 progress = progress,
                 themeReportingEnabled = themeReportingEnabled,
+                pointerShape = pointerShape,
             )
         }
     }

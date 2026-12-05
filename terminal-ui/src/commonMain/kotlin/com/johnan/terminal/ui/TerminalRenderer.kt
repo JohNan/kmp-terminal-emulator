@@ -12,6 +12,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -105,6 +106,7 @@ fun TerminalRenderer(
     onThemeChanged: ((Boolean) -> Unit)? = null,
     onCopyLastCommandOutput: ((String) -> Unit)? = null,
     onPromptActionsAvailable: ((TerminalPromptActions) -> Unit)? = null,
+    onFontSizeChange: ((Float) -> Unit)? = null,
 ) {
     val textMeasurer = rememberTextMeasurer()
     val isDark = androidx.compose.foundation.isSystemInDarkTheme()
@@ -157,7 +159,23 @@ fun TerminalRenderer(
         }
     }
 
-    val baseFontSize = if (fontSize != 14f) fontSize.sp else config.typography.fontSize
+    val externalFontSizeSp = if (fontSize != 14f) fontSize else config.typography.fontSize.value
+    val defaultFontSizeSp = remember { externalFontSizeSp }
+    var internalFontSizeSp by remember(externalFontSizeSp) { mutableFloatStateOf(externalFontSizeSp) }
+    val currentFontSizeSp by rememberUpdatedState(internalFontSizeSp)
+    val currentOnFontSizeChange by rememberUpdatedState(onFontSizeChange)
+
+    val applyFontSize: (Float) -> Unit = { nextSp ->
+        val minSp = minOf(config.gestures.minFontSizeSp, config.gestures.maxFontSizeSp)
+        val maxSp = maxOf(config.gestures.minFontSizeSp, config.gestures.maxFontSizeSp)
+        val clamped = nextSp.coerceIn(minSp, maxSp)
+        if (clamped != internalFontSizeSp) {
+            internalFontSizeSp = clamped
+            currentOnFontSizeChange?.invoke(clamped)
+        }
+    }
+
+    val baseFontSize = internalFontSizeSp.sp
     val baseTextStyle =
         TextStyle(
             fontFamily = config.typography.fontFamily,
@@ -352,6 +370,7 @@ fun TerminalRenderer(
                         hasSearchHandler = hasSearchHandler,
                         hasPromptMarks =
                             currentTerminalState.promptMarks.any { it.type == PromptMarkType.PROMPT_START },
+                        enableZoomShortcuts = true,
                     )
                 when (shortcut) {
                     TerminalShortcut.OPEN_SEARCH -> {
@@ -364,6 +383,32 @@ fun TerminalRenderer(
                     }
                     TerminalShortcut.JUMP_NEXT_PROMPT -> {
                         jumpToNextPrompt()
+                        true
+                    }
+                    TerminalShortcut.ZOOM_IN -> {
+                        applyFontSize(
+                            stepFontSizeSp(
+                                currentSp = currentFontSizeSp,
+                                deltaSp = 1f,
+                                minSp = config.gestures.minFontSizeSp,
+                                maxSp = config.gestures.maxFontSizeSp,
+                            ),
+                        )
+                        true
+                    }
+                    TerminalShortcut.ZOOM_OUT -> {
+                        applyFontSize(
+                            stepFontSizeSp(
+                                currentSp = currentFontSizeSp,
+                                deltaSp = -1f,
+                                minSp = config.gestures.minFontSizeSp,
+                                maxSp = config.gestures.maxFontSizeSp,
+                            ),
+                        )
+                        true
+                    }
+                    TerminalShortcut.ZOOM_RESET -> {
+                        applyFontSize(defaultFontSizeSp)
                         true
                     }
                     null -> false
@@ -537,6 +582,13 @@ fun TerminalRenderer(
 
         var focusInitialized by remember { mutableStateOf(false) }
         var isFocusedState by remember { mutableStateOf(false) }
+        var composingText by remember { mutableStateOf("") }
+
+        LaunchedEffect(enabled, selectionState) {
+            if (!enabled || selectionState !is SelectionState.None) {
+                composingText = ""
+            }
+        }
 
         if (enabled && selectionState is SelectionState.None) {
             TerminalInputCapture(
@@ -550,6 +602,9 @@ fun TerminalRenderer(
                     Modifier
                         .fillMaxSize()
                         .onFocusChanged {
+                            if (!it.isFocused && composingText.isNotEmpty()) {
+                                composingText = ""
+                            }
                             if (!focusInitialized) {
                                 focusInitialized = true
                                 isFocusedState = it.isFocused
@@ -563,6 +618,7 @@ fun TerminalRenderer(
                 focusOnlySignal = localFocusOnlySignal,
                 suppressSoftKeyboardForMouse = config.gestures.suppressSoftKeyboardForMouse,
                 kittyKeyboardFlags = terminalState.kittyKeyboardFlags,
+                onComposingTextChange = { composingText = it },
             )
         }
 
@@ -684,6 +740,14 @@ fun TerminalRenderer(
             cursorBlinkRateMs = config.cursor.blinkRateMs,
             contentPadding = contentPadding,
             cacheRowBatchCapacity = config.render.cacheRowBatchCapacity,
+            showUrlHoverPill = config.render.showUrlHoverPill,
+            composingText = composingText,
+            currentFontSizeSp = internalFontSizeSp,
+            onPinchFontSizeChange = applyFontSize,
+            minZoomFontSizeSp = config.gestures.minFontSizeSp,
+            maxZoomFontSizeSp = config.gestures.maxFontSizeSp,
+            enableAccessibilityLiveRegion = config.render.enableAccessibilityLiveRegion,
+            accessibilityAnnouncementThrottleMs = config.render.accessibilityAnnouncementThrottleMs,
         )
 
         val progressInfo = terminalState.progress

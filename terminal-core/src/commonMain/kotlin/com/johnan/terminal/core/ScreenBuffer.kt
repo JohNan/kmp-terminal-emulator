@@ -281,7 +281,101 @@ class ScreenBuffer(
             activePlacements.removeAll { it.imageId == placement.imageId && it.placementId == placement.placementId }
         }
         activePlacements.add(placement)
+        resyncChildPlacements(activePlacements, placement)
         graphicsVersion++
+    }
+
+    fun findPlacement(imageId: Int, placementId: Int = 0): TerminalImagePlacement? {
+        if (imageId <= 0) return null
+        val activePlacements = if (isAlternateScreen) alternatePlacements else primaryPlacements
+        for (i in activePlacements.size - 1 downTo 0) {
+            val p = activePlacements[i]
+            if (p.imageId == imageId && (placementId == 0 || p.placementId == placementId)) {
+                return p
+            }
+        }
+        return null
+    }
+
+    fun wouldCreatePlacementCycle(
+        imageId: Int,
+        placementId: Int,
+        parentImageId: Int,
+        parentPlacementId: Int,
+    ): Boolean {
+        if (parentImageId <= 0) return false
+        if (parentImageId == imageId &&
+            (parentPlacementId == 0 || placementId == 0 || parentPlacementId == placementId)
+        ) {
+            return true
+        }
+        val activePlacements = if (isAlternateScreen) alternatePlacements else primaryPlacements
+        var curImgId = parentImageId
+        var curPlId = parentPlacementId
+        var steps = 0
+        val maxSteps = activePlacements.size + 1
+        while (curImgId > 0 && steps < maxSteps) {
+            val current = findPlacement(curImgId, curPlId) ?: return false
+            val nextImg = current.parentImageId
+            val nextPl = current.parentPlacementId
+            if (nextImg <= 0) return false
+            if (nextImg == imageId && (nextPl == 0 || placementId == 0 || nextPl == placementId)) {
+                return true
+            }
+            curImgId = nextImg
+            curPlId = nextPl
+            steps++
+        }
+        return false
+    }
+
+    private fun resyncChildPlacements(
+        activePlacements: MutableList<TerminalImagePlacement>,
+        parent: TerminalImagePlacement,
+        visitedDepth: Int = 0,
+    ) {
+        if (visitedDepth > activePlacements.size) return
+        val updatedChildren = ArrayList<TerminalImagePlacement>()
+        for (i in 0 until activePlacements.size) {
+            val child = activePlacements[i]
+            if (child.parentImageId == parent.imageId &&
+                (child.parentPlacementId == 0 || child.parentPlacementId == parent.placementId)
+            ) {
+                val nextAnchor = parent.anchorLine + child.relativeRowOffset
+                val nextCol = parent.col + child.relativeColOffset
+                if (child.anchorLine != nextAnchor || child.col != nextCol) {
+                    val updated = child.copy(anchorLine = nextAnchor, col = nextCol)
+                    activePlacements[i] = updated
+                    updatedChildren.add(updated)
+                }
+            }
+        }
+        for (i in 0 until updatedChildren.size) {
+            resyncChildPlacements(activePlacements, updatedChildren[i], visitedDepth + 1)
+        }
+    }
+
+    fun updateImageAnimation(
+        imageId: Int,
+        transform: (TerminalImage) -> TerminalImage,
+    ): Boolean {
+        val existing = images[imageId] ?: return false
+        val updated = transform(existing)
+        val newSize = updated.byteSize
+        if (newSize > maxImageMemoryBytes) return false
+        val delta = newSize - existing.byteSize
+        while (totalImageBytes + delta > maxImageMemoryBytes && images.size > 1) {
+            val oldestOtherKey = images.keys.firstOrNull { it != imageId } ?: break
+            val evicted = images.remove(oldestOtherKey) ?: break
+            totalImageBytes -= evicted.byteSize
+            primaryPlacements.removeAll { it.imageId == oldestOtherKey && !it.isVirtual }
+            alternatePlacements.removeAll { it.imageId == oldestOtherKey && !it.isVirtual }
+        }
+        if (totalImageBytes + delta > maxImageMemoryBytes) return false
+        images[imageId] = updated
+        totalImageBytes += delta
+        graphicsVersion++
+        return true
     }
 
     fun deleteKittyGraphics(
@@ -298,6 +392,29 @@ class ScreenBuffer(
         val isUppercase = mode.isUpperCase()
         val lowerMode = mode.lowercaseChar()
 
+        if (lowerMode == 'f') {
+            val targetIds = when {
+                id > 0 -> listOf(id)
+                imageNumber > 0 -> images.values.filter { it.imageNumber == imageNumber }.map { it.id }
+                else -> images.keys.toList()
+            }
+            for (imgId in targetIds) {
+                val img = images[imgId] ?: continue
+                if (img.frames.isNotEmpty()) {
+                    val freedBytes = img.frames.sumOf { it.rgbaBytes.size }
+                    totalImageBytes -= freedBytes
+                    images[imgId] = img.copyWithAnimation(
+                        frames = emptyList(),
+                        currentFrameIndex = 0,
+                        animationState = KittyAnimationState.STOPPED,
+                        version = nextVersion(),
+                    )
+                }
+            }
+            graphicsVersion++
+            return
+        }
+
         val removedCandidateIds = mutableSetOf<Int>()
         if (lowerMode == 'i' && id > 0) {
             removedCandidateIds.add(id)
@@ -309,6 +426,7 @@ class ScreenBuffer(
             }
         }
 
+        val removedPlacements = ArrayList<TerminalImagePlacement>()
         val iterator = activePlacements.iterator()
         while (iterator.hasNext()) {
             val p = iterator.next()
@@ -337,7 +455,26 @@ class ScreenBuffer(
             }
             if (matches) {
                 iterator.remove()
+                removedPlacements.add(p)
                 removedCandidateIds.add(p.imageId)
+            }
+        }
+
+        if (removedPlacements.isNotEmpty()) {
+            var idx = 0
+            while (idx < removedPlacements.size) {
+                val parent = removedPlacements[idx++]
+                val childIter = activePlacements.iterator()
+                while (childIter.hasNext()) {
+                    val child = childIter.next()
+                    if (child.parentImageId == parent.imageId &&
+                        (child.parentPlacementId == 0 || child.parentPlacementId == parent.placementId)
+                    ) {
+                        childIter.remove()
+                        removedPlacements.add(child)
+                        removedCandidateIds.add(child.imageId)
+                    }
+                }
             }
         }
 

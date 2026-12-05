@@ -871,4 +871,120 @@ class KittyGraphicsTest {
         assertEquals(0, KittyUnicodePlaceholders.getDiacriticCount(cell2.kittyPlaceholderInfo))
         assertEquals(0, KittyUnicodePlaceholders.resolvePlacementId(cell2.underlineColor))
     }
+
+    @Test
+    fun `testRelativePlacementsChainAndCascadeDelete`() {
+        val responses = mutableListOf<String>()
+        val emulator = TerminalEmulator(
+            config = TerminalConfig(initialRows = 15, initialCols = 40),
+            onTerminalResponse = { responses.add(it) },
+        )
+        emulator.setCellDimensionsPx(10, 20)
+        val rgba = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+        val b64 = base64Encode(rgba)
+
+        // Transmit image 10 & 11
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=2,v=2,i=10;$b64\u001B\\")
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=2,v=2,i=11;$b64\u001B\\")
+
+        // Place parent (10, p=1) at row=1, col=2 (0-based: row 1, col 2)
+        emulator.processOutputSync("\u001B[2;3H\u001B_Ga=p,i=10,p=1,c=2,r=2,C=1\u001B\\")
+        // Place child (11, p=2) relative to (10, p=1) with H=3, V=2 -> anchorLine=3, col=5
+        emulator.processOutputSync("\u001B_Ga=p,i=11,p=2,P=10,Q=1,H=3,V=2,c=1,r=1,q=0\u001B\\")
+        // Cursor should remain at (1, 2) for relative placement
+        assertEquals(1, emulator.screenState.value.cursorRow)
+        assertEquals(2, emulator.screenState.value.cursorCol)
+
+        val child = emulator.snapshotScreenState().imagePlacements.firstOrNull {
+            it.imageId == 11 && it.placementId == 2
+        }
+        assertNotNull(child)
+        assertEquals(3, child.anchorLine)
+        assertEquals(5, child.col)
+        assertEquals(10, child.parentImageId)
+        assertEquals(1, child.parentPlacementId)
+
+        // Missing parent -> ENOENT
+        emulator.processOutputSync("\u001B_Ga=p,i=11,p=3,P=999,Q=1,q=0\u001B\\")
+        assertTrue(responses.any { it.contains("ENOENT") })
+
+        // Self/cyclic relative placement -> EINVAL
+        emulator.processOutputSync("\u001B_Ga=p,i=10,p=1,P=11,Q=2,q=0\u001B\\")
+        assertTrue(responses.any { it.contains("EINVAL") })
+
+        // Moving parent (10, p=1) resyncs child coordinates
+        emulator.processOutputSync("\u001B[5;6H\u001B_Ga=p,i=10,p=1,c=2,r=2,C=1\u001B\\")
+        val resyncedChild = emulator.snapshotScreenState().imagePlacements.firstOrNull {
+            it.imageId == 11 && it.placementId == 2
+        }
+        assertNotNull(resyncedChild)
+        assertEquals(6, resyncedChild.anchorLine)
+        assertEquals(8, resyncedChild.col)
+
+        // Deleting parent cascades to child placement
+        emulator.processOutputSync("\u001B_Ga=d,d=i,i=10,p=1\u001B\\")
+        assertTrue(emulator.snapshotScreenState().imagePlacements.none { it.imageId == 11 && it.placementId == 2 })
+    }
+
+    @Test
+    fun `testAnimationFramesAndControl`() {
+        val responses = mutableListOf<String>()
+        val emulator = TerminalEmulator(
+            config = TerminalConfig(initialRows = 10, initialCols = 20, maxImageMemoryBytes = 128),
+            onTerminalResponse = { responses.add(it) },
+        )
+        // 2x2 root RGBA (16 bytes), fully blue
+        val rootRgba = byteArrayOf(
+            0,
+            0,
+            -1,
+            -1,
+            0,
+            0,
+            -1,
+            -1,
+            0,
+            0,
+            -1,
+            -1,
+            0,
+            0,
+            -1,
+            -1,
+        )
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=2,v=2,i=200;${base64Encode(rootRgba)}\u001B\\")
+
+        // Append frame 2 with base c=1, 1x1 red pixel at x=1, y=1, gap z=120
+        val patchRgba = byteArrayOf(-1, 0, 0, -1)
+        emulator.processOutputSync(
+            "\u001B_Ga=f,f=32,s=1,v=1,i=200,c=1,x=1,y=1,z=120,X=1,q=0;${base64Encode(patchRgba)}\u001B\\"
+        )
+        var img = emulator.snapshotScreenState().images[200]
+        assertNotNull(img)
+        assertEquals(2, img.totalFrameCount)
+        assertEquals(120, img.getFrameGapMs(1))
+        val frame2 = img.getFrameRgbaBytes(1)
+        // (0,0) copied from base frame 1 = blue
+        assertEquals(255, frame2[2].toInt() and 0xFF)
+        // (1,1) overwritten with red
+        val p11 = (1 * 2 + 1) * 4
+        assertEquals(255, frame2[p11].toInt() and 0xFF)
+        assertEquals(0, frame2[p11 + 2].toInt() and 0xFF)
+
+        // Start animation s=3, loop v=2, current frame c=2, update root frame gap r=1,z=80
+        emulator.processOutputSync("\u001B_Ga=a,i=200,s=3,v=2,c=2,r=1,z=80,q=0\u001B\\")
+        img = emulator.snapshotScreenState().images[200]
+        assertNotNull(img)
+        assertEquals(KittyAnimationState.RUNNING, img.animationState)
+        assertEquals(2, img.loopCount)
+        assertEquals(1, img.currentFrameIndex)
+        assertEquals(80, img.getFrameGapMs(0))
+
+        // Delete frames with d=f
+        emulator.processOutputSync("\u001B_Ga=d,d=f,i=200\u001B\\")
+        img = emulator.snapshotScreenState().images[200]
+        assertNotNull(img)
+        assertEquals(1, img.totalFrameCount)
+        assertEquals(KittyAnimationState.STOPPED, img.animationState)
+    }
 }

@@ -49,6 +49,7 @@ import com.johnan.terminal.ui.TerminalCursorStyle
 import com.johnan.terminal.ui.TerminalKeyBar
 import com.johnan.terminal.ui.TerminalRenderer
 import com.johnan.terminal.ui.terminalUiConfig
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -245,6 +246,10 @@ fun MobileTerminalScreen(modifier: Modifier = Modifier) {
                         label = { Text("Progress") },
                     )
                     AssistChip(
+                        onClick = { replEngine.runSixelDemo() },
+                        label = { Text("Sixel") },
+                    )
+                    AssistChip(
                         onClick = { replEngine.stopActiveAnimation() },
                         label = { Text("Stop") },
                     )
@@ -268,6 +273,10 @@ fun MobileTerminalScreen(modifier: Modifier = Modifier) {
                         onModifierStateChange = { modifierState = it },
                         showKeyboardSignal = showKeyboardSignal,
                         focusRequester = focusRequester,
+                        onFontSizeChange = { fontSizeSp = it },
+                        onTerminalResize = { cols, rows ->
+                            scope.launch { emulator.resize(rows, cols) }
+                        },
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
