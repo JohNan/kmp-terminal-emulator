@@ -46,6 +46,7 @@ class TerminalUiConfigTest {
         assertTrue(config.gestures.enablePinchToZoom)
         assertEquals(8f, config.gestures.minFontSizeSp)
         assertEquals(32f, config.gestures.maxFontSizeSp)
+        assertFalse(config.gestures.enableImeComposing)
 
         // KeyBar
         assertTrue(config.keyBar.isVisible)
@@ -90,6 +91,7 @@ class TerminalUiConfigTest {
                 enablePinchToZoom = false
                 minFontSizeSp = 10f
                 maxFontSizeSp = 28f
+                enableImeComposing = true
             }
             keyBar {
                 isVisible = false
@@ -129,6 +131,7 @@ class TerminalUiConfigTest {
         assertFalse(config.gestures.enablePinchToZoom)
         assertEquals(10f, config.gestures.minFontSizeSp)
         assertEquals(28f, config.gestures.maxFontSizeSp)
+        assertTrue(config.gestures.enableImeComposing)
 
         assertFalse(config.keyBar.isVisible)
         assertEquals(56.dp, config.keyBar.height)

@@ -41,6 +41,7 @@ actual fun TerminalInputCapture(
     suppressSoftKeyboardForMouse: Boolean,
     kittyKeyboardFlags: Int,
     onComposingTextChange: (String) -> Unit,
+    enableImeComposing: Boolean,
 ) {
     val keyboardController = LocalSoftwareKeyboardController.current
 

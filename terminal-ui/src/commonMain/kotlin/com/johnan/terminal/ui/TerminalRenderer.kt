@@ -621,6 +621,7 @@ fun TerminalRenderer(
                 suppressSoftKeyboardForMouse = config.gestures.suppressSoftKeyboardForMouse,
                 kittyKeyboardFlags = terminalState.kittyKeyboardFlags,
                 onComposingTextChange = { composingText = it },
+                enableImeComposing = config.gestures.enableImeComposing,
             )
         }
 

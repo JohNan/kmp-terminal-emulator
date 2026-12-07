@@ -28,6 +28,7 @@ actual fun TerminalInputCapture(
     suppressSoftKeyboardForMouse: Boolean,
     kittyKeyboardFlags: Int,
     onComposingTextChange: (String) -> Unit,
+    enableImeComposing: Boolean,
 ) {
     var inputView by remember { mutableStateOf<TerminalInputView?>(null) }
 
@@ -65,6 +66,7 @@ actual fun TerminalInputCapture(
             view.onComposingTextChange = onComposingTextChange
             view.suppressSoftKeyboardForMouse = suppressSoftKeyboardForMouse
             view.kittyKeyboardFlags = kittyKeyboardFlags
+            view.enableImeComposing = enableImeComposing
 
             if (view.isFocusable && !view.isFocused && enabled) {
                 view.requestFocus()

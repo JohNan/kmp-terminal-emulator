@@ -61,6 +61,7 @@ data class TerminalGestureConfig(
     val enablePinchToZoom: Boolean = true,
     val minFontSizeSp: Float = 8f,
     val maxFontSizeSp: Float = 32f,
+    val enableImeComposing: Boolean = false,
 )
 
 /**
@@ -157,6 +158,7 @@ class TerminalUiConfigBuilder {
             enablePinchToZoom = gestures.enablePinchToZoom
             minFontSizeSp = gestures.minFontSizeSp
             maxFontSizeSp = gestures.maxFontSizeSp
+            enableImeComposing = gestures.enableImeComposing
         }
         builder.init()
         gestures = builder.build()
@@ -229,6 +231,7 @@ class TerminalGestureConfigBuilder {
     var enablePinchToZoom: Boolean = true
     var minFontSizeSp: Float = 8f
     var maxFontSizeSp: Float = 32f
+    var enableImeComposing: Boolean = false
 
     fun build() =
         TerminalGestureConfig(
@@ -244,6 +247,7 @@ class TerminalGestureConfigBuilder {
             enablePinchToZoom = enablePinchToZoom,
             minFontSizeSp = minFontSizeSp,
             maxFontSizeSp = maxFontSizeSp,
+            enableImeComposing = enableImeComposing,
         )
 }
 

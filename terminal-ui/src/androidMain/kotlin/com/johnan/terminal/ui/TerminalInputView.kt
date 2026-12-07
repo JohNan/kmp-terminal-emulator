@@ -2,6 +2,7 @@ package com.johnan.terminal.ui
 
 import android.content.Context
 import android.graphics.Rect
+import android.os.Build
 import android.text.InputType
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -10,7 +11,28 @@ import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
 import com.johnan.terminal.core.ArrowDirection
+
+internal fun resolveTerminalInputType(enableImeComposing: Boolean): Int =
+    if (enableImeComposing) {
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+    } else {
+        InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+    }
+
+internal fun resolveTerminalImeOptions(sdkInt: Int = Build.VERSION.SDK_INT): Int {
+    var options =
+        EditorInfo.IME_ACTION_NONE or
+            EditorInfo.IME_FLAG_NO_FULLSCREEN or
+            EditorInfo.IME_FLAG_NO_EXTRACT_UI
+    if (sdkInt >= Build.VERSION_CODES.O) {
+        options = options or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+    }
+    return options
+}
 
 /**
  * Native Android View managing [InputConnection] and soft keyboard interactions.
@@ -24,6 +46,22 @@ class TerminalInputView(
     var onComposingTextChange: ((String) -> Unit)? = null
     var suppressSoftKeyboardForMouse: Boolean = true
     var kittyKeyboardFlags: Int = 0
+    var enableImeComposing: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (activeComposingText.isNotEmpty()) {
+                activeComposingText = ""
+                onComposingTextChange?.invoke("")
+            }
+            if (isAttachedToWindow) {
+                val imm =
+                    context.getSystemService(
+                        Context.INPUT_METHOD_SERVICE,
+                    ) as? InputMethodManager
+                imm?.restartInput(this)
+            }
+        }
     private var lastTouchWasMouse: Boolean = false
     private var activeComposingText: String = ""
 
@@ -35,10 +73,11 @@ class TerminalInputView(
     fun showKeyboard() {
         post {
             requestFocus()
-            val imm = context.getSystemService(
-                Context.INPUT_METHOD_SERVICE,
-            ) as? android.view.inputmethod.InputMethodManager
-            imm?.showSoftInput(this, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+            val imm =
+                context.getSystemService(
+                    Context.INPUT_METHOD_SERVICE,
+                ) as? InputMethodManager
+            imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
         }
     }
 
@@ -86,13 +125,9 @@ class TerminalInputView(
     }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
-            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        outAttrs.inputType = resolveTerminalInputType(enableImeComposing)
         outAttrs.initialCapsMode = 0
-        outAttrs.imeOptions =
-            EditorInfo.IME_ACTION_NONE or
-            EditorInfo.IME_FLAG_NO_FULLSCREEN or
-            EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        outAttrs.imeOptions = resolveTerminalImeOptions()
 
         return object : BaseInputConnection(this, false) {
             override fun getCursorCapsMode(reqModes: Int): Int = 0
