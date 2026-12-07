@@ -82,7 +82,7 @@ The repository includes multiple demo implementations targeting different enviro
 <summary><strong>5. Web Distribution Package (<code>npm-package</code>)</strong> &mdash; Pre-packaged NPM bundle &amp; TypeScript types</summary>
 
 - **Directory**: [`npm-package`](npm-package)
-- A self-contained npm-ready package (`@JohNan/kmp-terminal` `1.2.1`) generated via `./build-npm.sh` that bundles the production WebAssembly executable, JavaScript interop loader (`demo-web.js`), Compose web resources, and first-class TypeScript definitions (`index.d.ts`) for the expanded `window.createKmpTerminal()` API (`KmpTerminalConfig` callbacks and `KmpTerminalInstance` methods).
+- A self-contained npm-ready package (`@JohNan/kmp-terminal` `1.2.2`) generated via `./build-npm.sh` that bundles the production WebAssembly executable, JavaScript interop loader (`demo-web.js`), Compose web resources, and first-class TypeScript definitions (`index.d.ts`) for the expanded `window.createKmpTerminal()` API (`KmpTerminalConfig` callbacks and `KmpTerminalInstance` methods).
 
 </details>
 
@@ -265,13 +265,13 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             // Core ANSI engine, scrollback buffer, and text selection (zero UI dependencies)
-            implementation("io.github.johnan:terminal-core:1.2.1")
+            implementation("io.github.johnan:terminal-core:1.2.2")
 
             // Optional: Compose Multiplatform canvas renderer & gestures
-            implementation("io.github.johnan:terminal-ui:1.2.1")
+            implementation("io.github.johnan:terminal-ui:1.2.2")
 
             // Optional: Terminal User Interface (TUI) differential renderer & raw input engine
-            implementation("io.github.johnan:terminal-tui:1.2.1")
+            implementation("io.github.johnan:terminal-tui:1.2.2")
         }
     }
 }

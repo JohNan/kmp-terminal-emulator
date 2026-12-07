@@ -909,7 +909,7 @@ class TerminalEmulator(
         }
 
     companion object {
-        const val TERMINAL_VERSION: String = "1.2.1"
+        const val TERMINAL_VERSION: String = "1.2.2"
         const val PACKED_CELL_INTS: Int = 4
         const val ATTR_BOLD: Int = 1 shl 0
         const val ATTR_ITALIC: Int = 1 shl 1

@@ -21,4 +21,5 @@ expect fun TerminalInputCapture(
     suppressSoftKeyboardForMouse: Boolean = true,
     kittyKeyboardFlags: Int = 0,
     onComposingTextChange: (String) -> Unit = {},
+    enableImeComposing: Boolean = false,
 )
