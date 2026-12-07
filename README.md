@@ -138,6 +138,15 @@ A secure, high-performance Android SSH & SFTP client with hardware-backed encryp
 - **Product Website**: [ssh-client.nanzen.se](https://ssh-client.nanzen.se/)
 - **Google Play**: [Download on Google Play](https://play.google.com/store/apps/details?id=com.johnan.sshclient)
 
+### [Orbit - Headless Workspace & Terminal Companion](https://github.com/JohNan/orbit)
+An open-source headless workspace orchestrator and multiplatform companion suite (Web, Android, and native TUI) for autonomous AI coding agents.
+
+- **Headless Backend Hydration**: Uses `:terminal-core` inside `orbit-server` (Kotlin/Native) to maintain live in-process screen state per workspace PTY for atomic reconnect hydration.
+- **Android Companion**: Uses `:terminal-ui` for zero-allocation Jetpack Compose canvas rendering, touch-scroll wheel disambiguation, text selection, and Kitty Graphics Protocol (`U=1`) artifact rendering.
+- **Native Terminal TUI**: Uses `:terminal-tui` for differential ANSI rendering and multi-workspace tab management on macOS and Linux.
+- **Repository**: [github.com/JohNan/orbit](https://github.com/JohNan/orbit)
+- **Documentation**: [johnan.github.io/orbit](https://johnan.github.io/orbit/)
+
 ---
 
 ## Key Features
