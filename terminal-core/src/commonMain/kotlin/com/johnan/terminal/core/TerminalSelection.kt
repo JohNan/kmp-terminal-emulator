@@ -68,6 +68,42 @@ data class TerminalSelection(
 
         return lines.joinToString("\n")
     }
+
+    /**
+     * Extracts plain text string contained in this selection across scrollback and active visible rows
+     * from a [TerminalScreenState] snapshot, sanitizing Kitty graphics placeholders to spaces.
+     */
+    fun extractText(screenState: TerminalScreenState): String {
+        val norm = normalized()
+        val sbSize = screenState.scrollback.size
+        val totalRows = sbSize + screenState.rows.size
+
+        if (norm.startRow < 0 || norm.endRow >= totalRows) {
+            return ""
+        }
+
+        val lines = mutableListOf<String>()
+        for (row in norm.startRow..norm.endRow) {
+            val cells = if (row < sbSize) screenState.scrollback[row] else screenState.rows[row - sbSize]
+            val sCol = if (row == norm.startRow) norm.startCol else 0
+            val eCol = if (row == norm.endRow) norm.endCol else cells.lastIndex
+
+            val lineBuilder = StringBuilder()
+            for (col in sCol.coerceAtLeast(0)..eCol.coerceAtMost(cells.lastIndex)) {
+                val cell = cells[col]
+                if (cell.isWideSpacer) continue
+                if (cell.codepoint == KITTY_PLACEHOLDER_CODEPOINT) {
+                    lineBuilder.append(' ')
+                } else {
+                    lineBuilder.append(cell.glyphString())
+                }
+            }
+
+            lines.add(lineBuilder.toString().trimEnd())
+        }
+
+        return lines.joinToString("\n")
+    }
 }
 
 enum class ActiveCursor {

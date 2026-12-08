@@ -15,14 +15,14 @@ class JvmTerminalIo : TerminalIo {
                 }
             } catch (_: Exception) {
             }
-            writeStdout("\u001b[?1049h\u001b[?1000h\u001b[?1006h\u001b[?2004h")
+            writeStdout(ENTER_RAW_TUI_SEQUENCES)
         }
     }
 
     override fun exitRawTuiMode() {
         if (inRawMode) {
             inRawMode = false
-            writeStdout("\u001b[?2004l\u001b[?1006l\u001b[?1000l\u001b[?25h\u001b[0m\u001b[?1049l")
+            writeStdout(EXIT_RAW_TUI_SEQUENCES)
             try {
                 val os = System.getProperty("os.name")?.lowercase() ?: ""
                 if (!os.contains("win")) {

@@ -208,4 +208,115 @@ class TuiInputParserTest {
             parser.toAnsiSequence(TuiEvent.Key(TuiKey.ENTER), kittyKeyboardFlags = 8),
         )
     }
+
+    @Test
+    fun testRawTuiSequencesConstants() {
+        assertTrue(ENTER_RAW_TUI_SEQUENCES.contains("?1002h"))
+        assertTrue(ENTER_RAW_TUI_SEQUENCES.contains(">4;1m"))
+        assertTrue(ENTER_RAW_TUI_SEQUENCES.contains(">1u"))
+        assertTrue(EXIT_RAW_TUI_SEQUENCES.contains("<u"))
+        assertTrue(EXIT_RAW_TUI_SEQUENCES.contains(">4;0m"))
+        assertTrue(EXIT_RAW_TUI_SEQUENCES.contains("?1002l"))
+    }
+
+    @Test
+    fun testParseSgrMouseMotionModifiersAndWheel() {
+        val drag = parser.parse("\u001b[<32;10;5M".encodeToByteArray())
+        assertEquals(1, drag.size)
+        val mouseDrag = assertIs<TuiEvent.Mouse>(drag[0])
+        assertTrue(mouseDrag.isMotion)
+        assertEquals(0, mouseDrag.baseButton)
+        assertEquals(9, mouseDrag.col)
+        assertEquals(4, mouseDrag.row)
+        assertFalse(mouseDrag.shift)
+        assertFalse(mouseDrag.alt)
+        assertFalse(mouseDrag.ctrl)
+
+        val shiftDrag = parser.parse("\u001b[<36;10;5M".encodeToByteArray())
+        assertEquals(1, shiftDrag.size)
+        val mouseShiftDrag = assertIs<TuiEvent.Mouse>(shiftDrag[0])
+        assertTrue(mouseShiftDrag.isMotion)
+        assertTrue(mouseShiftDrag.shift)
+        assertEquals(0, mouseShiftDrag.baseButton)
+
+        val shiftWheel = parser.parse("\u001b[<68;5;5M".encodeToByteArray())
+        assertEquals(1, shiftWheel.size)
+        val mouseShiftWheel = assertIs<TuiEvent.Mouse>(shiftWheel[0])
+        assertTrue(mouseShiftWheel.wheelUp)
+        assertFalse(mouseShiftWheel.wheelDown)
+        assertTrue(mouseShiftWheel.shift)
+        assertFalse(mouseShiftWheel.isMotion)
+    }
+
+    @Test
+    fun testParseModifyOtherKeys() {
+        val shiftEnter = parser.parse("\u001b[27;2;13~".encodeToByteArray())
+        assertEquals(listOf<TuiEvent>(TuiEvent.Key(TuiKey.ENTER, shift = true)), shiftEnter)
+
+        val ctrlEnter = parser.parse("\u001b[27;5;13~".encodeToByteArray())
+        assertEquals(listOf<TuiEvent>(TuiEvent.Key(TuiKey.ENTER, ctrl = true)), ctrlEnter)
+
+        val ctrlShiftC = parser.parse("\u001b[27;6;99~".encodeToByteArray())
+        assertEquals(
+            listOf<TuiEvent>(TuiEvent.Key(TuiKey.CHAR, char = 'c', ctrl = true, shift = true)),
+            ctrlShiftC,
+        )
+    }
+
+    @Test
+    fun testParseAltSpecialKeys() {
+        assertEquals(
+            listOf<TuiEvent>(TuiEvent.Key(TuiKey.ENTER, alt = true)),
+            parser.parse("\u001b\r".encodeToByteArray()),
+        )
+        assertEquals(
+            listOf<TuiEvent>(TuiEvent.Key(TuiKey.ENTER, alt = true)),
+            parser.parse("\u001b\n".encodeToByteArray()),
+        )
+        assertEquals(
+            listOf<TuiEvent>(TuiEvent.Key(TuiKey.ENTER, alt = true)),
+            parser.parse("\u001b\r\n".encodeToByteArray()),
+        )
+        assertEquals(
+            listOf<TuiEvent>(TuiEvent.Key(TuiKey.BACKSPACE, alt = true)),
+            parser.parse("\u001b\u007f".encodeToByteArray()),
+        )
+        assertEquals(
+            listOf<TuiEvent>(TuiEvent.Key(TuiKey.CHAR, char = 'a', ctrl = true, alt = true)),
+            parser.parse("\u001b\u0001".encodeToByteArray()),
+        )
+    }
+
+    @Test
+    fun testParseKittyKeypadEnterAndUnmappedPua() {
+        val kpEnter = parser.parse("\u001b[57414;2u".encodeToByteArray())
+        assertEquals(listOf<TuiEvent>(TuiEvent.Key(TuiKey.ENTER, shift = true)), kpEnter)
+
+        val unmappedMod = parser.parse("\u001b[57441u".encodeToByteArray())
+        assertEquals(emptyList(), unmappedMod)
+
+        val supplementaryCsiU = parser.parse("\u001b[128640u".encodeToByteArray())
+        assertEquals(emptyList(), supplementaryCsiU)
+    }
+
+    @Test
+    fun testToAnsiSequenceExtendedModifiersAndKitty() {
+        assertEquals("\n", parser.toAnsiSequence(TuiEvent.Key(TuiKey.ENTER, shift = true)))
+        assertEquals("\u001b\r", parser.toAnsiSequence(TuiEvent.Key(TuiKey.ENTER, alt = true)))
+        assertEquals("\u001b\u007f", parser.toAnsiSequence(TuiEvent.Key(TuiKey.BACKSPACE, alt = true)))
+        assertEquals("\u0000", parser.toAnsiSequence(TuiEvent.Key(TuiKey.CHAR, char = ' ', ctrl = true)))
+        assertEquals(
+            "\u001b\u0001",
+            parser.toAnsiSequence(TuiEvent.Key(TuiKey.CHAR, char = 'a', ctrl = true, alt = true)),
+        )
+
+        assertEquals(
+            "\u001b[13;2u",
+            parser.toAnsiSequence(TuiEvent.Key(TuiKey.ENTER, shift = true), kittyKeyboardFlags = 1),
+        )
+        assertEquals(
+            "\u001b[13;3u",
+            parser.toAnsiSequence(TuiEvent.Key(TuiKey.ENTER, alt = true), kittyKeyboardFlags = 1),
+        )
+    }
 }

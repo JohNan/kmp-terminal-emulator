@@ -39,8 +39,14 @@ sealed interface TuiEvent {
         val row: Int,
         val released: Boolean,
         val wheelUp: Boolean = false,
-        val wheelDown: Boolean = false
-    ) : TuiEvent
+        val wheelDown: Boolean = false,
+        val isMotion: Boolean = false,
+        val shift: Boolean = false,
+        val alt: Boolean = false,
+        val ctrl: Boolean = false,
+    ) : TuiEvent {
+        val baseButton: Int get() = button and 0x03
+    }
 
     data class Paste(
         val text: String
@@ -109,8 +115,14 @@ class TuiInputParser {
                                 val col = (parts[1].toIntOrNull() ?: 1) - 1
                                 val row = (parts[2].toIntOrNull() ?: 1) - 1
                                 val released = term == 'm'
-                                val wheelUp = btn == 64
-                                val wheelDown = btn == 65
+                                val isMotion = (btn and 32) != 0
+                                val isWheel = (btn and 64) != 0
+                                val baseBtn = btn and 3
+                                val shift = (btn and 4) != 0
+                                val alt = (btn and 8) != 0
+                                val ctrl = (btn and 16) != 0
+                                val wheelUp = isWheel && baseBtn == 0
+                                val wheelDown = isWheel && baseBtn == 1
                                 events.add(
                                     TuiEvent.Mouse(
                                         button = btn,
@@ -118,8 +130,12 @@ class TuiInputParser {
                                         row = maxOf(0, row),
                                         released = released,
                                         wheelUp = wheelUp,
-                                        wheelDown = wheelDown
-                                    )
+                                        wheelDown = wheelDown,
+                                        isMotion = isMotion,
+                                        shift = shift,
+                                        alt = alt,
+                                        ctrl = ctrl,
+                                    ),
                                 )
                                 i = j + 1
                                 continue
@@ -241,119 +257,25 @@ class TuiInputParser {
                                         ctrl = ctrl,
                                         eventType = eventType,
                                     )
+                                    27 -> if (paramGroups.size >= 3) {
+                                        val cp = paramGroups[2].toIntOrNull() ?: 0
+                                        mapCodepointToKey(cp, shiftedParam = null, shift, alt, ctrl, eventType)
+                                    } else {
+                                        null
+                                    }
                                     else -> null
                                 }
                             }
-                            'u' -> when (firstParam) {
-                                13 -> TuiEvent.Key(
-                                    TuiKey.ENTER,
-                                    shift = shift,
-                                    alt = alt,
-                                    ctrl = ctrl,
-                                    eventType = eventType,
-                                )
-                                9 -> TuiEvent.Key(
-                                    TuiKey.TAB,
-                                    shift = shift,
-                                    alt = alt,
-                                    ctrl = ctrl,
-                                    eventType = eventType,
-                                )
-                                127, 8 -> TuiEvent.Key(
-                                    TuiKey.BACKSPACE,
-                                    shift = shift,
-                                    alt = alt,
-                                    ctrl = ctrl,
-                                    eventType = eventType,
-                                )
-                                27 -> TuiEvent.Key(
-                                    TuiKey.ESCAPE,
-                                    shift = shift,
-                                    alt = alt,
-                                    ctrl = ctrl,
-                                    eventType = eventType,
-                                )
-                                57350 -> TuiEvent.Key(
-                                    TuiKey.LEFT,
-                                    shift = shift,
-                                    alt = alt,
-                                    ctrl = ctrl,
-                                    eventType = eventType,
-                                )
-                                57351 -> TuiEvent.Key(
-                                    TuiKey.RIGHT,
-                                    shift = shift,
-                                    alt = alt,
-                                    ctrl = ctrl,
-                                    eventType = eventType,
-                                )
-                                57352 -> TuiEvent.Key(
-                                    TuiKey.UP,
-                                    shift = shift,
-                                    alt = alt,
-                                    ctrl = ctrl,
-                                    eventType = eventType,
-                                )
-                                57353 -> TuiEvent.Key(
-                                    TuiKey.DOWN,
-                                    shift = shift,
-                                    alt = alt,
-                                    ctrl = ctrl,
-                                    eventType = eventType,
-                                )
-                                57354 -> TuiEvent.Key(
-                                    TuiKey.PAGE_UP,
-                                    shift = shift,
-                                    alt = alt,
-                                    ctrl = ctrl,
-                                    eventType = eventType,
-                                )
-                                57355 -> TuiEvent.Key(
-                                    TuiKey.PAGE_DOWN,
-                                    shift = shift,
-                                    alt = alt,
-                                    ctrl = ctrl,
-                                    eventType = eventType,
-                                )
-                                57356 -> TuiEvent.Key(
-                                    TuiKey.HOME,
-                                    shift = shift,
-                                    alt = alt,
-                                    ctrl = ctrl,
-                                    eventType = eventType,
-                                )
-                                57357 -> TuiEvent.Key(
-                                    TuiKey.END,
-                                    shift = shift,
-                                    alt = alt,
-                                    ctrl = ctrl,
-                                    eventType = eventType,
-                                )
-                                57349 -> TuiEvent.Key(
-                                    TuiKey.DELETE,
-                                    shift = shift,
-                                    alt = alt,
-                                    ctrl = ctrl,
-                                    eventType = eventType,
-                                )
-                                in 32..0x10FFFF -> {
-                                    val ch = (if (shift && shiftedParam != null) shiftedParam else firstParam).toChar()
-                                    TuiEvent.Key(
-                                        TuiKey.CHAR,
-                                        char = ch,
-                                        shift = shift,
-                                        alt = alt,
-                                        ctrl = ctrl,
-                                        eventType = eventType,
-                                    )
-                                }
-                                else -> null
-                            }
+                            'u' -> mapCodepointToKey(firstParam, shiftedParam, shift, alt, ctrl, eventType)
                             else -> null
                         }
 
                         if (keyEvent != null) {
                             events.add(keyEvent)
+                            i = j + 1
+                            continue
+                        }
+                        if (finalChar == 'u' && (firstParam in 57344..63743 || firstParam > 0xFFFF)) {
                             i = j + 1
                             continue
                         }
@@ -374,6 +296,22 @@ class TuiInputParser {
                         i += 3
                         continue
                     }
+                } else if (b2 == 13 || b2 == 10) {
+                    events.add(TuiEvent.Key(TuiKey.ENTER, alt = true))
+                    if (b2 == 13 && i + 2 < len && bytes[i + 2].toInt() == 10) {
+                        i += 3
+                    } else {
+                        i += 2
+                    }
+                    continue
+                } else if (b2 == 127 || b2 == 8) {
+                    events.add(TuiEvent.Key(TuiKey.BACKSPACE, alt = true))
+                    i += 2
+                    continue
+                } else if (b2 in 1..26) {
+                    events.add(TuiEvent.Key(TuiKey.CHAR, char = ('a'.code + b2 - 1).toChar(), ctrl = true, alt = true))
+                    i += 2
+                    continue
                 } else if (b2 in 32..126) { // Alt + key
                     events.add(TuiEvent.Key(TuiKey.CHAR, char = b2.toChar(), alt = true))
                     i += 2
@@ -439,6 +377,54 @@ class TuiInputParser {
         return events
     }
 
+    private fun mapCodepointToKey(
+        cp: Int,
+        shiftedParam: Int?,
+        shift: Boolean,
+        alt: Boolean,
+        ctrl: Boolean,
+        eventType: Int,
+    ): TuiEvent.Key? {
+        val mappedKey = when (cp) {
+            13, 57414 -> TuiKey.ENTER
+            9 -> TuiKey.TAB
+            127, 8 -> TuiKey.BACKSPACE
+            27 -> TuiKey.ESCAPE
+            57350 -> TuiKey.LEFT
+            57351 -> TuiKey.RIGHT
+            57352 -> TuiKey.UP
+            57353 -> TuiKey.DOWN
+            57354 -> TuiKey.PAGE_UP
+            57355 -> TuiKey.PAGE_DOWN
+            57356 -> TuiKey.HOME
+            57357 -> TuiKey.END
+            57349 -> TuiKey.DELETE
+            else -> null
+        }
+        if (mappedKey != null) {
+            return TuiEvent.Key(
+                mappedKey,
+                shift = shift,
+                alt = alt,
+                ctrl = ctrl,
+                eventType = eventType,
+            )
+        }
+        if (cp in 57344..63743) return null
+        val targetCp = if (shift && shiftedParam != null) shiftedParam else cp
+        if (targetCp in 32..0xFFFF) {
+            return TuiEvent.Key(
+                TuiKey.CHAR,
+                char = targetCp.toChar(),
+                shift = shift,
+                alt = alt,
+                ctrl = ctrl,
+                eventType = eventType,
+            )
+        }
+        return null
+    }
+
     /**
      * Converts a [TuiEvent.Key] event to its corresponding ANSI byte sequence.
      */
@@ -452,10 +438,14 @@ class TuiInputParser {
             val mod = 1 + (if (event.shift) 1 else 0) + (if (event.alt) 2 else 0) + (if (event.ctrl) 4 else 0)
 
             return when (event.key) {
-                TuiKey.ENTER -> "\r"
-                TuiKey.BACKSPACE -> "\u007f"
+                TuiKey.ENTER -> when {
+                    event.alt && !event.ctrl -> "\u001b\r"
+                    event.shift && !event.alt && !event.ctrl -> "\n"
+                    else -> "\r"
+                }
+                TuiKey.BACKSPACE -> if (event.alt) "\u001b\u007f" else "\u007f"
                 TuiKey.TAB -> if (event.shift) "\u001b[Z" else "\t"
-                TuiKey.ESCAPE -> "\u001b"
+                TuiKey.ESCAPE -> if (event.alt) "\u001b\u001b" else "\u001b"
                 TuiKey.UP -> if (mod > 1) {
                     "\u001b[1;${mod}A"
                 } else if (applicationCursorKeys) {
@@ -490,17 +480,25 @@ class TuiInputParser {
                 TuiKey.PAGE_DOWN -> if (mod > 1) "\u001b[6;$mod~" else "\u001b[6~"
                 TuiKey.DELETE -> if (mod > 1) "\u001b[3;$mod~" else "\u001b[3~"
                 TuiKey.CHAR -> {
-                    if (event.ctrl && event.char != null) {
-                        val c = event.char.lowercaseChar()
-                        if (c in 'a'..'z') {
-                            (c.code - 'a'.code + 1).toChar().toString()
-                        } else {
-                            event.char.toString()
+                    val ch = event.char ?: return ""
+                    if (event.ctrl) {
+                        val lower = ch.lowercaseChar()
+                        val ctrlStr = when (lower) {
+                            in 'a'..'z' -> (lower.code - 'a'.code + 1).toChar().toString()
+                            ' ', '@', '2' -> "\u0000"
+                            '[', '3' -> "\u001b"
+                            '\\', '4' -> "\u001c"
+                            ']', '5' -> "\u001d"
+                            '^', '6' -> "\u001e"
+                            '_', '/', '7' -> "\u001f"
+                            '?', '8' -> "\u007f"
+                            else -> ch.toString()
                         }
-                    } else if (event.alt && event.char != null) {
-                        "\u001b${event.char}"
+                        if (event.alt) "\u001b$ctrlStr" else ctrlStr
+                    } else if (event.alt) {
+                        "\u001b$ch"
                     } else {
-                        event.char?.toString() ?: ""
+                        ch.toString()
                     }
                 }
             }
