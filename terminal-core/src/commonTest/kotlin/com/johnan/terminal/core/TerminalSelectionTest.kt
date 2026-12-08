@@ -148,4 +148,84 @@ class TerminalSelectionTest {
         assertTrue(ActiveCursor.entries.contains(ActiveCursor.START))
         assertTrue(ActiveCursor.entries.contains(ActiveCursor.END))
     }
+
+    private fun makeRow(
+        cols: Int,
+        text: String = "",
+    ): Array<TerminalCell> = Array(cols) { col ->
+        if (col < text.length) TerminalCell.create(text[col]) else TerminalCell.EMPTY
+    }
+
+    @Test
+    fun testExtractTextFromScreenStateSingleAndMultiLine() {
+        val state = TerminalScreenState(
+            rows = listOf(
+                makeRow(20, "Hello World"),
+                makeRow(20, "Line Two"),
+                makeRow(20, "Line Three"),
+            ),
+            cols = 20,
+            terminalRows = 3,
+            cursorRow = 0,
+            cursorCol = 0,
+            cursorVisible = true,
+            scrollback = emptyList(),
+        )
+
+        assertEquals("Hello", TerminalSelection(0, 0, 0, 4).extractText(state))
+        assertEquals("World", TerminalSelection(0, 6, 0, 10).extractText(state))
+        assertEquals("World\nLine Two\nLine", TerminalSelection(0, 6, 2, 3).extractText(state))
+    }
+
+    @Test
+    fun testExtractTextFromScreenStateWithScrollback() = kotlinx.coroutines.test.runTest {
+        val emulator = TerminalEmulator(rows = 3, cols = 20)
+        emulator.processOutput("Line 1\r\nLine 2\r\nLine 3\r\nLine 4")
+
+        val state = emulator.screenState.value
+        assertTrue(state.scrollback.isNotEmpty())
+        val sbSize = state.scrollback.size
+        val selection = TerminalSelection(startRow = 0, startCol = 0, endRow = sbSize, endCol = 5)
+        assertEquals("Line 1\nLine 2", selection.extractText(state))
+    }
+
+    @Test
+    fun testExtractTextFromScreenStateSanitizesKittyPlaceholders() {
+        val row0 = Array(10) { col ->
+            when (col) {
+                0 -> TerminalCell.create('A')
+                1, 2 -> TerminalCell.createCodepoint(KITTY_PLACEHOLDER_CODEPOINT)
+                3 -> TerminalCell.create('B')
+                4, 5 -> TerminalCell.createCodepoint(KITTY_PLACEHOLDER_CODEPOINT)
+                else -> TerminalCell.EMPTY
+            }
+        }
+        val state = TerminalScreenState(
+            rows = listOf(row0),
+            cols = 10,
+            terminalRows = 1,
+            cursorRow = 0,
+            cursorCol = 0,
+            cursorVisible = true,
+            scrollback = emptyList(),
+        )
+
+        assertEquals("A  B", TerminalSelection(0, 0, 0, 9).extractText(state))
+    }
+
+    @Test
+    fun testExtractTextFromScreenStateOutOfBoundsReturnsEmpty() {
+        val state = TerminalScreenState(
+            rows = listOf(makeRow(10, "Hello")),
+            cols = 10,
+            terminalRows = 1,
+            cursorRow = 0,
+            cursorCol = 0,
+            cursorVisible = true,
+            scrollback = emptyList(),
+        )
+
+        assertEquals("", TerminalSelection(-1, 0, 0, 4).extractText(state))
+        assertEquals("", TerminalSelection(0, 0, 1, 4).extractText(state))
+    }
 }

@@ -68,14 +68,14 @@ class NativeTerminalIo : TerminalIo {
                 tcsetattr(STDIN_FILENO, TCSAFLUSH, raw.ptr)
             }
 
-            writeStdout("\u001b[?1049h\u001b[?1000h\u001b[?1006h\u001b[?2004h")
+            writeStdout(ENTER_RAW_TUI_SEQUENCES)
         }
     }
 
     override fun exitRawTuiMode() {
         if (inRawMode) {
             inRawMode = false
-            writeStdout("\u001b[?2004l\u001b[?1006l\u001b[?1000l\u001b[?25h\u001b[0m\u001b[?1049l")
+            writeStdout(EXIT_RAW_TUI_SEQUENCES)
             tcsetattr(STDIN_FILENO, TCSAFLUSH, origTermios.ptr)
         }
     }
