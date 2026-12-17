@@ -691,8 +691,8 @@ class AnsiParser(
             }
             'r' -> {
                 parseParamsToBuffer()
-                val top = (if (paramCount > 0) paramValues[0] else 1) - 1
-                val bottom = (if (paramCount > 1) paramValues[1] else screenBuffer.rows) - 1
+                val top = (if (paramCount > 0 && paramValues[0] != 0) paramValues[0] else 1) - 1
+                val bottom = (if (paramCount > 1 && paramValues[1] != 0) paramValues[1] else screenBuffer.rows) - 1
 
                 log("DECSTBM") { "top=${top + 1}, bottom=${bottom + 1}, bufferRows=${screenBuffer.rows}" }
 
