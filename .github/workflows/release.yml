@@ -189,15 +189,13 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
 
       - name: Build Native macOS Targets
-        run: ./gradlew :terminal-core:linkReleaseStaticMacosArm64 :terminal-core:linkReleaseStaticMacosX64 :terminal-core:linkReleaseSharedMacosArm64 :terminal-core:linkReleaseSharedMacosX64 --no-daemon
+        run: ./gradlew :terminal-core:linkReleaseStaticMacosArm64 :terminal-core:linkReleaseSharedMacosArm64 --no-daemon
 
       - name: Prepare Native macOS Release Assets
         run: |
           mkdir -p macos-assets
           cp terminal-core/build/bin/macosArm64/releaseStatic/libterminal_core.a macos-assets/libterminal_core-macosArm64.a
-          cp terminal-core/build/bin/macosX64/releaseStatic/libterminal_core.a macos-assets/libterminal_core-macosX64.a
           cp terminal-core/build/bin/macosArm64/releaseShared/libterminal_core.dylib macos-assets/libterminal_core-macosArm64.dylib
-          cp terminal-core/build/bin/macosX64/releaseShared/libterminal_core.dylib macos-assets/libterminal_core-macosX64.dylib
 
       - name: Upload macOS Release Assets
         uses: softprops/action-gh-release@v3
@@ -205,8 +203,6 @@ jobs:
           tag_name: v${{ env.version_name }}
           files: |
             macos-assets/libterminal_core-macosArm64.a
-            macos-assets/libterminal_core-macosX64.a
             macos-assets/libterminal_core-macosArm64.dylib
-            macos-assets/libterminal_core-macosX64.dylib
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

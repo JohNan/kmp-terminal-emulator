@@ -35,7 +35,6 @@ kotlin {
 
     listOf(
         macosArm64(),
-        macosX64(),
         linuxX64(),
         linuxArm64(),
         mingwX64(),
@@ -72,7 +71,11 @@ kotlin {
 
 android {
     namespace = "com.johnan.terminal.core"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
     defaultConfig {
         minSdk = 24
     }

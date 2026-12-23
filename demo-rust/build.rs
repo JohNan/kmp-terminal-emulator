@@ -52,7 +52,6 @@ fn main() {
         ("linux", "x86_64") => "linuxX64",
         ("linux", "aarch64") => "linuxArm64",
         ("macos", "aarch64") => "macosArm64",
-        ("macos", "x86_64") => "macosX64",
         ("windows", "x86_64") => "mingwX64",
         (os, arch) => {
             eprintln!(
