@@ -152,7 +152,7 @@ An open-source headless workspace orchestrator and multiplatform companion suite
 ## Key Features
 
 - **Decoupled Tiered Architecture**: 
-  - `:terminal-core`: Pure Kotlin multiplatform terminal state machine, screen buffer, ANSI/VT100 parser, `TerminalPalette`, `SixelDecoder`, `TerminalPointerShape`, and text selection models (`TerminalSelection`, `TerminalSelectionLogic`, `PointerMouseEvent`, `MouseButton`). Zero UI dependencies. Compiles to native C-ABI shared (`libterminal_core.so` / `libterminal_core.dylib` / `terminal_core.dll`) and static (`libterminal_core.a`) libraries on Linux (`linuxX64`, `linuxArm64`), macOS (`macosArm64`, `macosX64`), and Windows (`mingwX64`).
+  - `:terminal-core`: Pure Kotlin multiplatform terminal state machine, screen buffer, ANSI/VT100 parser, `TerminalPalette`, `SixelDecoder`, `TerminalPointerShape`, and text selection models (`TerminalSelection`, `TerminalSelectionLogic`, `PointerMouseEvent`, `MouseButton`). Zero UI dependencies. Compiles to native C-ABI shared (`libterminal_core.so` / `libterminal_core.dylib` / `terminal_core.dll`) and static (`libterminal_core.a`) libraries on Linux (`linuxX64`, `linuxArm64`), macOS (`macosArm64`), and Windows (`mingwX64`).
   - `:terminal-ui`: Hardware-accelerated Compose Multiplatform canvas renderer, desktop mouse & touch gesture recognizers (including pinch-to-zoom via `enablePinchToZoom` / `onFontSizeChange`), platform-native input capture with inline IME composing overlay & mouse soft-keyboard suppression, selection overlays, `TerminalSearchBar` & multi-row `SearchOverlay`, `OSC 9;4` top progress bar, `DEC Mode 2031` dark/light theme reporting, `OSC 133` prompt mark gutter indicators & viewport navigation (`TerminalPromptActions`), `OSC 22` pointer shapes (`TerminalPointerShape`), hover-only URL underline & pill preview (`showUrlHoverPill`), accessibility semantics & live-region announcements (`enableAccessibilityLiveRegion`), toolbar key bars, automatic DECSCUSR dynamic cursor shape mapping, OSC 10/11/12 live color overrides, cluster-aware `TerminalGlyphCache` LRU, and Kitty Progressive Keyboard + xterm hardware modifier input dispatch.
   - `:terminal-tui`: Low-allocation differential ANSI terminal UI renderer, 24-bit TrueColor, offscreen grid surface (`TuiSurface`) with full UAX #29 grapheme cluster tracking (`extraCluster`, `getGlyphString`), Kitty `U=1` Unicode placeholder (`U+10EEEE`) passthrough, extended underline styles (`UnderlineStyle` / SGR `4:x`), 24-bit underline RGB (SGR `58;2;r;g;b`), overline (SGR `53`), OSC 8 explicit hyperlinks, and raw VT100 / SGR input parser (`TuiInputParser`).
 - **Native C-ABI & Zero-Allocation FFI Interop**:
@@ -231,10 +231,10 @@ An open-source headless workspace orchestrator and multiplatform companion suite
   - Desktop (`jvm`)
   - Android (`androidMain`)
   - iOS (`iosArm64`, `iosSimulatorArm64`)
-  - macOS (`macosArm64`, `macosX64`)
+  - macOS (`macosArm64`)
   - Linux (`linuxX64`, `linuxArm64`)
   - Windows (`mingwX64`)
-  - Native C-ABI / FFI (`linuxX64`, `linuxArm64`, `macosArm64`, `macosX64`, `mingwX64`) via `libterminal_core`
+  - Native C-ABI / FFI (`linuxX64`, `linuxArm64`, `macosArm64`, `mingwX64`) via `libterminal_core`
 
 ---
 
