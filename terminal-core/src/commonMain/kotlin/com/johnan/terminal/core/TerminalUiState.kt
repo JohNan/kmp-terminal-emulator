@@ -3,7 +3,7 @@ package com.johnan.terminal.core
 data class LogEntry(
     val id: String,
     val message: String,
-    val timestamp: kotlinx.datetime.Instant,
+    val timestamp: kotlin.time.Instant,
     val type: String = "info",
 )
 
