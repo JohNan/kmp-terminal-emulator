@@ -76,6 +76,7 @@ class TerminalImageFrame(
  * @property currentFrameIndex 0-based active frame index (`0` = root frame).
  * @property animationState Playback state controlled via Kitty `a=a`.
  * @property loopCount Kitty `v=` loop policy (`0` = default, `1` = infinite, `N > 1` = `N - 1` loops).
+ * @property isTransient Kitty `N=1` transient usage hint for eviction priority under memory pressure.
  */
 class TerminalImage(
     val id: Int,
@@ -90,6 +91,7 @@ class TerminalImage(
     val currentFrameIndex: Int = 0,
     val animationState: KittyAnimationState = KittyAnimationState.STOPPED,
     val loopCount: Int = 0,
+    val isTransient: Boolean = false,
 ) {
     val totalFrameCount: Int get() = 1 + frames.size
 
@@ -124,6 +126,7 @@ class TerminalImage(
         animationState: KittyAnimationState = this.animationState,
         loopCount: Int = this.loopCount,
         version: Long = this.version,
+        isTransient: Boolean = this.isTransient,
     ): TerminalImage = TerminalImage(
         id = id,
         imageNumber = imageNumber,
@@ -137,6 +140,7 @@ class TerminalImage(
         currentFrameIndex = currentFrameIndex,
         animationState = animationState,
         loopCount = loopCount,
+        isTransient = isTransient,
     )
 
     override fun equals(other: Any?): Boolean {

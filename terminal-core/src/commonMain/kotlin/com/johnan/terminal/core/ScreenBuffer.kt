@@ -279,6 +279,22 @@ class ScreenBuffer(
         return if (list.isEmpty()) emptyList() else list.sortedBy { it.zIndex }
     }
 
+    private fun pickEvictionCandidateKey(excludeImageId: Int? = null): Int? {
+        var firstTransient: Int? = null
+        var firstFifo: Int? = null
+        for ((key, img) in images) {
+            if (key == excludeImageId) continue
+            if (firstFifo == null) firstFifo = key
+            if (img.isTransient) {
+                val hasPlacement = primaryPlacements.any { it.imageId == key } ||
+                    alternatePlacements.any { it.imageId == key }
+                if (!hasPlacement) return key
+                if (firstTransient == null) firstTransient = key
+            }
+        }
+        return firstTransient ?: firstFifo
+    }
+
     fun storeImage(image: TerminalImage): Boolean {
         if (image.byteSize > maxImageMemoryBytes) return false
         val existing = images.remove(image.id)
@@ -286,7 +302,7 @@ class ScreenBuffer(
             totalImageBytes -= existing.byteSize
         }
         while (totalImageBytes + image.byteSize > maxImageMemoryBytes && images.isNotEmpty()) {
-            val oldestKey = images.keys.first()
+            val oldestKey = pickEvictionCandidateKey() ?: break
             val evicted = images.remove(oldestKey)!!
             totalImageBytes -= evicted.byteSize
             primaryPlacements.removeAll { it.imageId == oldestKey && !it.isVirtual }
@@ -388,7 +404,7 @@ class ScreenBuffer(
         if (newSize > maxImageMemoryBytes) return false
         val delta = newSize - existing.byteSize
         while (totalImageBytes + delta > maxImageMemoryBytes && images.size > 1) {
-            val oldestOtherKey = images.keys.firstOrNull { it != imageId } ?: break
+            val oldestOtherKey = pickEvictionCandidateKey(excludeImageId = imageId) ?: break
             val evicted = images.remove(oldestOtherKey) ?: break
             totalImageBytes -= evicted.byteSize
             primaryPlacements.removeAll { it.imageId == oldestOtherKey && !it.isVirtual }
