@@ -177,6 +177,8 @@ class TerminalImage(
  * @property parentPlacementId Parent placement ID (`Q=`) for relative placements, or `0`.
  * @property relativeColOffset Column offset (`H=`) relative to the parent placement.
  * @property relativeRowOffset Row offset (`V=`) relative to the parent placement.
+ * @property explicitCols Client-requested column span (`c=`), or `0` if omitted/implicit.
+ * @property explicitRows Client-requested row span (`r=`), or `0` if omitted/implicit.
  */
 data class TerminalImagePlacement(
     val imageId: Int,
@@ -197,4 +199,6 @@ data class TerminalImagePlacement(
     val parentPlacementId: Int = 0,
     val relativeColOffset: Int = 0,
     val relativeRowOffset: Int = 0,
+    val explicitCols: Int = 0,
+    val explicitRows: Int = 0,
 )

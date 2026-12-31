@@ -9,6 +9,7 @@ import com.johnan.terminal.core.KittyUnicodePlaceholders
 import com.johnan.terminal.core.TerminalCell
 import com.johnan.terminal.core.TerminalImage
 import com.johnan.terminal.core.TerminalImagePlacement
+import kotlin.math.roundToInt
 
 internal fun kittyFrameCacheKey(
     imageId: Int,
@@ -21,18 +22,42 @@ internal enum class KittyPlacementPass {
     OVER_TEXT,
 }
 
+internal fun computeKittyPlacementDestSize(
+    placement: TerminalImagePlacement,
+    srcW: Int,
+    srcH: Int,
+    cellWidth: Float,
+    cellHeight: Float,
+): IntSize {
+    if (srcW <= 0 || srcH <= 0) return IntSize(0, 0)
+    val explicitCols = placement.explicitCols
+    val explicitRows = placement.explicitRows
+    return when {
+        explicitCols <= 0 && explicitRows <= 0 -> IntSize(srcW, srcH)
+        explicitCols > 0 && explicitRows <= 0 -> {
+            val dstW = (explicitCols * cellWidth).roundToInt().coerceAtLeast(1)
+            val dstH = (dstW.toFloat() * srcH.toFloat() / srcW.toFloat()).roundToInt().coerceAtLeast(1)
+            IntSize(dstW, dstH)
+        }
+        explicitRows > 0 && explicitCols <= 0 -> {
+            val dstH = (explicitRows * cellHeight).roundToInt().coerceAtLeast(1)
+            val dstW = (dstH.toFloat() * srcW.toFloat() / srcH.toFloat()).roundToInt().coerceAtLeast(1)
+            IntSize(dstW, dstH)
+        }
+        else -> {
+            val dstW = (explicitCols * cellWidth).roundToInt().coerceAtLeast(1)
+            val dstH = (explicitRows * cellHeight).roundToInt().coerceAtLeast(1)
+            IntSize(dstW, dstH)
+        }
+    }
+}
+
 internal fun DrawScope.drawKittyPlacement(
     placement: TerminalImagePlacement,
     bitmap: ImageBitmap,
     cellWidth: Float,
     cellHeight: Float,
 ) {
-    val dstX = (placement.col * cellWidth + placement.cellOffsetX).toInt()
-    val dstY = (placement.anchorLine * cellHeight + placement.cellOffsetY).toInt()
-    val dstW = (placement.cols * cellWidth).toInt()
-    val dstH = (placement.rows * cellHeight).toInt()
-    if (dstW <= 0 || dstH <= 0) return
-
     val srcX = placement.srcX.coerceIn(0, bitmap.width)
     val srcY = placement.srcY.coerceIn(0, bitmap.height)
     val srcW = (if (placement.srcWidth > 0) placement.srcWidth else (bitmap.width - srcX))
@@ -41,12 +66,17 @@ internal fun DrawScope.drawKittyPlacement(
         .coerceIn(0, bitmap.height - srcY)
     if (srcW <= 0 || srcH <= 0) return
 
+    val dstX = (placement.col * cellWidth + placement.cellOffsetX).toInt()
+    val dstY = (placement.anchorLine * cellHeight + placement.cellOffsetY).toInt()
+    val dstSize = computeKittyPlacementDestSize(placement, srcW, srcH, cellWidth, cellHeight)
+    if (dstSize.width <= 0 || dstSize.height <= 0) return
+
     drawImage(
         image = bitmap,
         srcOffset = IntOffset(srcX, srcY),
         srcSize = IntSize(srcW, srcH),
         dstOffset = IntOffset(dstX, dstY),
-        dstSize = IntSize(dstW, dstH),
+        dstSize = dstSize,
     )
 }
 

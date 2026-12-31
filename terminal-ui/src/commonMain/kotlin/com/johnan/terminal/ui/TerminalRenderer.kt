@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -104,6 +105,8 @@ fun TerminalRenderer(
     onSearchStateChange: ((SearchState) -> Unit)? = null,
     onSearchOpen: (() -> Unit)? = null,
     onThemeChanged: ((Boolean) -> Unit)? = null,
+    isVisible: Boolean = true,
+    onVisibilityChanged: ((Boolean) -> Unit)? = null,
     onCopyLastCommandOutput: ((String) -> Unit)? = null,
     onPromptActionsAvailable: ((TerminalPromptActions) -> Unit)? = null,
     onFontSizeChange: ((Float) -> Unit)? = null,
@@ -139,6 +142,7 @@ fun TerminalRenderer(
     val currentTerminalState by rememberUpdatedState(terminalState)
     val currentOnInput by rememberUpdatedState(onInput)
     val currentOnThemeChanged by rememberUpdatedState(onThemeChanged)
+    val currentOnVisibilityChanged by rememberUpdatedState(onVisibilityChanged)
     val currentOnCopyLastCommandOutput by rememberUpdatedState(onCopyLastCommandOutput)
 
     var themeInitialized by remember { mutableStateOf(false) }
@@ -155,6 +159,37 @@ fun TerminalRenderer(
                 callback(isDark)
             } else if (currentTerminalState.themeReportingEnabled) {
                 currentOnInput(if (isDark) "\u001B[?997;1n" else "\u001B[?997;2n")
+            }
+        }
+    }
+
+    var visibilityInitialized by remember { mutableStateOf(false) }
+    var lastReportedVisible by remember { mutableStateOf(isVisible) }
+    LaunchedEffect(isVisible) {
+        if (!visibilityInitialized) {
+            visibilityInitialized = true
+            lastReportedVisible = isVisible
+            currentOnVisibilityChanged?.invoke(isVisible)
+        } else if (lastReportedVisible != isVisible) {
+            lastReportedVisible = isVisible
+            val callback = currentOnVisibilityChanged
+            if (callback != null) {
+                callback(isVisible)
+            } else if (currentTerminalState.visibilityReportingEnabled) {
+                currentOnInput(if (isVisible) "\u001B[?999;1n" else "\u001B[?999;2n")
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            if (lastReportedVisible) {
+                lastReportedVisible = false
+                val callback = currentOnVisibilityChanged
+                if (callback != null) {
+                    callback(false)
+                } else if (currentTerminalState.visibilityReportingEnabled) {
+                    currentOnInput("\u001B[?999;2n")
+                }
             }
         }
     }
@@ -656,9 +691,16 @@ fun TerminalRenderer(
         val effectiveOnMouseEvent = onMouseEvent ?: defaultOnMouseEvent
 
         val defaultOnPointerMouseEvent: (PointerMouseEvent) -> Unit =
-            remember(onMouseEvent, onInput, terminalState.sgrMouseModeEnabled) {
+            remember(
+                onMouseEvent,
+                onInput,
+                terminalState.sgrMouseModeEnabled,
+                terminalState.sgrPixelsMouseModeEnabled,
+            ) {
                 { event ->
-                    if (onMouseEvent != null &&
+                    if (terminalState.sgrPixelsMouseModeEnabled) {
+                        event.encode(terminalState.sgrMouseModeEnabled, true)?.let(onInput)
+                    } else if (onMouseEvent != null &&
                         (
                             event.button == MouseButton.LEFT ||
                                 event.type == MouseEvent.WheelUp ||
@@ -670,7 +712,7 @@ fun TerminalRenderer(
                     ) {
                         onMouseEvent(event.type, event.row, event.col)
                     } else {
-                        event.encode(terminalState.sgrMouseModeEnabled)?.let(onInput)
+                        event.encode(terminalState.sgrMouseModeEnabled, false)?.let(onInput)
                     }
                 }
             }

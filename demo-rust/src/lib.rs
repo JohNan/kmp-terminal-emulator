@@ -65,6 +65,16 @@ pub mod ffi {
         ) -> i32;
         pub fn terminal_get_mouse_tracking_mode(handle: *mut c_void) -> i32;
         pub fn terminal_is_sgr_mouse_mode_enabled(handle: *mut c_void) -> i32;
+        pub fn terminal_is_sgr_pixels_mouse_mode_enabled(handle: *mut c_void) -> i32;
+        pub fn terminal_is_in_band_resize_enabled(handle: *mut c_void) -> i32;
+        pub fn terminal_is_visibility_reporting_enabled(handle: *mut c_void) -> i32;
+        pub fn terminal_is_visible(handle: *mut c_void) -> i32;
+        pub fn terminal_report_visibility_changed(
+            handle: *mut c_void,
+            visible: i32,
+            out_utf8: *mut i8,
+            capacity: i32,
+        ) -> i32;
         pub fn terminal_read_viewport(
             handle: *mut c_void,
             out_buffer: *mut i32,
@@ -601,6 +611,44 @@ impl Terminal {
         unsafe { ffi::terminal_is_sgr_mouse_mode_enabled(self.handle.as_ptr()) != 0 }
     }
 
+    /// Returns whether SGR-Pixels 1016 mouse coordinate encoding is enabled.
+    pub fn sgr_pixels_mouse_mode(&self) -> bool {
+        unsafe { ffi::terminal_is_sgr_pixels_mouse_mode_enabled(self.handle.as_ptr()) != 0 }
+    }
+
+    /// Returns whether DEC mode 2048 in-band resize notifications are enabled.
+    pub fn in_band_resize_enabled(&self) -> bool {
+        unsafe { ffi::terminal_is_in_band_resize_enabled(self.handle.as_ptr()) != 0 }
+    }
+
+    /// Returns whether DEC mode 2033 visibility reporting is enabled.
+    pub fn visibility_reporting_enabled(&self) -> bool {
+        unsafe { ffi::terminal_is_visibility_reporting_enabled(self.handle.as_ptr()) != 0 }
+    }
+
+    /// Returns whether the terminal is currently marked visible.
+    pub fn is_visible(&self) -> bool {
+        unsafe { ffi::terminal_is_visible(self.handle.as_ptr()) != 0 }
+    }
+
+    /// Updates terminal visibility state and returns the DSR 2033 notification sequence if enabled.
+    pub fn report_visibility_changed(&mut self, visible: bool) -> Option<String> {
+        let mut buf = [0u8; 32];
+        let len = unsafe {
+            ffi::terminal_report_visibility_changed(
+                self.handle.as_ptr(),
+                i32::from(visible),
+                buf.as_mut_ptr() as *mut i8,
+                buf.len() as i32,
+            )
+        };
+        if len < 0 {
+            return None;
+        }
+        let count = (len as usize).min(buf.len());
+        Some(String::from_utf8_lossy(&buf[..count]).into_owned())
+    }
+
     /// Returns the total number of BEL (ASCII 7) events received.
     pub fn bell_count(&self) -> i64 {
         unsafe { ffi::terminal_get_bell_count(self.handle.as_ptr()) }
@@ -1119,6 +1167,31 @@ impl Terminal {
     /// Returns SGR mouse mode (false) in stub mode.
     pub fn sgr_mouse_mode(&self) -> bool {
         false
+    }
+
+    /// Returns SGR-Pixels mouse mode (false) in stub mode.
+    pub fn sgr_pixels_mouse_mode(&self) -> bool {
+        false
+    }
+
+    /// Returns in-band resize mode (false) in stub mode.
+    pub fn in_band_resize_enabled(&self) -> bool {
+        false
+    }
+
+    /// Returns visibility reporting mode (false) in stub mode.
+    pub fn visibility_reporting_enabled(&self) -> bool {
+        false
+    }
+
+    /// Returns true in stub mode.
+    pub fn is_visible(&self) -> bool {
+        true
+    }
+
+    /// Returns None in stub mode.
+    pub fn report_visibility_changed(&mut self, _visible: bool) -> Option<String> {
+        None
     }
 
     /// Returns bell count (0) in stub mode.
@@ -1681,6 +1754,51 @@ mod tests {
 
         term.process_str("\x1b[?1006l");
         assert!(!term.sgr_mouse_mode());
+    }
+
+    #[test]
+    fn test_tgk_modes_1016_2033_2048() {
+        if !is_native_linked() {
+            return;
+        }
+        let mut term = Terminal::new(10, 40);
+        assert!(!term.sgr_pixels_mouse_mode());
+        assert!(!term.in_band_resize_enabled());
+        assert!(!term.visibility_reporting_enabled());
+        assert!(term.is_visible());
+        assert_eq!(term.report_visibility_changed(false), None);
+        assert!(!term.is_visible());
+
+        // DEC mode 1016: SGR-Pixels mouse coordinates
+        term.process_str("\x1b[?1016h");
+        assert!(term.sgr_pixels_mouse_mode());
+        term.process_str("\x1b[?1016l");
+        assert!(!term.sgr_pixels_mouse_mode());
+
+        // DEC mode 2048: In-band resize notifications
+        term.process_str("\x1b[?2048h");
+        assert!(term.in_band_resize_enabled());
+        assert_eq!(term.drain_response(), Some("\x1b[48;10;40;160;320t".to_string()));
+        term.process_str("\x1b[?2048l");
+        assert!(!term.in_band_resize_enabled());
+
+        // DEC mode 2033: Visibility reporting + CSI ? 998 n query
+        term.process_str("\x1b[?2033h");
+        assert!(term.visibility_reporting_enabled());
+        assert_eq!(term.drain_response(), Some("\x1b[?999;2n".to_string()));
+        term.process_str("\x1b[?998n");
+        assert_eq!(term.drain_response(), Some("\x1b[?999;2n".to_string()));
+
+        assert_eq!(
+            term.report_visibility_changed(true),
+            Some("\x1b[?999;1n".to_string()),
+        );
+        assert!(term.is_visible());
+        assert_eq!(term.drain_response(), Some("\x1b[?999;1n".to_string()));
+        assert_eq!(term.drain_response(), None);
+
+        term.process_str("\x1b[?2033l");
+        assert!(!term.visibility_reporting_enabled());
     }
 
     #[test]

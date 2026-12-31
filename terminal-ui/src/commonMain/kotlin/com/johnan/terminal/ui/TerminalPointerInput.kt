@@ -188,6 +188,22 @@ internal class MouseClickTracker {
     var clickCount: Int = 0
 }
 
+internal fun computeViewportPixelCoords(
+    offset: Offset,
+    cellWidth: Float,
+    cellHeight: Float,
+    scrollbackLineCount: Int,
+    visibleRows: Int,
+    cols: Int,
+    verticalOffset: Float = 0f,
+): Pair<Int, Int> {
+    val textW = (cols * cellWidth).toInt().coerceAtLeast(1)
+    val textH = (visibleRows * cellHeight).toInt().coerceAtLeast(1)
+    val pxX = offset.x.toInt().coerceIn(0, textW - 1)
+    val pxY = (offset.y - verticalOffset - scrollbackLineCount * cellHeight).toInt().coerceIn(0, textH - 1)
+    return Pair(pxX, pxY)
+}
+
 internal fun emitPointerMouseEvent(
     onPointerMouseEvent: ((PointerMouseEvent) -> Unit)?,
     onMouseEvent: (MouseEvent, Int, Int) -> Unit,
@@ -198,6 +214,8 @@ internal fun emitPointerMouseEvent(
     shift: Boolean,
     alt: Boolean,
     ctrl: Boolean,
+    pixelX: Int? = null,
+    pixelY: Int? = null,
 ) {
     if (onPointerMouseEvent != null) {
         onPointerMouseEvent(
@@ -209,6 +227,8 @@ internal fun emitPointerMouseEvent(
                 shiftPressed = shift,
                 altPressed = alt,
                 ctrlPressed = ctrl,
+                pixelX = pixelX,
+                pixelY = pixelY,
             ),
         )
     } else if (
@@ -499,6 +519,15 @@ internal fun Modifier.terminalStandardPointerInput(
                         if (downButtonsEvent.buttons.areAnyPressed && !hasExplicitButtonFlag) {
                             continue
                         }
+                        val (downPxX, downPxY) = computeViewportPixelCoords(
+                            offset = downPos,
+                            cellWidth = currentCellWidth,
+                            cellHeight = currentCellHeight,
+                            scrollbackLineCount = currentScrollbackLineCount,
+                            visibleRows = currentTerminalState.rows.size,
+                            cols = currentTerminalCols,
+                            verticalOffset = currentVerticalOffset,
+                        )
                         val pressSent = downVisibleRow in 0 until currentTerminalState.rows.size
                         if (pressSent) {
                             emitPointerMouseEvent(
@@ -511,11 +540,15 @@ internal fun Modifier.terminalStandardPointerInput(
                                 shift = downButtonsEvent.keyboardModifiers.isShiftPressed,
                                 alt = downButtonsEvent.keyboardModifiers.isAltPressed,
                                 ctrl = downButtonsEvent.keyboardModifiers.isCtrlPressed,
+                                pixelX = downPxX,
+                                pixelY = downPxY,
                             )
                         }
 
                         var lastRow = downVisibleRow
                         var lastCol = downCol
+                        var lastPxX = downPxX
+                        var lastPxY = downPxY
 
                         while (true) {
                             val event = awaitPointerEvent()
@@ -546,6 +579,8 @@ internal fun Modifier.terminalStandardPointerInput(
                                         shift = event.keyboardModifiers.isShiftPressed,
                                         alt = event.keyboardModifiers.isAltPressed,
                                         ctrl = event.keyboardModifiers.isCtrlPressed,
+                                        pixelX = lastPxX,
+                                        pixelY = lastPxY,
                                     )
                                 }
                                 change?.consume()
@@ -572,11 +607,25 @@ internal fun Modifier.terminalStandardPointerInput(
                                     (currentTerminalState.rows.size - 1).coerceAtLeast(0)
                                 val curVisibleRow =
                                     (curRow - currentScrollbackLineCount).coerceIn(0, maxVisibleRow)
+                                val (curPxX, curPxY) = computeViewportPixelCoords(
+                                    offset = change.position,
+                                    cellWidth = currentCellWidth,
+                                    cellHeight = currentCellHeight,
+                                    scrollbackLineCount = currentScrollbackLineCount,
+                                    visibleRows = currentTerminalState.rows.size,
+                                    cols = currentTerminalCols,
+                                    verticalOffset = currentVerticalOffset,
+                                )
 
                                 if (currentTerminalState.mouseTrackingMode !=
                                     MouseTrackingMode.Click
                                 ) {
-                                    if (curVisibleRow != lastRow || curCol != lastCol) {
+                                    val moved = if (currentTerminalState.sgrPixelsMouseModeEnabled) {
+                                        curPxX != lastPxX || curPxY != lastPxY
+                                    } else {
+                                        curVisibleRow != lastRow || curCol != lastCol
+                                    }
+                                    if (moved) {
                                         emitPointerMouseEvent(
                                             onPointerMouseEvent = currentOnPointerMouseEvent,
                                             onMouseEvent = currentOnMouseEvent,
@@ -587,9 +636,13 @@ internal fun Modifier.terminalStandardPointerInput(
                                             shift = event.keyboardModifiers.isShiftPressed,
                                             alt = event.keyboardModifiers.isAltPressed,
                                             ctrl = event.keyboardModifiers.isCtrlPressed,
+                                            pixelX = curPxX,
+                                            pixelY = curPxY,
                                         )
                                         lastRow = curVisibleRow
                                         lastCol = curCol
+                                        lastPxX = curPxX
+                                        lastPxY = curPxY
                                     }
                                 }
                             }
@@ -615,6 +668,15 @@ internal fun Modifier.terminalStandardPointerInput(
                     verticalOffset = currentVerticalOffset,
                 )
                 val downVisibleRow = downRow - currentScrollbackLineCount
+                val (downPxX, downPxY) = computeViewportPixelCoords(
+                    offset = downPos,
+                    cellWidth = currentCellWidth,
+                    cellHeight = currentCellHeight,
+                    scrollbackLineCount = currentScrollbackLineCount,
+                    visibleRows = currentTerminalState.rows.size,
+                    cols = currentTerminalCols,
+                    verticalOffset = currentVerticalOffset,
+                )
 
                 if (effectiveGestureConfig.touchScrollSendsWheelOnly) {
                     val selController = currentSelectionController
@@ -632,15 +694,31 @@ internal fun Modifier.terminalStandardPointerInput(
                                 if (change == null || !change.pressed) {
                                     // Released before longPressTimeoutMillis -> Tap
                                     if (downVisibleRow in 0 until currentTerminalState.rows.size) {
-                                        currentOnMouseEvent(
-                                            MouseEvent.Press,
-                                            downVisibleRow,
-                                            downCol,
+                                        emitPointerMouseEvent(
+                                            onPointerMouseEvent = currentOnPointerMouseEvent,
+                                            onMouseEvent = currentOnMouseEvent,
+                                            type = MouseEvent.Press,
+                                            button = MouseButton.LEFT,
+                                            row = downVisibleRow,
+                                            col = downCol,
+                                            shift = false,
+                                            alt = false,
+                                            ctrl = false,
+                                            pixelX = downPxX,
+                                            pixelY = downPxY,
                                         )
-                                        currentOnMouseEvent(
-                                            MouseEvent.Release,
-                                            downVisibleRow,
-                                            downCol,
+                                        emitPointerMouseEvent(
+                                            onPointerMouseEvent = currentOnPointerMouseEvent,
+                                            onMouseEvent = currentOnMouseEvent,
+                                            type = MouseEvent.Release,
+                                            button = MouseButton.LEFT,
+                                            row = downVisibleRow,
+                                            col = downCol,
+                                            shift = false,
+                                            alt = false,
+                                            ctrl = false,
+                                            pixelX = downPxX,
+                                            pixelY = downPxY,
                                         )
                                     }
                                     tapCompleted = true
@@ -709,10 +787,34 @@ internal fun Modifier.terminalStandardPointerInput(
                         val initialWheelStep = consumeWheelSteps(accumulatedDy, threshold)
                         accumulatedDy = initialWheelStep.remainingDeltaY
                         repeat(initialWheelStep.wheelUpSteps) {
-                            currentOnMouseEvent(MouseEvent.WheelUp, downVisibleRow, downCol)
+                            emitPointerMouseEvent(
+                                onPointerMouseEvent = currentOnPointerMouseEvent,
+                                onMouseEvent = currentOnMouseEvent,
+                                type = MouseEvent.WheelUp,
+                                button = MouseButton.NONE,
+                                row = downVisibleRow,
+                                col = downCol,
+                                shift = false,
+                                alt = false,
+                                ctrl = false,
+                                pixelX = downPxX,
+                                pixelY = downPxY,
+                            )
                         }
                         repeat(initialWheelStep.wheelDownSteps) {
-                            currentOnMouseEvent(MouseEvent.WheelDown, downVisibleRow, downCol)
+                            emitPointerMouseEvent(
+                                onPointerMouseEvent = currentOnPointerMouseEvent,
+                                onMouseEvent = currentOnMouseEvent,
+                                type = MouseEvent.WheelDown,
+                                button = MouseButton.NONE,
+                                row = downVisibleRow,
+                                col = downCol,
+                                shift = false,
+                                alt = false,
+                                ctrl = false,
+                                pixelX = downPxX,
+                                pixelY = downPxY,
+                            )
                         }
 
                         while (true) {
@@ -733,15 +835,49 @@ internal fun Modifier.terminalStandardPointerInput(
                                 cols = currentTerminalCols,
                                 verticalOffset = currentVerticalOffset,
                             )
-                            val curVisibleRow = curRow - currentScrollbackLineCount
+                            val maxVisibleRow = (currentTerminalState.rows.size - 1).coerceAtLeast(0)
+                            val curVisibleRow = (curRow - currentScrollbackLineCount).coerceIn(0, maxVisibleRow)
+                            val (curPxX, curPxY) = computeViewportPixelCoords(
+                                offset = change.position,
+                                cellWidth = currentCellWidth,
+                                cellHeight = currentCellHeight,
+                                scrollbackLineCount = currentScrollbackLineCount,
+                                visibleRows = currentTerminalState.rows.size,
+                                cols = currentTerminalCols,
+                                verticalOffset = currentVerticalOffset,
+                            )
 
                             val wheelStep = consumeWheelSteps(accumulatedDy, threshold)
                             accumulatedDy = wheelStep.remainingDeltaY
                             repeat(wheelStep.wheelUpSteps) {
-                                currentOnMouseEvent(MouseEvent.WheelUp, curVisibleRow, curCol)
+                                emitPointerMouseEvent(
+                                    onPointerMouseEvent = currentOnPointerMouseEvent,
+                                    onMouseEvent = currentOnMouseEvent,
+                                    type = MouseEvent.WheelUp,
+                                    button = MouseButton.NONE,
+                                    row = curVisibleRow,
+                                    col = curCol,
+                                    shift = false,
+                                    alt = false,
+                                    ctrl = false,
+                                    pixelX = curPxX,
+                                    pixelY = curPxY,
+                                )
                             }
                             repeat(wheelStep.wheelDownSteps) {
-                                currentOnMouseEvent(MouseEvent.WheelDown, curVisibleRow, curCol)
+                                emitPointerMouseEvent(
+                                    onPointerMouseEvent = currentOnPointerMouseEvent,
+                                    onMouseEvent = currentOnMouseEvent,
+                                    type = MouseEvent.WheelDown,
+                                    button = MouseButton.NONE,
+                                    row = curVisibleRow,
+                                    col = curCol,
+                                    shift = false,
+                                    alt = false,
+                                    ctrl = false,
+                                    pixelX = curPxX,
+                                    pixelY = curPxY,
+                                )
                             }
                             change.consume()
                         }
@@ -750,12 +886,26 @@ internal fun Modifier.terminalStandardPointerInput(
                     // Not touchScrollSendsWheelOnly (standard mouse tracking mode)
                     var lastRow = downVisibleRow
                     var lastCol = downCol
+                    var lastPxX = downPxX
+                    var lastPxY = downPxY
                     var startOffsetY = downPos.y
                     var accumulatedDeltaY = 0f
                     val threshold = currentCellHeight.coerceAtLeast(10f)
 
                     if (downVisibleRow in 0 until currentTerminalState.rows.size) {
-                        currentOnMouseEvent(MouseEvent.Press, downVisibleRow, downCol)
+                        emitPointerMouseEvent(
+                            onPointerMouseEvent = currentOnPointerMouseEvent,
+                            onMouseEvent = currentOnMouseEvent,
+                            type = MouseEvent.Press,
+                            button = MouseButton.LEFT,
+                            row = downVisibleRow,
+                            col = downCol,
+                            shift = false,
+                            alt = false,
+                            ctrl = false,
+                            pixelX = downPxX,
+                            pixelY = downPxY,
+                        )
                     }
 
                     while (true) {
@@ -764,7 +914,19 @@ internal fun Modifier.terminalStandardPointerInput(
                             ?: event.changes.firstOrNull()
                         if (change == null || !change.pressed) {
                             if (lastRow in 0 until currentTerminalState.rows.size) {
-                                currentOnMouseEvent(MouseEvent.Release, lastRow, lastCol)
+                                emitPointerMouseEvent(
+                                    onPointerMouseEvent = currentOnPointerMouseEvent,
+                                    onMouseEvent = currentOnMouseEvent,
+                                    type = MouseEvent.Release,
+                                    button = MouseButton.LEFT,
+                                    row = lastRow,
+                                    col = lastCol,
+                                    shift = false,
+                                    alt = false,
+                                    ctrl = false,
+                                    pixelX = lastPxX,
+                                    pixelY = lastPxY,
+                                )
                             }
                             break
                         }
@@ -782,22 +944,75 @@ internal fun Modifier.terminalStandardPointerInput(
                             cols = currentTerminalCols,
                             verticalOffset = currentVerticalOffset,
                         )
-                        val curVisibleRow = curRow - currentScrollbackLineCount
+                        val maxVisibleRow = (currentTerminalState.rows.size - 1).coerceAtLeast(0)
+                        val curVisibleRow = (curRow - currentScrollbackLineCount).coerceIn(0, maxVisibleRow)
+                        val (curPxX, curPxY) = computeViewportPixelCoords(
+                            offset = change.position,
+                            cellWidth = currentCellWidth,
+                            cellHeight = currentCellHeight,
+                            scrollbackLineCount = currentScrollbackLineCount,
+                            visibleRows = currentTerminalState.rows.size,
+                            cols = currentTerminalCols,
+                            verticalOffset = currentVerticalOffset,
+                        )
 
                         val wheelStep = consumeWheelSteps(accumulatedDeltaY, threshold)
                         accumulatedDeltaY = wheelStep.remainingDeltaY
                         repeat(wheelStep.wheelUpSteps) {
-                            currentOnMouseEvent(MouseEvent.WheelUp, curVisibleRow, curCol)
+                            emitPointerMouseEvent(
+                                onPointerMouseEvent = currentOnPointerMouseEvent,
+                                onMouseEvent = currentOnMouseEvent,
+                                type = MouseEvent.WheelUp,
+                                button = MouseButton.NONE,
+                                row = curVisibleRow,
+                                col = curCol,
+                                shift = false,
+                                alt = false,
+                                ctrl = false,
+                                pixelX = curPxX,
+                                pixelY = curPxY,
+                            )
                         }
                         repeat(wheelStep.wheelDownSteps) {
-                            currentOnMouseEvent(MouseEvent.WheelDown, curVisibleRow, curCol)
+                            emitPointerMouseEvent(
+                                onPointerMouseEvent = currentOnPointerMouseEvent,
+                                onMouseEvent = currentOnMouseEvent,
+                                type = MouseEvent.WheelDown,
+                                button = MouseButton.NONE,
+                                row = curVisibleRow,
+                                col = curCol,
+                                shift = false,
+                                alt = false,
+                                ctrl = false,
+                                pixelX = curPxX,
+                                pixelY = curPxY,
+                            )
                         }
 
                         if (currentTerminalState.mouseTrackingMode != MouseTrackingMode.Click) {
-                            if (curVisibleRow != lastRow || curCol != lastCol) {
-                                currentOnMouseEvent(MouseEvent.Drag, curVisibleRow, curCol)
+                            val moved = if (currentTerminalState.sgrPixelsMouseModeEnabled) {
+                                curPxX != lastPxX || curPxY != lastPxY
+                            } else {
+                                curVisibleRow != lastRow || curCol != lastCol
+                            }
+                            if (moved) {
+                                emitPointerMouseEvent(
+                                    onPointerMouseEvent = currentOnPointerMouseEvent,
+                                    onMouseEvent = currentOnMouseEvent,
+                                    type = MouseEvent.Drag,
+                                    button = MouseButton.LEFT,
+                                    row = curVisibleRow,
+                                    col = curCol,
+                                    shift = false,
+                                    alt = false,
+                                    ctrl = false,
+                                    pixelX = curPxX,
+                                    pixelY = curPxY,
+                                )
                                 lastRow = curVisibleRow
                                 lastCol = curCol
+                                lastPxX = curPxX
+                                lastPxY = curPxY
                             }
                         }
                         change.consume()
@@ -1023,6 +1238,15 @@ internal fun Modifier.terminalMouseWheelForwarding(
             )
             val maxVisibleRow = (currentTerminalState.rows.size - 1).coerceAtLeast(0)
             val visibleRow = (row - currentScrollbackLineCount).coerceIn(0, maxVisibleRow)
+            val (pxX, pxY) = computeViewportPixelCoords(
+                offset = change.position,
+                cellWidth = currentCellWidth,
+                cellHeight = currentCellHeight,
+                scrollbackLineCount = currentScrollbackLineCount,
+                visibleRows = currentTerminalState.rows.size,
+                cols = currentTerminalCols,
+                verticalOffset = currentVerticalOffset,
+            )
             val (wheelType, steps) = resolved
             val shift = event.keyboardModifiers.isShiftPressed
             val alt = event.keyboardModifiers.isAltPressed
@@ -1038,9 +1262,120 @@ internal fun Modifier.terminalMouseWheelForwarding(
                     shift = shift,
                     alt = alt,
                     ctrl = ctrl,
+                    pixelX = pxX,
+                    pixelY = pxY,
                 )
             }
             change.consume()
+        }
+    }
+}
+
+/**
+ * Reports unpressed mouse hover motion when DEC mode 1003 ([MouseTrackingMode.AllMotion]) is active.
+ */
+internal fun Modifier.terminalAllMotionHoverInput(
+    mouseTrackingMode: MouseTrackingMode,
+    effectiveGestureConfig: TerminalGestureConfig,
+    terminalState: State<TerminalScreenState>,
+    selectionState: State<SelectionState>,
+    cellWidthState: State<Float>,
+    cellHeightState: State<Float>,
+    verticalOffsetState: State<Float>,
+    terminalColsState: State<Int>,
+    totalRowsState: State<Int>,
+    scrollbackLineCountState: State<Int>,
+    onMouseEventState: State<(MouseEvent, Int, Int) -> Unit>,
+    onPointerMouseEventState: State<((PointerMouseEvent) -> Unit)?>,
+): Modifier = pointerInput(
+    mouseTrackingMode,
+    effectiveGestureConfig,
+) {
+    if (mouseTrackingMode != MouseTrackingMode.AllMotion) {
+        return@pointerInput
+    }
+    val currentSelectionState by selectionState
+    val currentTerminalState by terminalState
+    val currentCellWidth by cellWidthState
+    val currentCellHeight by cellHeightState
+    val currentVerticalOffset by verticalOffsetState
+    val currentTerminalCols by terminalColsState
+    val currentTotalRows by totalRowsState
+    val currentScrollbackLineCount by scrollbackLineCountState
+    val currentOnMouseEvent by onMouseEventState
+    val currentOnPointerMouseEvent by onPointerMouseEventState
+
+    awaitPointerEventScope {
+        var lastRow = -1
+        var lastCol = -1
+        var lastPxX = -1
+        var lastPxY = -1
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Main)
+            if (event.type == PointerEventType.Exit) {
+                lastRow = -1
+                lastCol = -1
+                lastPxX = -1
+                lastPxY = -1
+                continue
+            }
+            if (event.type != PointerEventType.Move) continue
+            if (event.buttons.areAnyPressed) continue
+            val change = event.changes.firstOrNull() ?: continue
+            if (change.type != PointerType.Mouse) continue
+            if (currentSelectionState !is SelectionState.None) continue
+            if (currentTerminalState.rows.isEmpty() ||
+                currentCellWidth <= 0f ||
+                currentCellHeight <= 0f ||
+                currentTotalRows <= 0 ||
+                currentTerminalCols <= 0
+            ) {
+                continue
+            }
+            val (row, col) = TerminalCoordinateConverter.screenToTerminal(
+                offset = change.position,
+                cellWidth = currentCellWidth,
+                cellHeight = currentCellHeight,
+                scrollbackLineCount = currentScrollbackLineCount,
+                totalRows = currentTotalRows,
+                cols = currentTerminalCols,
+                verticalOffset = currentVerticalOffset,
+            )
+            val maxVisibleRow = (currentTerminalState.rows.size - 1).coerceAtLeast(0)
+            val visibleRow = (row - currentScrollbackLineCount).coerceIn(0, maxVisibleRow)
+            val (pxX, pxY) = computeViewportPixelCoords(
+                offset = change.position,
+                cellWidth = currentCellWidth,
+                cellHeight = currentCellHeight,
+                scrollbackLineCount = currentScrollbackLineCount,
+                visibleRows = currentTerminalState.rows.size,
+                cols = currentTerminalCols,
+                verticalOffset = currentVerticalOffset,
+            )
+            val moved = if (currentTerminalState.sgrPixelsMouseModeEnabled) {
+                pxX != lastPxX || pxY != lastPxY
+            } else {
+                visibleRow != lastRow || col != lastCol
+            }
+            if (moved) {
+                emitPointerMouseEvent(
+                    onPointerMouseEvent = currentOnPointerMouseEvent,
+                    onMouseEvent = currentOnMouseEvent,
+                    type = MouseEvent.Drag,
+                    button = MouseButton.NONE,
+                    row = visibleRow,
+                    col = col,
+                    shift = event.keyboardModifiers.isShiftPressed,
+                    alt = event.keyboardModifiers.isAltPressed,
+                    ctrl = event.keyboardModifiers.isCtrlPressed,
+                    pixelX = pxX,
+                    pixelY = pxY,
+                )
+                lastRow = visibleRow
+                lastCol = col
+                lastPxX = pxX
+                lastPxY = pxY
+            }
         }
     }
 }

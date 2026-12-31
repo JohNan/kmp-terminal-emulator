@@ -9,57 +9,74 @@ object Base64Codec {
         for (i in BASE64_CHARS.indices) {
             this[BASE64_CHARS[i].code] = i
         }
-        this['='.code] = 0
     }
 
     /**
-     * Decodes a Base64-encoded string, ignoring ASCII whitespace.
+     * Decodes a Base64-encoded string (padded or unpadded RFC 4648), ignoring ASCII whitespace.
      *
-     * @throws IllegalArgumentException if [src] contains invalid Base64 characters.
+     * @throws IllegalArgumentException if [src] contains invalid Base64 characters, padding, or length.
      */
     fun decode(src: String): ByteArray {
         val cleanSrc = src.filter { it != '\r' && it != '\n' && it != ' ' && it != '\t' }
         if (cleanSrc.isEmpty()) return ByteArray(0)
 
         var padding = 0
-        if (cleanSrc.endsWith("==")) {
-            padding = 2
-        } else if (cleanSrc.endsWith("=")) {
-            padding = 1
+        while (padding < cleanSrc.length && cleanSrc[cleanSrc.length - 1 - padding] == '=') {
+            padding++
+        }
+        if (padding > 2) {
+            throw IllegalArgumentException("Invalid Base64 padding")
         }
 
-        val len = cleanSrc.length
-        val byteLen = (len * 6) / 8 - padding
-        if (byteLen <= 0) return ByteArray(0)
+        val effectiveLen = cleanSrc.length - padding
+        if (effectiveLen % 4 == 1) {
+            throw IllegalArgumentException("Invalid Base64 length")
+        }
+        if (effectiveLen == 0) return ByteArray(0)
+
+        val byteLen = (effectiveLen * 3) / 4
         val result = ByteArray(byteLen)
 
         var byteIdx = 0
         var i = 0
-        while (i < len - 3) {
-            val c0Code = cleanSrc[i].code
-            val c1Code = cleanSrc[i + 1].code
-            val c2Code = cleanSrc[i + 2].code
-            val c3Code = cleanSrc[i + 3].code
-            if (c0Code >= 256 || c1Code >= 256 || c2Code >= 256 || c3Code >= 256) {
-                throw IllegalArgumentException("Invalid Base64 character")
-            }
-            val c0 = DECODE_TABLE[c0Code]
-            val c1 = DECODE_TABLE[c1Code]
-            val c2 = DECODE_TABLE[c2Code]
-            val c3 = DECODE_TABLE[c3Code]
-
-            if (c0 == -1 || c1 == -1 || c2 == -1 || c3 == -1) {
-                throw IllegalArgumentException("Invalid Base64 character")
-            }
+        while (i + 3 < effectiveLen) {
+            val c0 = decodeChar(cleanSrc[i])
+            val c1 = decodeChar(cleanSrc[i + 1])
+            val c2 = decodeChar(cleanSrc[i + 2])
+            val c3 = decodeChar(cleanSrc[i + 3])
 
             val triplet = (c0 shl 18) or (c1 shl 12) or (c2 shl 6) or c3
-
-            if (byteIdx < byteLen) result[byteIdx++] = ((triplet shl 8) ushr 24).toByte()
-            if (byteIdx < byteLen) result[byteIdx++] = ((triplet shl 16) ushr 24).toByte()
-            if (byteIdx < byteLen) result[byteIdx++] = ((triplet shl 24) ushr 24).toByte()
+            result[byteIdx++] = (triplet ushr 16).toByte()
+            result[byteIdx++] = (triplet ushr 8).toByte()
+            result[byteIdx++] = triplet.toByte()
             i += 4
         }
+
+        val rem = effectiveLen - i
+        if (rem == 2) {
+            val c0 = decodeChar(cleanSrc[i])
+            val c1 = decodeChar(cleanSrc[i + 1])
+            result[byteIdx++] = ((c0 shl 2) or (c1 ushr 4)).toByte()
+        } else if (rem == 3) {
+            val c0 = decodeChar(cleanSrc[i])
+            val c1 = decodeChar(cleanSrc[i + 1])
+            val c2 = decodeChar(cleanSrc[i + 2])
+            result[byteIdx++] = ((c0 shl 2) or (c1 ushr 4)).toByte()
+            result[byteIdx++] = (((c1 and 0x0F) shl 4) or (c2 ushr 2)).toByte()
+        }
         return result
+    }
+
+    private fun decodeChar(c: Char): Int {
+        val code = c.code
+        if (code >= 256 || c == '=') {
+            throw IllegalArgumentException("Invalid Base64 character")
+        }
+        val value = DECODE_TABLE[code]
+        if (value == -1) {
+            throw IllegalArgumentException("Invalid Base64 character")
+        }
+        return value
     }
 
     /**

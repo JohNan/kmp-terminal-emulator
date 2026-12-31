@@ -140,6 +140,18 @@ class TerminalEmulator(
     var sgrMouseModeEnabled = false
         internal set
 
+    var sgrPixelsMouseModeEnabled = false
+        internal set
+
+    var inBandResizeEnabled = false
+        internal set
+
+    var visibilityReportingEnabled = false
+        internal set
+
+    var isVisible: Boolean = true
+        internal set
+
     var synchronizedOutputEnabled: Boolean = false
         internal set(value) {
             val wasEnabled = field
@@ -339,6 +351,40 @@ class TerminalEmulator(
     }
 
     /**
+     * Emits an in-band resize notification (`\e[48;rows;cols;heightPx;widthPxt`) for DEC mode 2048.
+     */
+    internal fun sendInBandResizeReport(): String {
+        val rows = screenBuffer.rows
+        val cols = screenBuffer.cols
+        val seq = "\u001B[48;$rows;$cols;${rows * cellHeightPx};${cols * cellWidthPx}t"
+        sendResponse(seq)
+        return seq
+    }
+
+    /**
+     * Emits a visibility DSR notification (`\e[?999;1n` when visible, `\e[?999;2n` when hidden).
+     */
+    internal fun sendVisibilityReport(): String {
+        val mode = if (isVisible) 1 else 2
+        val seq = "\u001B[?999;${mode}n"
+        sendResponse(seq)
+        return seq
+    }
+
+    /**
+     * Updates terminal visibility state and emits `\e[?999;1n` / `\e[?999;2n` when DEC mode 2033
+     * ([visibilityReportingEnabled]) is active and the visibility changed.
+     *
+     * @return The emitted escape sequence, or `null` if unchanged or reporting is disabled.
+     */
+    fun reportVisibilityChanged(visible: Boolean): String? {
+        if (visible == isVisible) return null
+        isVisible = visible
+        if (!visibilityReportingEnabled) return null
+        return sendVisibilityReport()
+    }
+
+    /**
      * Encodes a key event using the active Kitty keyboard flags of the terminal emulator.
      */
     fun encodeKeyEvent(
@@ -362,9 +408,12 @@ class TerminalEmulator(
      * Updates the measured character cell dimensions in pixels for CSI 14 t / CSI 16 t window manipulation reports.
      */
     fun setCellDimensionsPx(widthPx: Int, heightPx: Int) {
-        if (widthPx > 0 && heightPx > 0) {
+        if (widthPx > 0 && heightPx > 0 && (widthPx != cellWidthPx || heightPx != cellHeightPx)) {
             cellWidthPx = widthPx
             cellHeightPx = heightPx
+            if (inBandResizeEnabled) {
+                sendInBandResizeReport()
+            }
         }
     }
 
@@ -456,6 +505,10 @@ class TerminalEmulator(
         clone.invertScreenColors = invertScreenColors
         clone.mouseTrackingMode = mouseTrackingMode
         clone.sgrMouseModeEnabled = sgrMouseModeEnabled
+        clone.sgrPixelsMouseModeEnabled = sgrPixelsMouseModeEnabled
+        clone.inBandResizeEnabled = inBandResizeEnabled
+        clone.visibilityReportingEnabled = visibilityReportingEnabled
+        clone.isVisible = isVisible
         clone.headlessMode = headlessMode
         clone.cellWidthPx = cellWidthPx
         clone.cellHeightPx = cellHeightPx
@@ -623,6 +676,9 @@ class TerminalEmulator(
             progress = _progress.value,
             themeReportingEnabled = themeReportingEnabled,
             pointerShape = pointerShape,
+            sgrPixelsMouseModeEnabled = sgrPixelsMouseModeEnabled,
+            inBandResizeEnabled = inBandResizeEnabled,
+            visibilityReportingEnabled = visibilityReportingEnabled,
         )
     }
 
@@ -648,6 +704,9 @@ class TerminalEmulator(
     fun resizeSync(newRows: Int, newCols: Int): Boolean {
         val resized = screenBuffer.resize(newRows, newCols)
         if (resized) {
+            if (inBandResizeEnabled) {
+                sendInBandResizeReport()
+            }
             updateScreenState()
         }
         return resized
@@ -700,6 +759,9 @@ class TerminalEmulator(
         synchronizedOutputEnabled = false
         focusReportingEnabled = false
         themeReportingEnabled = false
+        sgrPixelsMouseModeEnabled = false
+        inBandResizeEnabled = false
+        visibilityReportingEnabled = false
         _progress.value = null
         cursorShape = CursorShape.BLOCK
         cursorShapeOverridden = false
@@ -909,7 +971,7 @@ class TerminalEmulator(
         }
 
     companion object {
-        const val TERMINAL_VERSION: String = "1.2.2"
+        const val TERMINAL_VERSION: String = "1.3.0"
         const val PACKED_CELL_INTS: Int = 4
         const val ATTR_BOLD: Int = 1 shl 0
         const val ATTR_ITALIC: Int = 1 shl 1
@@ -965,6 +1027,9 @@ data class TerminalScreenState(
     val progress: TerminalProgress? = null,
     val themeReportingEnabled: Boolean = false,
     val pointerShape: TerminalPointerShape? = null,
+    val sgrPixelsMouseModeEnabled: Boolean = false,
+    val inBandResizeEnabled: Boolean = false,
+    val visibilityReportingEnabled: Boolean = false,
 ) {
     companion object {
         fun from(
@@ -991,6 +1056,9 @@ data class TerminalScreenState(
             progress: TerminalProgress? = null,
             themeReportingEnabled: Boolean = false,
             pointerShape: TerminalPointerShape? = null,
+            sgrPixelsMouseModeEnabled: Boolean = false,
+            inBandResizeEnabled: Boolean = false,
+            visibilityReportingEnabled: Boolean = false,
         ): TerminalScreenState {
             var contentHeight = 0
             for (i in 0 until buffer.rows) {
@@ -1032,6 +1100,9 @@ data class TerminalScreenState(
                 progress = progress,
                 themeReportingEnabled = themeReportingEnabled,
                 pointerShape = pointerShape,
+                sgrPixelsMouseModeEnabled = sgrPixelsMouseModeEnabled,
+                inBandResizeEnabled = inBandResizeEnabled,
+                visibilityReportingEnabled = visibilityReportingEnabled,
             )
         }
     }
