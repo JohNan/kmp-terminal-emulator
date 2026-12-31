@@ -234,11 +234,14 @@ class ScreenBuffer(
     /**
      * Returns true if the absolute line [absLine] (`0 until scrollbackSize + rows`) soft-wrapped into the next row.
      */
-    fun isLineWrapped(absLine: Int): Boolean = when {
-        absLine < 0 -> false
-        absLine < scrollback.size -> scrollback[absLine].isWrapped
-        absLine < scrollback.size + rows -> buffer[absLine - scrollback.size].isWrapped
-        else -> false
+    fun isLineWrapped(absLine: Int): Boolean {
+        val sbSize = if (isAlternateScreen) 0 else scrollback.size
+        return when {
+            absLine < 0 -> false
+            absLine < sbSize -> scrollback[absLine].isWrapped
+            absLine < sbSize + rows -> buffer[absLine - sbSize].isWrapped
+            else -> false
+        }
     }
 
     internal fun getTerminalRow(row: Int): TerminalRow = buffer[row]
@@ -1569,6 +1572,7 @@ class ScreenBuffer(
             saveCursor()
             buffer = alternateBuffer
             isAlternateScreen = true
+            alternatePlacements.clear()
             graphicsVersion++
             clearScreen()
             cursorRow = 0
@@ -1805,12 +1809,21 @@ class ScreenBuffer(
     }
 
     fun findPreviousPromptLine(fromAbsLine: Int): Int? =
-        promptMarks.lastOrNull { it.type == PromptMarkType.PROMPT_START && it.absLine < fromAbsLine }?.absLine
+        if (isAlternateScreen) {
+            null
+        } else {
+            promptMarks.lastOrNull { it.type == PromptMarkType.PROMPT_START && it.absLine < fromAbsLine }?.absLine
+        }
 
     fun findNextPromptLine(fromAbsLine: Int): Int? =
-        promptMarks.firstOrNull { it.type == PromptMarkType.PROMPT_START && it.absLine > fromAbsLine }?.absLine
+        if (isAlternateScreen) {
+            null
+        } else {
+            promptMarks.firstOrNull { it.type == PromptMarkType.PROMPT_START && it.absLine > fromAbsLine }?.absLine
+        }
 
     fun extractLastCommandOutput(): String? {
+        if (isAlternateScreen) return null
         val lastOutputIdx = promptMarks.indexOfLast { it.type == PromptMarkType.OUTPUT_START }
         if (lastOutputIdx < 0) return null
         val startMark = promptMarks[lastOutputIdx]
@@ -2038,11 +2051,12 @@ class ScreenBuffer(
             null
         }
 
-        val totalLines = scrollback.size + rows
+        val sbSize = if (isAlternateScreen) 0 else scrollback.size
+        val totalLines = sbSize + rows
         if (totalLines <= 0) return emptyList()
 
         fun getAbsRow(absIdx: Int): TerminalRow =
-            if (absIdx < scrollback.size) scrollback[absIdx] else buffer[absIdx - scrollback.size]
+            if (absIdx < sbSize) scrollback[absIdx] else buffer[absIdx - sbSize]
 
         val isQueryOnlySpaces = !options.useRegex && query.all { it == ' ' }
         val initialCapacity = maxOf(cols * 2, 16)

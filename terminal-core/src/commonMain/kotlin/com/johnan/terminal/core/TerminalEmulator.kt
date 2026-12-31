@@ -458,7 +458,8 @@ class TerminalEmulator(
         }
     }
 
-    fun getPromptMarks(): List<PromptMark> = screenBuffer.getPromptMarks()
+    fun getPromptMarks(): List<PromptMark> =
+        if (screenBuffer.isUsingAlternateScreen()) emptyList() else screenBuffer.getPromptMarks()
 
     fun findPreviousPromptLine(
         fromAbsLine: Int = screenBuffer.scrollbackSize + screenBuffer.cursorRow,
@@ -601,8 +602,11 @@ class TerminalEmulator(
             rows.add(snapshot)
         }
 
+        val isAlternate = screenBuffer.isUsingAlternateScreen()
         val currentScrollbackVersion = screenBuffer.scrollbackVersion
-        val scrollback = if (currentScrollbackVersion == cachedScrollbackVersion) {
+        val scrollback = if (isAlternate) {
+            emptyList()
+        } else if (currentScrollbackVersion == cachedScrollbackVersion) {
             cachedScrollback
         } else {
             val list = screenBuffer.getScrollback()
@@ -621,7 +625,7 @@ class TerminalEmulator(
         val placements = cachedPlacements
 
         if (placements.isNotEmpty()) {
-            val sbOffset = if (screenBuffer.isUsingAlternateScreen()) 0 else scrollback.size
+            val sbOffset = if (isAlternate) 0 else scrollback.size
             for (i in 0 until placements.size) {
                 val p = placements[i]
                 if (!p.isVirtual) {
@@ -634,7 +638,9 @@ class TerminalEmulator(
         }
 
         val currentPromptMarksVersion = screenBuffer.promptMarksVersion
-        val promptMarks = if (currentPromptMarksVersion == cachedPromptMarksVersion) {
+        val promptMarks = if (isAlternate) {
+            emptyList()
+        } else if (currentPromptMarksVersion == cachedPromptMarksVersion) {
             cachedPromptMarks
         } else {
             val list = screenBuffer.getPromptMarks()
@@ -679,6 +685,7 @@ class TerminalEmulator(
             sgrPixelsMouseModeEnabled = sgrPixelsMouseModeEnabled,
             inBandResizeEnabled = inBandResizeEnabled,
             visibilityReportingEnabled = visibilityReportingEnabled,
+            isAlternateScreen = isAlternate,
         )
     }
 
@@ -1030,6 +1037,7 @@ data class TerminalScreenState(
     val sgrPixelsMouseModeEnabled: Boolean = false,
     val inBandResizeEnabled: Boolean = false,
     val visibilityReportingEnabled: Boolean = false,
+    val isAlternateScreen: Boolean = false,
 ) {
     companion object {
         fun from(
@@ -1067,6 +1075,7 @@ data class TerminalScreenState(
                 }
             }
 
+            val isAlternate = buffer.isUsingAlternateScreen()
             return TerminalScreenState(
                 rows = buffer.getAllRows(),
                 cols = buffer.cols,
@@ -1074,7 +1083,7 @@ data class TerminalScreenState(
                 cursorRow = buffer.cursorRow,
                 cursorCol = buffer.cursorCol,
                 cursorVisible = buffer.cursorVisible,
-                scrollback = buffer.getScrollback(),
+                scrollback = if (isAlternate) emptyList() else buffer.getScrollback(),
                 contentHeight = contentHeight,
                 mouseTrackingMode = mouseTrackingMode,
                 sgrMouseModeEnabled = sgrMouseModeEnabled,
@@ -1091,7 +1100,7 @@ data class TerminalScreenState(
                 dynamicForegroundRgb = dynamicForegroundRgb,
                 dynamicBackgroundRgb = dynamicBackgroundRgb,
                 dynamicCursorRgb = dynamicCursorRgb,
-                promptMarks = promptMarks,
+                promptMarks = if (isAlternate) emptyList() else promptMarks,
                 cursorBlinking = cursorBlinking,
                 cursorBlinkingOverride = cursorBlinkingOverride,
                 cursorShapeOverridden = cursorShapeOverridden,
@@ -1103,6 +1112,7 @@ data class TerminalScreenState(
                 sgrPixelsMouseModeEnabled = sgrPixelsMouseModeEnabled,
                 inBandResizeEnabled = inBandResizeEnabled,
                 visibilityReportingEnabled = visibilityReportingEnabled,
+                isAlternateScreen = isAlternate,
             )
         }
     }

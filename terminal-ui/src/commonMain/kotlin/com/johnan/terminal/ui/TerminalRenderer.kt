@@ -520,6 +520,7 @@ fun TerminalRenderer(
         val cursorVisible = terminalState.cursorVisible
 
         LaunchedEffect(
+            terminalState.isAlternateScreen,
             cursorRow,
             scrollbackLineCount,
             scrollState.maxValue,
@@ -532,18 +533,22 @@ fun TerminalRenderer(
             val shouldForceScrollToBottom = forceScrollSignal != lastHandledForceScrollSignal[0]
             lastHandledForceScrollSignal[0] = forceScrollSignal
 
-            val cursorY = (cursorRow + scrollbackLineCount) * cellHeight
-            val targetScroll = calculateTargetScrollOffset(
-                autoScrollEnabled = autoScrollEnabled,
-                shouldForceScrollToBottom = shouldForceScrollToBottom,
-                cursorY = cursorY,
-                cellHeight = cellHeight,
-                viewportTop = scrollState.value,
-                viewportHeight = availableHeightPx,
-                maxScroll = scrollState.maxValue,
-                cursorVisible = cursorVisible,
-                enabled = enabled,
-            )
+            val targetScroll = if (terminalState.isAlternateScreen) {
+                if (scrollState.value != 0) 0 else null
+            } else {
+                val cursorY = (cursorRow + scrollbackLineCount) * cellHeight
+                calculateTargetScrollOffset(
+                    autoScrollEnabled = autoScrollEnabled,
+                    shouldForceScrollToBottom = shouldForceScrollToBottom,
+                    cursorY = cursorY,
+                    cellHeight = cellHeight,
+                    viewportTop = scrollState.value,
+                    viewportHeight = availableHeightPx,
+                    maxScroll = scrollState.maxValue,
+                    cursorVisible = cursorVisible,
+                    enabled = enabled,
+                )
+            }
 
             if (targetScroll != null && targetScroll != scrollState.value) {
                 isProgrammaticScroll = true
