@@ -1,654 +1,587 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>KMP WebAssembly Terminal - Interactive Showcase</title>
-    <style>
-        * {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-        }
-
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            background-color: #0d1117;
-            color: #c9d1d9;
-            height: 100vh;
-            display: flex;
-            flex-direction: column;
-            overflow: hidden;
-        }
-
-        header {
-            background-color: #161b22;
-            border-bottom: 1px solid #30363d;
-            padding: 10px 16px;
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            justify-content: space-between;
-            gap: 12px;
-            z-index: 10;
-        }
-
-        .brand-section {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-
-        .title {
-            font-size: 16px;
-            font-weight: 700;
-            color: #58a6ff;
-            letter-spacing: -0.2px;
-        }
-
-        .badge {
-            background-color: rgba(35, 134, 54, 0.2);
-            border: 1px solid #238636;
-            color: #3fb950;
-            font-size: 11px;
-            font-weight: 600;
-            padding: 2px 6px;
-            border-radius: 4px;
-        }
-
-        .controls-section {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            flex-wrap: wrap;
-        }
-
-        select, button {
-            background-color: #21262d;
-            border: 1px solid #30363d;
-            color: #c9d1d9;
-            padding: 6px 12px;
-            border-radius: 6px;
-            font-size: 12px;
-            font-weight: 500;
-            cursor: pointer;
-            transition: background-color 0.15s ease, border-color 0.15s ease;
-        }
-
-        select:hover, button:hover {
-            background-color: #30363d;
-            border-color: #8b949e;
-        }
-
-        select:focus, button:focus {
-            outline: none;
-            border-color: #58a6ff;
-        }
-
-        .btn-showcase {
-            background-color: rgba(31, 111, 235, 0.15);
-            border-color: rgba(31, 111, 235, 0.4);
-            color: #58a6ff;
-        }
-        .btn-showcase:hover {
-            background-color: rgba(31, 111, 235, 0.3);
-            border-color: #58a6ff;
-        }
-
-        .btn-success {
-            background-color: rgba(35, 134, 54, 0.15);
-            border-color: rgba(35, 134, 54, 0.4);
-            color: #3fb950;
-        }
-        .btn-success:hover {
-            background-color: rgba(35, 134, 54, 0.3);
-            border-color: #3fb950;
-        }
-
-        .btn-purple {
-            background-color: rgba(137, 87, 229, 0.15);
-            border-color: rgba(137, 87, 229, 0.4);
-            color: #a371f7;
-        }
-        .btn-purple:hover {
-            background-color: rgba(137, 87, 229, 0.3);
-            border-color: #a371f7;
-        }
-
-        .btn-warning {
-            background-color: rgba(210, 153, 34, 0.15);
-            border-color: rgba(210, 153, 34, 0.4);
-            color: #d29922;
-        }
-        .btn-warning:hover {
-            background-color: rgba(210, 153, 34, 0.3);
-            border-color: #d29922;
-        }
-
-        .btn-danger {
-            background-color: rgba(218, 54, 51, 0.15);
-            border-color: rgba(218, 54, 51, 0.4);
-            color: #f85149;
-        }
-        .btn-danger:hover {
-            background-color: rgba(218, 54, 51, 0.3);
-            border-color: #f85149;
-        }
-
-        .font-stepper {
-            display: inline-flex;
-            align-items: center;
-            border: 1px solid #30363d;
-            border-radius: 6px;
-            overflow: hidden;
-        }
-        .font-stepper button {
-            border: none;
-            border-radius: 0;
-            padding: 5px 8px;
-        }
-        .font-stepper span {
-            padding: 0 6px;
-            font-size: 11px;
-            color: #8b949e;
-            background-color: #161b22;
-        }
-
-        #terminal-wrapper {
-            flex: 1;
-            position: relative;
-            width: 100%;
-            height: 100%;
-            background-color: #0d1117;
-            padding: 8px;
-        }
-
-        #compose-receiver {
-            width: 100%;
-            height: 100%;
-            border-radius: 6px;
-            overflow: hidden;
-            border: 1px solid #30363d;
-        }
-    </style>
-    <script type="application/javascript" src="demo-web.js"></script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <meta name="description" content="KMP Terminal Emulator (v1.3.1): Kotlin Multiplatform terminal engine, Compose Multiplatform GPU-accelerated canvas renderer, differential TUI engine, native C-ABI/Rust FFI, and full tgk / Kitty Graphics 0.50.0 support.">
+  <title>KMP Terminal Emulator — Multiplatform Engine &amp; Live Wasm Showcase</title>
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="demo-web.js"></script>
+  <script defer src="showcase.js"></script>
 </head>
 <body>
-    <header>
-        <div class="brand-section">
-            <span class="title">KMP Terminal</span>
-            <span class="badge">v1.3.0 · WasmJs Compose Canvas</span>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header" id="site-header">
+    <div class="header-inner">
+      <a class="site-logo" href="#top">
+        <span class="logo-mark" aria-hidden="true">&gt;_</span>
+        <span>kmp-terminal</span>
+        <span class="version-pill">v1.3.1</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <button
+          class="menu-button"
+          type="button"
+          popovertarget="site-menu"
+          popovertargetaction="toggle"
+          aria-controls="site-menu"
+        >
+          <span aria-hidden="true">☰</span>
+          <span>Menu</span>
+        </button>
+
+        <ul id="site-menu" class="site-menu" popover="auto">
+          <li><a href="#demo">Live Demo</a></li>
+          <li><a href="#features">What's Working</a></li>
+          <li><a href="#architecture">Architecture</a></li>
+          <li><a href="#integrate">Integrate</a></li>
+          <li><a href="#production">Production</a></li>
+          <li><a class="nav-external" href="https://github.com/JohNan/kmp-terminal-emulator" target="_blank" rel="noopener noreferrer">GitHub ↗</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="hero container" id="top">
+      <div class="hero-eyebrow">
+        <span class="hero-dot" aria-hidden="true"></span>
+        <span>Kotlin Multiplatform · Compose Multiplatform · Native C-ABI · v1.3.1</span>
+      </div>
+
+      <h1>One terminal engine. Every platform.</h1>
+
+      <p class="hero-lead">
+        A tiered Kotlin Multiplatform terminal stack combining a zero-dependency ANSI/VT100 emulation core
+        (<code>:terminal-core</code>), a low-allocation Compose Multiplatform Skia renderer (<code>:terminal-ui</code>),
+        and a differential ANSI TUI engine (<code>:terminal-tui</code>)—with full <code>tgk</code> / Kitty Graphics 0.50.0,
+        DEC Sixel, semantic shell integration, and C-ABI/Rust FFI parity.
+      </p>
+
+      <ul class="platform-row" aria-label="Supported targets">
+        <li class="platform-chip">Android</li>
+        <li class="platform-chip">iOS</li>
+        <li class="platform-chip">JVM Desktop</li>
+        <li class="platform-chip">WebAssembly</li>
+        <li class="platform-chip">macOS Arm64</li>
+        <li class="platform-chip">Linux x64 / Arm64</li>
+        <li class="platform-chip">Windows MinGW x64</li>
+        <li class="platform-chip">Rust / C-ABI</li>
+      </ul>
+
+      <div class="cta-row">
+        <a class="btn btn-primary" href="#demo">Try Live Demo</a>
+        <a class="btn" href="#integrate">Integration Guide</a>
+        <a class="btn" href="https://github.com/JohNan/kmp-terminal-emulator" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+        <a class="btn" href="https://github.com/JohNan/kmp-terminal-emulator/blob/main/llms.txt" target="_blank" rel="noopener noreferrer">llms.txt ↗</a>
+      </div>
+    </section>
+
+    <section class="section section-tight container" id="demo" aria-labelledby="demo-heading">
+      <div class="section-header">
+        <span class="section-kicker">Interactive Showcase</span>
+        <h2 id="demo-heading">Live WebAssembly Terminal</h2>
+        <p class="section-desc">
+          Running the real <code>:terminal-core</code> and <code>:terminal-ui</code> Compose Multiplatform canvas compiled
+          to Kotlin/Wasm in your browser. Click a showcase button or type <code>help</code> in the shell.
+        </p>
+      </div>
+
+      <div class="terminal-window">
+        <div class="terminal-titlebar">
+          <div class="window-dots-title">
+            <div class="window-dots" aria-hidden="true">
+              <span class="dot-red"></span>
+              <span class="dot-yellow"></span>
+              <span class="dot-green"></span>
+            </div>
+            <span class="window-title" id="term-window-title">kmp-wasm-shell — Compose Skia Wasm</span>
+          </div>
+
+          <div class="telemetry-strip" aria-label="Live terminal protocol telemetry">
+            <span class="telemetry-pill" id="pill-grid">88×26</span>
+            <span class="telemetry-pill" id="pill-cwd" hidden>cwd: ~</span>
+            <span class="telemetry-pill is-progress" id="pill-progress" hidden>progress</span>
+            <span class="telemetry-pill is-attention" id="pill-attention" role="status" aria-live="polite" hidden>bell</span>
+          </div>
         </div>
-        <div class="controls-section">
+
+        <div class="terminal-toolbar">
+          <div class="toolbar-group">
+            <label class="sr-only" for="select-theme">Color theme</label>
             <select id="select-theme" title="Select Color Scheme">
-                <option value="default">Theme: Default Dark</option>
-                <option value="monokai">Theme: Monokai</option>
-                <option value="nord">Theme: Nord</option>
-                <option value="solarized_dark">Theme: Solarized Dark</option>
-                <option value="solarized_light">Theme: Solarized Light</option>
+              <option value="default">Theme: Default Dark</option>
+              <option value="monokai">Theme: Monokai</option>
+              <option value="nord">Theme: Nord</option>
+              <option value="solarized_dark">Theme: Solarized Dark</option>
+              <option value="solarized_light">Theme: Solarized Light</option>
             </select>
 
+            <label class="sr-only" for="select-cursor">Cursor style</label>
             <select id="select-cursor" title="Select Cursor Style">
-                <option value="BLOCK">Cursor: Block</option>
-                <option value="BEAM">Cursor: Beam</option>
-                <option value="UNDERLINE">Cursor: Underline</option>
+              <option value="BLOCK">Cursor: Block</option>
+              <option value="BEAM">Cursor: Beam</option>
+              <option value="UNDERLINE">Cursor: Underline</option>
             </select>
 
-            <div class="font-stepper">
-                <button id="btn-font-dec">-</button>
-                <span id="label-font">14px</span>
-                <button id="btn-font-inc">+</button>
+            <div class="font-stepper" role="group" aria-label="Font size">
+              <button id="btn-font-dec" type="button" aria-label="Decrease font size">−</button>
+              <span id="label-font">14px</span>
+              <button id="btn-font-inc" type="button" aria-label="Increase font size">+</button>
+            </div>
+          </div>
+
+          <span class="toolbar-divider" aria-hidden="true"></span>
+
+          <div class="search-box" role="search" aria-label="Search terminal buffer">
+            <label class="sr-only" for="search-input">Search buffer</label>
+            <input id="search-input" type="search" placeholder="Search buffer…">
+            <button id="btn-search-prev" type="button" title="Previous match" aria-label="Previous search match">↑</button>
+            <button id="btn-search-next" type="button" title="Next match" aria-label="Next search match">↓</button>
+            <span class="search-count" id="search-count" aria-live="polite">0/0</span>
+          </div>
+
+          <span class="toolbar-divider" aria-hidden="true"></span>
+
+          <div class="toolbar-group">
+            <button id="btn-clear" type="button">Clear</button>
+            <button id="btn-focus" type="button">Focus</button>
+          </div>
+        </div>
+
+        <div class="demo-strip" role="group" aria-label="Protocol showcase demos">
+          <span class="demo-strip-label">Showcase:</span>
+          <button id="btn-kitty" type="button" class="demo-btn accent-pink">Kitty Graphics</button>
+          <button id="btn-sixel" type="button" class="demo-btn accent-blue">DEC Sixel</button>
+          <button id="btn-colors" type="button" class="demo-btn accent-blue">Colors &amp; 24-bit</button>
+          <button id="btn-styles" type="button" class="demo-btn accent-green">Styles &amp; Links</button>
+          <button id="btn-unicode" type="button" class="demo-btn accent-purple">Unicode &amp; Box</button>
+          <button id="btn-shell" type="button" class="demo-btn accent-amber">Shell &amp; Progress</button>
+          <button id="btn-htop" type="button" class="demo-btn accent-red">Htop Alt-Buffer</button>
+          <button id="btn-matrix" type="button" class="demo-btn accent-green">Matrix Rain</button>
+        </div>
+
+        <div class="terminal-stage-frame" id="terminal-stage-frame">
+          <div id="kmp-terminal-stage" aria-label="Interactive KMP Terminal canvas"></div>
+          <div class="stage-overlay" id="stage-overlay">
+            <div class="stage-overlay-inner">
+              <div class="spinner" id="stage-spinner" aria-hidden="true"></div>
+              <p class="stage-overlay-title" id="stage-overlay-title">Loading WebAssembly terminal…</p>
+              <p class="stage-overlay-desc" id="stage-overlay-desc">
+                Initializing Compose Multiplatform Skia canvas and <code>:terminal-core</code> engine.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="terminal-footer-hint">
+          <span>Commands: <code>help</code> · <code>kitty</code> · <code>sixel</code> · <code>colors</code> · <code>styles</code> · <code>unicode</code> · <code>shell</code> · <code>htop</code> · <code>matrix</code> · <code>clear</code></span>
+          <span id="status-animation">Idle</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="section deferred-section container" id="features" aria-labelledby="features-heading">
+      <div class="section-header">
+        <span class="section-kicker">What's Working</span>
+        <h2 id="features-heading">Production-verified protocol support</h2>
+        <p class="section-desc">
+          Built for modern shells, TUI editors, multiplexers, and graphical CLI apps over local PTYs and remote SSH.
+        </p>
+      </div>
+
+      <div class="card-grid">
+        <article class="card">
+          <span class="card-tag pink">Graphics &amp; tgk</span>
+          <h3>Kitty Graphics 0.50.0 &amp; DEC Sixel</h3>
+          <ul class="feature-list">
+            <li><strong>Kitty TGP:</strong> <code>f=24</code> RGB, <code>f=32</code> RGBA, pure-KMP PNG (<code>f=100</code>), zlib (<code>o=z</code>), chunked transfers.</li>
+            <li><strong>tgk ready:</strong> <code>a=q,e=</code> feature queries, partial edits (<code>a=f</code>), compose copies (<code>a=c</code>), <code>N=1</code> transient eviction.</li>
+            <li><strong>Unicode placeholders:</strong> <code>U=1</code> (<code>U+10EEEE</code>) + 297-diacritic table, 3-pass z-index layering, animations &amp; relative placements.</li>
+            <li><strong>DEC Sixel:</strong> pure-KMP two-pass raster decoder (<code>DCS P1;P2;P3 q</code>) with RGB/HLS registers.</li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <span class="card-tag">Modes &amp; Input</span>
+          <h3>Modern DEC Modes &amp; Keyboard</h3>
+          <ul class="feature-list">
+            <li><strong>Mouse tracking:</strong> X10, SGR (<code>1006</code>), SGR-Pixels (<code>1016</code>), all-motion hover (<code>1003</code>), <code>Shift</code>+drag bypass.</li>
+            <li><strong>State reporting:</strong> Synchronized output (<code>2026</code>), in-band resize (<code>2048</code>), theme (<code>2031</code>), visibility (<code>2033</code>), focus (<code>1004</code>).</li>
+            <li><strong>Kitty Keyboard:</strong> Full progressive protocol flags (<code>31</code>), 16-deep isolated stacks, <code>CSI u</code> encode/parse.</li>
+            <li><strong>Paste &amp; Clipboard:</strong> Bracketed paste (<code>2004</code>) sanitizer + <code>OSC 52</code> policy control (<code>ASK</code> / <code>ALLOW</code> / <code>DENY</code>).</li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <span class="card-tag purple">Semantic &amp; Rendering</span>
+          <h3>Shell Integration, Text &amp; Search</h3>
+          <ul class="feature-list">
+            <li><strong>FinalTerm &amp; Shell:</strong> <code>OSC 133</code> prompt marks, gutter bars, jump shortcuts, and <code>extractLastCommandOutput()</code>.</li>
+            <li><strong>CWD, Links &amp; Progress:</strong> <code>OSC 7</code> / <code>9;9</code> CWD sync, <code>OSC 8</code> hyperlinks, hover pill, <code>OSC 9;4</code> top progress bar.</li>
+            <li><strong>Rich Typography:</strong> UAX #29 grapheme clusters (<code>2027</code>), styled underlines (<code>4:x</code> / <code>58;2</code>), overline, vector box/Braille/Powerline.</li>
+            <li><strong>Search:</strong> Regex, whole-word, case-insensitive, multi-row soft-wrapped matches across scrollback &amp; viewport.</li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <span class="card-tag green">Engine &amp; Reliability</span>
+          <h3>Low-Allocation &amp; Alternate Screen</h3>
+          <ul class="feature-list">
+            <li><strong>SoA Cell Storage:</strong> Primitive arrays with lazy sparse side-tables for hyperlinks, underlines, and placeholders.</li>
+            <li><strong>Alt-Screen Isolation:</strong> Clean <code>?1049h</code> / <code>?1049l</code> buffer swap hiding primary scrollback so fullscreen <code>tg demo</code> aligns to <code>y = 0</code>.</li>
+            <li><strong>Dynamic Queries:</strong> <code>OSC 4/10/11/12</code> overrides/resets, <code>XTGETTCAP</code>, <code>DECRQSS</code>, <code>XTVERSION</code>, <code>DECRQM</code>.</li>
+            <li><strong>Speculative Forking:</strong> <code>copy()</code> deep-clones emulator &amp; parser state for Mosh and headless hydration.</li>
+          </ul>
+        </article>
+      </div>
+
+      <div class="doctor-panel" aria-labelledby="doctor-heading">
+        <div class="doctor-header">
+          <h3 id="doctor-heading">Verified <code>tg doctor</code> 0.2.0 baseline (over SSH)</h3>
+          <span class="card-tag green">kmp-terminal 1.3.1</span>
+        </div>
+        <div class="doctor-grid">
+          <div class="doctor-item">
+            <strong>Graphics: Inline ✓</strong>
+            <span>PNG, partial edits, PNG edits, compose copies, and feature queries (<code>a=T f=100 N=1 U=1</code>, <code>a=f r=1 X=1</code>).</span>
+          </div>
+          <div class="doctor-item">
+            <strong>DEC Modes: 7 / 7 ✓</strong>
+            <span>1016 pixel mouse, 2026 sync output, 2048 in-band resize, 2031 theme, 2033 visibility, 1004 focus, 2004 paste.</span>
+          </div>
+          <div class="doctor-item">
+            <strong>Keyboard: Flags 31 ✓</strong>
+            <span>Full Kitty Progressive Keyboard Protocol negotiation and 16-deep primary/alt flag stacks.</span>
+          </div>
+          <div class="doctor-item">
+            <strong>Alt-Screen Alignment ✓</strong>
+            <span><code>tg demo</code> and <code>tg web</code> render flush at <code>y = 0</code> regardless of primary scrollback depth.</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section deferred-section container" id="architecture" aria-labelledby="arch-heading">
+      <div class="section-header">
+        <span class="section-kicker">Architecture</span>
+        <h2 id="arch-heading">Three decoupled tiers</h2>
+        <p class="section-desc">
+          Pick only the layer you need—from a headless C-ABI/JVM state machine to a full Compose Multiplatform canvas or native CLI TUI.
+        </p>
+      </div>
+
+      <div class="card-grid-3">
+        <article class="card">
+          <span class="card-tag green">Zero UI Dependencies</span>
+          <h3><code>:terminal-core</code></h3>
+          <code class="coordinate">io.github.johnan:terminal-core:1.3.1</code>
+          <p>
+            Pure Kotlin Multiplatform ANSI/VT100 parser, screen buffer, scrollback, text selection, Kitty Graphics,
+            DEC Sixel decoder, semantic prompts, and flat C-ABI exports (<code>libterminal_core</code>).
+          </p>
+          <p><strong>Targets:</strong> JVM, Android, WasmJs, iOS, macOS Arm64, Linux x64/Arm64, Windows MinGW x64.</p>
+        </article>
+
+        <article class="card">
+          <span class="card-tag">Compose Multiplatform</span>
+          <h3><code>:terminal-ui</code></h3>
+          <code class="coordinate">io.github.johnan:terminal-ui:1.3.1</code>
+          <p>
+            GPU-accelerated Skia canvas renderer with glyph/style LRU caches, vector box/Braille/Powerline drawing,
+            touch &amp; desktop mouse gestures, pinch-to-zoom, IME composing overlay, search bar, and accessibility semantics.
+          </p>
+          <p><strong>Targets:</strong> Android, iOS, JVM Desktop, WebAssembly (<code>wasmJs</code>).</p>
+        </article>
+
+        <article class="card">
+          <span class="card-tag purple">CLI &amp; SSH Servers</span>
+          <h3><code>:terminal-tui</code></h3>
+          <code class="coordinate">io.github.johnan:terminal-tui:1.3.1</code>
+          <p>
+            Low-allocation differential ANSI renderer, offscreen <code>TuiSurface</code> with UAX #29 grapheme clusters,
+            Kitty <code>U=1</code> placeholder passthrough, styled underlines, OSC 8 links, and raw VT100/<code>CSI u</code> input parser.
+          </p>
+          <p><strong>Targets:</strong> JVM, macOS Arm64, Linux x64/Arm64, Windows MinGW x64.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section deferred-section container" id="integrate" aria-labelledby="integrate-heading">
+      <div class="section-header">
+        <span class="section-kicker">How to Integrate</span>
+        <h2 id="integrate-heading">Add it to your stack in minutes</h2>
+        <p class="section-desc">
+          Published to Maven Central, GitHub Packages, npm (<code>@JohNan/kmp-terminal</code>), and native C-ABI release assets.
+        </p>
+      </div>
+
+      <div class="tabs" id="integration-tabs">
+        <div class="tablist scroller" focusgroup="tablist nomemory" role="tablist" aria-label="Integration targets">
+          <button type="button" role="tab" id="tab-compose" aria-selected="true" focusgroupstart>Compose Multiplatform</button>
+          <button type="button" role="tab" id="tab-core" aria-selected="false">Headless Core</button>
+          <button type="button" role="tab" id="tab-tui" aria-selected="false">Native TUI</button>
+          <button type="button" role="tab" id="tab-web" aria-selected="false">Web &amp; TypeScript</button>
+          <button type="button" role="tab" id="tab-rust" aria-selected="false">Rust &amp; C-ABI</button>
+        </div>
+
+        <div role="tabpanel" aria-labelledby="tab-compose" tabindex="0">
+          <div class="tab-panel-inner">
+            <div class="code-card">
+              <div class="code-header">
+                <span>build.gradle.kts</span>
+                <button type="button" class="copy-btn" data-copy-target="code-compose-gradle">Copy</button>
+              </div>
+              <pre><code id="code-compose-gradle">kotlin {
+    sourceSets {
+        commonMain.dependencies {
+            implementation("io.github.johnan:terminal-core:1.3.1")
+            implementation("io.github.johnan:terminal-ui:1.3.1")
+        }
+    }
+}</code></pre>
             </div>
 
-            <button id="btn-colors" class="btn-showcase">Colors & 24-bit</button>
-            <button id="btn-styles" class="btn-success">Styles</button>
-            <button id="btn-kitty" class="btn-showcase" style="background-color: rgba(247, 120, 186, 0.15); border-color: rgba(247, 120, 186, 0.4); color: #f778ba;">Kitty Graphics</button>
-            <button id="btn-unicode" class="btn-purple">Unicode & Box</button>
-            <button id="btn-progress" class="btn-warning">Progress Bar</button>
-            <button id="btn-matrix" class="btn-success">Matrix Rain</button>
-            <button id="btn-htop" class="btn-danger">Htop Alt-Buffer</button>
-            <button id="btn-clear">Clear</button>
-            <button id="btn-focus">Focus</button>
+            <div class="code-card">
+              <div class="code-header">
+                <span>TerminalScreen.kt</span>
+                <button type="button" class="copy-btn" data-copy-target="code-compose-kt">Copy</button>
+              </div>
+              <pre><code id="code-compose-kt">@Composable
+fun TerminalScreen(
+    emulator: TerminalEmulator,
+    onSendToPty: (String) -&gt; Unit,
+    onResizePty: (cols: Int, rows: Int) -&gt; Unit,
+) {
+    val terminalState by emulator.screenState.collectAsState()
+    val uiConfig = remember {
+        terminalUiConfig {
+            typography { fontSize = 14.sp }
+            cursor { style = TerminalCursorStyle.BEAM; blink = true }
+            gestures { enableSelection = true; enablePinchToZoom = true }
+            render { showPromptMarks = true; showProgressBar = true; showUrlHoverPill = true }
+        }
+    }
+
+    TerminalRenderer(
+        terminalState = terminalState,
+        config = uiConfig,
+        onInput = onSendToPty,
+        onArrowKey = { _, _ -&gt; },
+        onCellMeasured = { w, h -&gt; emulator.setCellDimensionsPx(w.toInt(), h.toInt()) },
+        onTerminalResize = onResizePty,
+        onLog = {},
+        modifier = Modifier.fillMaxSize(),
+    )
+}</code></pre>
+            </div>
+            <p class="panel-note">
+              Pass measured cell pixel dimensions via <code>emulator.setCellDimensionsPx(...)</code> so SGR-Pixels (<code>1016</code>),
+              in-band resize (<code>2048</code>), and Kitty Graphics 1:1 scaling match the rendered grid.
+            </p>
+          </div>
         </div>
-    </header>
 
-    <div id="terminal-wrapper">
-        <div id="compose-receiver"></div>
+        <div role="tabpanel" aria-labelledby="tab-core" hidden="until-found">
+          <div class="tab-panel-inner">
+            <div class="code-card">
+              <div class="code-header">
+                <span>build.gradle.kts</span>
+                <button type="button" class="copy-btn" data-copy-target="code-core-gradle">Copy</button>
+              </div>
+              <pre><code id="code-core-gradle">implementation("io.github.johnan:terminal-core:1.3.1")</code></pre>
+            </div>
+
+            <div class="code-card">
+              <div class="code-header">
+                <span>HeadlessSession.kt</span>
+                <button type="button" class="copy-btn" data-copy-target="code-core-kt">Copy</button>
+              </div>
+              <pre><code id="code-core-kt">val emulator = TerminalEmulator(
+    config = terminalConfig {
+        initialRows = 24
+        initialCols = 80
+        maxScrollback = 2000
+        kittyGraphicsEnabled = true
+        sixelGraphicsEnabled = true
+        osc52Policy = Osc52Policy.ASK
+    },
+    onTerminalResponse = { reply -&gt; pty.write(reply) },
+)
+
+emulator.processOutputSync("Hello \u001B[32mKMP\u001B[0m\r\n")
+
+// Fork exact state (including partial escape/UTF-8 sequences) for Mosh or reconnects
+val speculative = emulator.copy()
+val lastOutput: String? = emulator.extractLastCommandOutput()
+val matches = emulator.searchSync("KMP", SearchOptions(ignoreCase = false))</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div role="tabpanel" aria-labelledby="tab-tui" hidden="until-found">
+          <div class="tab-panel-inner">
+            <div class="code-card">
+              <div class="code-header">
+                <span>build.gradle.kts</span>
+                <button type="button" class="copy-btn" data-copy-target="code-tui-gradle">Copy</button>
+              </div>
+              <pre><code id="code-tui-gradle">implementation("io.github.johnan:terminal-tui:1.3.1")</code></pre>
+            </div>
+
+            <div class="code-card">
+              <div class="code-header">
+                <span>Main.kt</span>
+                <button type="button" class="copy-btn" data-copy-target="code-tui-kt">Copy</button>
+              </div>
+              <pre><code id="code-tui-kt">val io = createPlatformTerminalIo()
+io.enterRawTuiMode()
+try {
+    val size = io.getTerminalSize()
+    val surface = TuiSurface(rows = size.rows, cols = size.cols)
+    val renderer = TuiAnsiRenderer()
+
+    surface.drawBox(0, 0, size.rows, size.cols, title = "Console", borderFgRgb = 0x88C0D0, bgRgb = 0x2E3440)
+    surface.drawText(2, 4, "Ready.", fgRgb = 0xECEFF4, bgRgb = 0x2E3440)
+
+    // Styled curly underline (SGR 4:3) + RGB underline color + OSC 8 hyperlink
+    val attr = TuiCellStyle.withUnderlineStyle(TuiCellStyle.BOLD, UnderlineStyle.CURLY)
+    surface.setCell(
+        row = 3, col = 4, char = '↗',
+        fgRgb = 0x88C0D0, bgRgb = 0x2E3440,
+        style = attr, underlineRgb = 0xBF616A,
+        hyperlinkUrl = "https://github.com/JohNan/kmp-terminal-emulator",
+    )
+
+    io.writeStdout(renderer.render(surface))
+} finally {
+    io.exitRawTuiMode()
+}</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div role="tabpanel" aria-labelledby="tab-web" hidden="until-found">
+          <div class="tab-panel-inner">
+            <div class="code-card">
+              <div class="code-header">
+                <span>Install from GitHub Packages npm registry</span>
+                <button type="button" class="copy-btn" data-copy-target="code-web-npm">Copy</button>
+              </div>
+              <pre><code id="code-web-npm">npm install @JohNan/kmp-terminal@1.3.1</code></pre>
+            </div>
+
+            <div class="code-card">
+              <div class="code-header">
+                <span>terminal.ts</span>
+                <button type="button" class="copy-btn" data-copy-target="code-web-ts">Copy</button>
+              </div>
+              <pre><code id="code-web-ts">import type { KmpTerminalConfig, KmpTerminalInstance } from "@JohNan/kmp-terminal";
+
+const config: KmpTerminalConfig = {
+  containerId: "terminal-container",
+  rows: 24,
+  cols: 80,
+  theme: "nord",
+  onInput: (data) =&gt; socket.send(data),
+  onProgress: (progress) =&gt; console.log("OSC 9;4:", progress),
+  onWorkingDirectoryChange: (cwd) =&gt; console.log("CWD:", cwd),
+  onPromptMark: (mark) =&gt; console.log("OSC 133:", mark.type, mark.exitCode),
+  onAttention: (event) =&gt; console.log("Attention:", event),
+};
+
+const term: KmpTerminalInstance = window.createKmpTerminal!(config);
+const matches = term.search("error", { ignoreCase: true, useRegex: false, wholeWord: false });
+const lastOutput = term.extractLastCommandOutput();</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div role="tabpanel" aria-labelledby="tab-rust" hidden="until-found">
+          <div class="tab-panel-inner">
+            <div class="code-card">
+              <div class="code-header">
+                <span>main.rs (linking libterminal_core from v1.3.1 release assets)</span>
+                <button type="button" class="copy-btn" data-copy-target="code-rust-rs">Copy</button>
+              </div>
+              <pre><code id="code-rust-rs">use kmp_terminal_rs::{PackedCell, Palette, SearchOptions, Terminal};
+
+fn main() {
+    let mut term = Terminal::new(24, 80);
+    term.process_str("\x1b]7;file://localhost/app\x1b\\\x1b[32mReady!\x1b[0m\r\n");
+
+    let mut cells = vec![PackedCell::default(); (term.rows() * term.cols()) as usize];
+    let count = term.read_grid_into(&amp;mut cells, Palette::Default);
+
+    println!("Read {count} cells, cwd={:?}", term.working_directory());
+    println!("Pixels mouse (1016): {}", term.sgr_pixels_mouse_mode());
+    let _hits = term.search("Ready", SearchOptions { ignore_case: false, use_regex: false, whole_word: true });
+}</code></pre>
+            </div>
+            <p class="panel-note">
+              Prebuilt static (<code>.a</code>) and shared (<code>.so</code> / <code>.dylib</code> / <code>.dll</code>)
+              binaries for Linux x64/Arm64, macOS Arm64, and Windows MinGW x64 are attached to the
+              <a href="https://github.com/JohNan/kmp-terminal-emulator/releases/tag/v1.3.1" target="_blank" rel="noopener noreferrer">v1.3.1 GitHub Release</a>.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <span class="sr-only" id="copy-announcer" aria-live="polite"></span>
+    </section>
+
+    <section class="section deferred-section container" id="production" aria-labelledby="prod-heading">
+      <div class="section-header">
+        <span class="section-kicker">In Production</span>
+        <h2 id="prod-heading">Apps running <code>kmp-terminal</code></h2>
+      </div>
+
+      <div class="card-grid-2">
+        <article class="card">
+          <span class="card-tag green">Android · Google Play</span>
+          <h3>SSH Client - Terminal &amp; SFTP</h3>
+          <p>
+            Secure Android SSH &amp; SFTP client powered by <code>:terminal-core</code> and <code>:terminal-ui</code>
+            with full <code>tgk</code> / Kitty Graphics 0.50.0, pixel mouse (1016), hover (1003), OSC 133 prompt navigation,
+            and biometric key vault.
+          </p>
+          <div class="card-links">
+            <a href="https://ssh-client.nanzen.se/" target="_blank" rel="noopener noreferrer">Website ↗</a>
+            <a href="https://play.google.com/store/apps/details?id=com.johnan.sshclient" target="_blank" rel="noopener noreferrer">Google Play ↗</a>
+          </div>
+        </article>
+
+        <article class="card">
+          <span class="card-tag purple">Open Source · KMP + TUI</span>
+          <h3>Orbit — Headless Workspace Companion</h3>
+          <p>
+            Headless orchestrator and multiplatform companion (Web, Android, native TUI) using <code>:terminal-core</code>
+            for server-side PTY hydration, <code>:terminal-ui</code> for Kitty <code>U=1</code> artifact rendering,
+            and <code>:terminal-tui</code> for differential terminal multiplexing.
+          </p>
+          <div class="card-links">
+            <a href="https://github.com/JohNan/orbit" target="_blank" rel="noopener noreferrer">Repository ↗</a>
+            <a href="https://johnan.github.io/orbit/" target="_blank" rel="noopener noreferrer">Docs ↗</a>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>© 2026 Johan Nenzén · Apache License 2.0</span>
+      <ul class="footer-links">
+        <li><a href="https://github.com/JohNan/kmp-terminal-emulator" target="_blank" rel="noopener noreferrer">GitHub</a></li>
+        <li><a href="https://github.com/JohNan/kmp-terminal-emulator/releases" target="_blank" rel="noopener noreferrer">Releases</a></li>
+        <li><a href="https://github.com/JohNan/kmp-terminal-emulator/blob/main/README.md" target="_blank" rel="noopener noreferrer">README</a></li>
+        <li><a href="https://github.com/JohNan/kmp-terminal-emulator/blob/main/MIGRATION.md" target="_blank" rel="noopener noreferrer">Migration</a></li>
+        <li><a href="https://github.com/JohNan/kmp-terminal-emulator/blob/main/llms.txt" target="_blank" rel="noopener noreferrer">llms.txt</a></li>
+      </ul>
     </div>
-
-    <script>
-        let termInstance = null;
-        let currentFontSize = 14;
-        let activeInterval = null;
-        let isInAltScreen = false;
-        let commandBuffer = "";
-        let commandHistory = [];
-        let historyIdx = -1;
-
-        function stopActiveAnimation() {
-            if (activeInterval) {
-                clearInterval(activeInterval);
-                activeInterval = null;
-            }
-            if (isInAltScreen) {
-                if (termInstance) termInstance.write("\u001B[?1049l\u001B[?25h");
-                isInAltScreen = false;
-            }
-        }
-
-        function runColorsDemo() {
-            stopActiveAnimation();
-            let out = "\r\n\u001B[1;37m=== 1. Standard 16 ANSI Colors (Normal & Bright) ===\u001B[0m\r\nNormal: ";
-            for (let c = 30; c <= 37; c++) out += `\u001B[${c}m■ Color ${c} \u001B[0m`;
-            out += "\r\nBright: ";
-            for (let c = 90; c <= 97; c++) out += `\u001B[${c}m■ Color ${c} \u001B[0m`;
-            out += "\r\n\r\n\u001B[1;37m=== 2. 256 Indexed Color Palette ===\u001B[0m\r\n";
-            for (let r = 0; r < 6; r++) {
-                for (let g = 0; g < 6; g++) {
-                    for (let b = 0; b < 6; b++) {
-                        let code = 16 + (r * 36) + (g * 6) + b;
-                        out += `\u001B[48;5;${code}m  \u001B[0m`;
-                    }
-                    out += " ";
-                }
-                out += "\r\n";
-            }
-            out += "Grayscale: ";
-            for (let code = 232; code <= 255; code++) {
-                out += `\u001B[48;5;${code}m  \u001B[0m`;
-            }
-            out += "\r\n\r\n\u001B[1;37m=== 3. 24-bit TrueColor RGB Smooth Gradient ===\u001B[0m\r\n";
-            for (let i = 0; i < 70; i++) {
-                let ratio = i / 70.0;
-                let r = Math.floor(Math.sin(ratio * Math.PI) * 255);
-                let g = Math.floor(Math.sin((ratio + 0.33) * Math.PI) * 255);
-                let b = Math.floor(Math.sin((ratio + 0.66) * Math.PI) * 255);
-                out += `\u001B[38;2;${r};${g};${b}m█\u001B[0m`;
-            }
-            out += "\r\n\r\n";
-            if (termInstance) termInstance.write(out);
-        }
-
-        function runStylesDemo() {
-            stopActiveAnimation();
-            let out = "\r\n\u001B[1;37m=== Text Formatting & Attributes ===\u001B[0m\r\n" +
-                "  \u001B[0mNormal text\u001B[0m\r\n" +
-                "  \u001B[1mBold text\u001B[0m\r\n" +
-                "  \u001B[2mDim / Faint text\u001B[0m\r\n" +
-                "  \u001B[3mItalic text\u001B[0m\r\n" +
-                "  \u001B[4mUnderlined text\u001B[0m\r\n" +
-                "  \u001B[21mDouble underlined text\u001B[0m\r\n" +
-                "  \u001B[5mBlinking text\u001B[0m\r\n" +
-                "  \u001B[7mInverse / Reverse video\u001B[0m\r\n" +
-                "  \u001B[9mCrossed out / Strikethrough\u001B[0m\r\n" +
-                "  \u001B[1;3;4;33;44mCombined: Bold + Italic + Underline + Yellow on Blue\u001B[0m\r\n\r\n";
-            if (termInstance) termInstance.write(out);
-        }
-
-        function runUnicodeDemo() {
-            stopActiveAnimation();
-            let out = "\r\n\u001B[1;37m=== Unicode, Box Drawing & Powerline Glyphs ===\u001B[0m\r\n" +
-                "\u001B[36m┌──────────────────────────────────────────────┐\u001B[0m\r\n" +
-                "\u001B[36m│\u001B[0m  \u001B[1;33m⚡ KMP Multiplatform Monospace Grid\u001B[0m         \u001B[36m│\u001B[0m\r\n" +
-                "\u001B[36m├──────────────────────┬───────────────────────┤\u001B[0m\r\n" +
-                "\u001B[36m│\u001B[0m Double Lines: ╔═╦═╗  \u001B[36m│\u001B[0m Rounded: ╭───┬───╮     \u001B[36m│\u001B[0m\r\n" +
-                "\u001B[36m│\u001B[0m               ╠═╬═╣  \u001B[36m│\u001B[0m          │   │   │     \u001B[36m│\u001B[0m\r\n" +
-                "\u001B[36m│\u001B[0m               ╚═╩═╝  \u001B[36m│\u001B[0m          ╰───┴───╯     \u001B[36m│\u001B[0m\r\n" +
-                "\u001B[36m├──────────────────────┴───────────────────────┤\u001B[0m\r\n" +
-                "\u001B[36m│\u001B[0m Blocks & Shades: ░▒▓█ ▌▐ ▄▀ ■ □ ▲ ▼ ◆ ◈       \u001B[36m│\u001B[0m\r\n" +
-                "\u001B[36m│\u001B[0m Braille Graph:   ⡀⣀⣄⣤⣦⣶⣷⣿                   \u001B[36m│\u001B[0m\r\n" +
-                "\u001B[36m│\u001B[0m Tree Hierarchy:                               \u001B[36m│\u001B[0m\r\n" +
-                "\u001B[36m│\u001B[0m   ├── \u001B[34mterminal-core\u001B[0m (zero UI dependencies)   \u001B[36m│\u001B[0m\r\n" +
-                "\u001B[36m│\u001B[0m   └── \u001B[32mterminal-ui\u001B[0m   (Compose Multiplatform)   \u001B[36m│\u001B[0m\r\n" +
-                "\u001B[36m│\u001B[0m Powerline: \u001B[44;30m master \u001B[42;34m\u001B[30m ✓ clean \u001B[49;32m\u001B[0m             \u001B[36m│\u001B[0m\r\n" +
-                "\u001B[36m└──────────────────────────────────────────────┘\u001B[0m\r\n\r\n";
-            if (termInstance) termInstance.write(out);
-        }
-
-        function createRgbaTestImage(w, h, pattern) {
-            const data = new Uint8Array(w * h * 4);
-            for (let y = 0; y < h; y++) {
-                for (let x = 0; x < w; x++) {
-                    const idx = (y * w + x) * 4;
-                    if (pattern === "gradient") {
-                        data[idx] = Math.floor((x / w) * 255);
-                        data[idx + 1] = Math.floor((y / h) * 255);
-                        data[idx + 2] = 220;
-                        data[idx + 3] = 255;
-                    } else if (pattern === "checker") {
-                        const check = ((Math.floor(x / 4) + Math.floor(y / 4)) % 2) === 0;
-                        data[idx] = check ? 88 : 247;
-                        data[idx + 1] = check ? 166 : 120;
-                        data[idx + 2] = check ? 255 : 186;
-                        data[idx + 3] = 255;
-                    } else if (pattern === "logo") {
-                        const isBorder = x === 0 || x === w - 1 || y === 0 || y === h - 1;
-                        const isPrompt = y >= 6 && y <= 10 && x >= 4 && x <= y - 2;
-                        const isCursor = y >= 8 && y <= 11 && x >= 12 && x <= 16;
-                        if (isBorder) {
-                            data[idx] = 88; data[idx + 1] = 166; data[idx + 2] = 255; data[idx + 3] = 255;
-                        } else if (isPrompt) {
-                            data[idx] = 63; data[idx + 1] = 185; data[idx + 2] = 80; data[idx + 3] = 255;
-                        } else if (isCursor) {
-                            data[idx] = 247; data[idx + 1] = 120; data[idx + 2] = 186; data[idx + 3] = 255;
-                        } else {
-                            data[idx] = 22; data[idx + 1] = 27; data[idx + 2] = 34; data[idx + 3] = 255;
-                        }
-                    }
-                }
-            }
-            let binary = "";
-            for (let i = 0; i < data.length; i++) {
-                binary += String.fromCharCode(data[i]);
-            }
-            return btoa(binary);
-        }
-
-        function runKittyDemo() {
-            stopActiveAnimation();
-            if (!termInstance) return;
-
-            const logoB64 = createRgbaTestImage(24, 24, "logo");
-            const checkerB64 = createRgbaTestImage(32, 32, "checker");
-            const gradientB64 = createRgbaTestImage(32, 32, "gradient");
-            const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABKklEQVR4nBXM0bRtIQAAwG1wEEIIIYQQQgghhBBCCCGEBN5aIYRw3/Qxv/N937+/H4FIIlOoNDqDyWJzuHzfT0AgksgUKo3OYLLYHO7vBUFAIJLIFCqNzmCy2BxueEEUEIgkMoVKozOYLDaHG1+QBAQiiUyh0ugMJovN4aYXZAGBSCJTqDQ6g8lic7j5BUVAIJLIFCqNzmCy2BxueUEVEIgkMoVKozOYLDaHW1/QBAQiiUyh0ugMJovN4bYXdAGBSCJTqDQ6g8lic7j9BUNAIJLIFCqNzmCy2BzueMEUEIgkMoVKozOYLDaHO1+wBAQiiUyh0ugMJovN4a4XbAGBSCJTqDQ6g8lic7j7BUdAIJLIFCqNzmCy2BzuecEVEIgkMoVKozOYLDaHy39afMk/Z8rkpgAAAABJRU5ErkJggg==";
-
-            let out = "\r\n\u001B[1;35m=== Kitty Graphics Protocol Demonstration ===\u001B[0m\r\n\r\n" +
-                "\u001B[1;36m1. Inline RGBA Transmission (a=T, f=32, 24x24 px, 4x2 cells):\u001B[0m\r\n" +
-                `\u001B_Ga=T,f=32,s=24,v=24,c=4,r=2,i=1;${logoB64}\u001B\\\r\n\r\n` +
-                "\u001B[1;36m2. PNG Image Decoding (a=T, f=100, 16x16 px, 4x2 cells):\u001B[0m\r\n" +
-                `\u001B_Ga=T,f=100,c=4,r=2,i=2;${pngB64}\u001B\\\r\n\r\n` +
-                "\u001B[1;36m3. Z-Index Layering: Image Under Text (z=-1):\u001B[0m\r\n" +
-                `\u001B_Ga=T,f=32,s=32,v=32,c=8,r=3,z=-1,C=0,i=3;${checkerB64}\u001B\\` +
-                "  \u001B[1;37m[TEXT OVERLAY]\u001B[0m\r\n  \u001B[1;33mTerminal Text Layer\u001B[0m\r\n\r\n" +
-                "\u001B[1;36m4. Unicode Placeholders (a=t, U=1 with diacritics):\u001B[0m\r\n" +
-                `\u001B_Ga=t,f=32,s=32,v=32,i=4,U=1,c=6,r=2;${gradientB64}\u001B\\` +
-                "Virtual Placement Cells: " +
-                "\u001B[38;2;0;0;4m\uDBFB\uDEEE\u0305\u0305\uDBFB\uDEEE\u0305\u030D\uDBFB\uDEEE\u0305\u030E\u0305\u0310\uDBFB\uDEEE\u0305\u0312\uDBFB\uDEEE\u0305\u033D\u001B[0m\r\n" +
-                "                         \u001B[38;2;0;0;4m\uDBFB\uDEEE\u030D\u0305\uDBFB\uDEEE\u030D\u030D\uDBFB\uDEEE\u030D\u030E\u0305\u0310\uDBFB\uDEEE\u030D\u0312\uDBFB\uDEEE\u030D\u033D\u001B[0m\r\n\r\n" +
-                "\u001B[32m✔ Kitty Graphics Protocol rendered natively via Compose Canvas!\u001B[0m\r\n\r\n";
-
-            termInstance.write(out);
-        }
-
-        function runProgressDemo() {
-            stopActiveAnimation();
-            if (!termInstance) return;
-            termInstance.write("\r\n\u001B[1;37m=== Dynamic Progress Bars & Spinners ===\u001B[0m\r\n");
-            const spinners = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-            let pct = 0;
-            activeInterval = setInterval(() => {
-                pct += 2;
-                let sp = spinners[(pct / 2) % spinners.length];
-                let filled = Math.floor(pct / 4);
-                let empty = 25 - filled;
-                let bar = "█".repeat(filled) + "░".repeat(empty);
-                let color = pct < 50 ? "\u001B[33m" : (pct < 80 ? "\u001B[36m" : "\u001B[32m");
-                termInstance.write(`\r\u001B[K\u001B[35m${sp}\u001B[0m Downloading assets: [${color}${bar}\u001B[0m] \u001B[1m${pct}%\u001B[0m`);
-                if (pct >= 100) {
-                    clearInterval(activeInterval);
-                    activeInterval = null;
-                    termInstance.write("\r\n\u001B[32m✔ Download and asset verification complete!\u001B[0m\r\n\r\nkmp-wasm-shell$ ");
-                }
-            }, 30);
-        }
-
-        function runMatrixDemo() {
-            stopActiveAnimation();
-            if (!termInstance) return;
-            termInstance.write("\u001B[?25l\u001B[2J\u001B[H");
-            const cols = 80;
-            const rows = 24;
-            const drops = new Array(cols).fill(0).map(() => -Math.floor(Math.random() * 20));
-            const chars = "abcdefghijklmnopqrstuvwxyz0123456789@#$%&*+-=~<>{}[]";
-            let frameCount = 0;
-
-            activeInterval = setInterval(() => {
-                let frame = "";
-                for (let c = 0; c < cols; c++) {
-                    let r = drops[c];
-                    if (r >= 1 && r <= rows) {
-                        let ch = chars[Math.floor(Math.random() * chars.length)];
-                        frame += `\u001B[${r};${c + 1}H\u001B[1;37m${ch}`;
-                        if (r > 1) {
-                            let ch2 = chars[Math.floor(Math.random() * chars.length)];
-                            frame += `\u001B[${r - 1};${c + 1}H\u001B[1;32m${ch2}`;
-                        }
-                        if (r > 3) {
-                            let ch3 = chars[Math.floor(Math.random() * chars.length)];
-                            frame += `\u001B[${r - 3};${c + 1}H\u001B[2;32m${ch3}`;
-                        }
-                        if (r > 8) {
-                            frame += `\u001B[${r - 8};${c + 1}H `;
-                        }
-                    }
-                    drops[c]++;
-                    if (drops[c] > rows + 10) {
-                        drops[c] = -Math.floor(Math.random() * 10);
-                    }
-                }
-                termInstance.write(frame);
-                frameCount++;
-                if (frameCount > 200) {
-                    stopActiveAnimation();
-                    termInstance.write("\u001B[?25h\u001B[2J\u001B[H\u001B[32m[Matrix animation completed]\u001B[0m\r\n\r\nkmp-wasm-shell$ ");
-                }
-            }, 40);
-        }
-
-        function runHtopDemo() {
-            stopActiveAnimation();
-            if (!termInstance) return;
-            isInAltScreen = true;
-            termInstance.write("\u001B[?1049h\u001B[?25l\u001B[2J\u001B[H");
-            let tick = 0;
-
-            activeInterval = setInterval(() => {
-                if (!isInAltScreen) return;
-                let cpu1 = Math.min(98, Math.max(5, Math.floor(40 + 30 * Math.sin(tick * 0.2))));
-                let cpu2 = Math.min(98, Math.max(5, Math.floor(55 + 25 * Math.cos(tick * 0.15))));
-                let cpu3 = Math.min(98, Math.max(5, Math.floor(30 + 40 * Math.sin(tick * 0.3))));
-                let cpu4 = Math.min(98, Math.max(5, Math.floor(70 + 20 * Math.cos(tick * 0.25))));
-                let mem = 3840 + (tick % 50) * 12;
-
-                const makeBar = (pct) => {
-                    let filled = Math.floor(pct / 5);
-                    return "\u001B[32m" + "|".repeat(filled) + "\u001B[0m" + " ".repeat(20 - filled);
-                };
-
-                let sb = "\u001B[H" +
-                    `\u001B[1;36m 1 \u001B[0m[${makeBar(cpu1)}] \u001B[1m${cpu1}%\u001B[0m       \u001B[1;36mTasks:\u001B[0m \u001B[1;32m74 total, 2 running\u001B[0m\r\n` +
-                    `\u001B[1;36m 2 \u001B[0m[${makeBar(cpu2)}] \u001B[1m${cpu2}%\u001B[0m       \u001B[1;36mLoad average:\u001B[0m 0.42 0.38 0.31\r\n` +
-                    `\u001B[1;36m 3 \u001B[0m[${makeBar(cpu3)}] \u001B[1m${cpu3}%\u001B[0m       \u001B[1;36mUptime:\u001B[0m 14 days, 03:22:18\r\n` +
-                    `\u001B[1;36m 4 \u001B[0m[${makeBar(cpu4)}] \u001B[1m${cpu4}%\u001B[0m       \u001B[1;36mBuffer Mode:\u001B[0m \u001B[1;33mAlternate Screen (DECSET 1049)\u001B[0m\r\n` +
-                    `\u001B[1;36mMem\u001B[0m[\u001B[34m` + "|".repeat(12) + `\u001B[0m        ] ${mem}/16384 MB\r\n\r\n` +
-                    "\u001B[7;1m  PID USER      PRI  NI  VIRT   RES   SHR S CPU% MEM%   TIME+  Command                     \u001B[0m\r\n" +
-                    ` 1024 root       20   0  1.2G  142M   45M S ${(cpu1 * 0.4).toFixed(1).padStart(4)}  1.2  02:14.2 compose-skia-render       \r\n` +
-                    ` 1432 johan      20   0  850M   98M   32M S ${(cpu2 * 0.3).toFixed(1).padStart(4)}  0.8  00:45.1 kotlin-wasm-daemon         \r\n` +
-                    ` 2048 johan      20   0  420M   64M   20M R ${(cpu3 * 0.5).toFixed(1).padStart(4)}  0.5  01:12.8 kmp-terminal-core          \r\n` +
-                    " 3012 system     20   0  310M   28M   14M S  0.0  0.2  00:03.0 pty-subsystem              \r\n" +
-                    " 4096 johan      20   0  180M   16M    8M S  0.0  0.1  00:00.4 htop-simulator             \r\n\r\n" +
-                    "\u001B[1;33m[Press 'q' or click Clear to return to normal buffer without losing history]\u001B[0m";
-
-                termInstance.write(sb);
-                tick++;
-            }, 500);
-        }
-
-        function handleShellCommand(rawCmd) {
-            let cmd = rawCmd.trim();
-            if (cmd.length > 0) {
-                commandHistory.push(cmd);
-                historyIdx = commandHistory.length;
-            }
-            termInstance.write("\r\n");
-            let parts = cmd.split(" ");
-            let action = (parts[0] || "").toLowerCase();
-
-            switch (action) {
-                case "help":
-                    termInstance.write(
-                        "\u001B[1;36mKMP Terminal Emulator Showcase - Commands Catalog\u001B[0m\r\n" +
-                        "  \u001B[1;33mcolors\u001B[0m   - Showcase 16 ANSI colors, 256 colors & 24-bit TrueColor\r\n" +
-                        "  \u001B[1;33mstyles\u001B[0m   - Test bold, italic, underline, strikethrough, inverse\r\n" +
-                        "  \u001B[1;33mkitty\u001B[0m    - Render Kitty Graphics Protocol images (RGBA, PNG, z-layering)\r\n" +
-                        "  \u001B[1;33municode\u001B[0m  - Display box drawing, trees, braille & powerline symbols\r\n" +
-                        "  \u001B[1;33mprogress\u001B[0m - Run animated progress bars and live spinners\r\n" +
-                        "  \u001B[1;33mmatrix\u001B[0m   - Digital rain animation with real-time cursor positioning\r\n" +
-                        "  \u001B[1;33mhtop\u001B[0m     - Live system monitor in Alternate Screen Buffer (press 'q')\r\n" +
-                        "  \u001B[1;33mclear\u001B[0m    - Clear screen buffer\r\n" +
-                        "  \u001B[1;33mecho\u001B[0m     - Echo text back to terminal\r\n" +
-                        "  \u001B[1;33mping\u001B[0m     - Respond with pong\r\n"
-                    );
-                    break;
-                case "colors":
-                    runColorsDemo();
-                    break;
-                case "styles":
-                    runStylesDemo();
-                    break;
-                case "kitty":
-                case "graphics":
-                case "image":
-                    runKittyDemo();
-                    break;
-                case "unicode":
-                case "box":
-                    runUnicodeDemo();
-                    break;
-                case "progress":
-                    runProgressDemo();
-                    return;
-                case "matrix":
-                    runMatrixDemo();
-                    return;
-                case "htop":
-                case "top":
-                    runHtopDemo();
-                    return;
-                case "clear":
-                    termInstance.write("\u001B[2J\u001B[H");
-                    break;
-                case "ping":
-                    termInstance.write("pong!\r\n");
-                    break;
-                case "echo":
-                    termInstance.write(parts.slice(1).join(" ") + "\r\n");
-                    break;
-                case "":
-                    break;
-                default:
-                    termInstance.write(`Unknown command: '${cmd}'. Type '\u001B[33mhelp\u001B[0m' for available commands.\r\n`);
-                    break;
-            }
-            termInstance.write("kmp-wasm-shell$ ");
-        }
-
-        window.addEventListener('load', () => {
-            setTimeout(() => {
-                if (typeof window.createKmpTerminal !== 'function') {
-                    console.error("createKmpTerminal not loaded!");
-                    return;
-                }
-
-                termInstance = window.createKmpTerminal({
-                    containerId: "compose-receiver",
-                    rows: 26,
-                    cols: 88,
-                    onInput: (input) => {
-                        if (isInAltScreen || activeInterval) {
-                            if (input.includes("q") || input.includes("\x03")) {
-                                stopActiveAnimation();
-                                termInstance.write("\r\nkmp-wasm-shell$ ");
-                            }
-                            return;
-                        }
-
-                        for (let i = 0; i < input.length; i++) {
-                            let char = input[i];
-                            if (char === "\r" || char === "\n") {
-                                let cmd = commandBuffer;
-                                commandBuffer = "";
-                                handleShellCommand(cmd);
-                            } else if (char === "\x7f" || char === "\b") {
-                                if (commandBuffer.length > 0) {
-                                    commandBuffer = commandBuffer.slice(0, -1);
-                                    termInstance.write("\b \b");
-                                }
-                            } else if (char === "\x03") { // Ctrl+C
-                                commandBuffer = "";
-                                termInstance.write("^C\r\nkmp-wasm-shell$ ");
-                            } else if (char.charCodeAt(0) >= 32 && char.charCodeAt(0) <= 126) {
-                                commandBuffer += char;
-                                termInstance.write(char);
-                            }
-                        }
-                    }
-                });
-
-                // Welcome message
-                termInstance.write("\u001B[1;36m╭─────────────────────────────────────────────────────────────────────────────╮\u001B[0m\r\n");
-                termInstance.write("\u001B[1;36m│\u001B[0m  \u001B[1;32m⚡ KMP Terminal Emulator (WebAssembly & Compose Multiplatform Demo)\u001B[0m       \u001B[1;36m│\u001B[0m\r\n");
-                termInstance.write("\u001B[1;36m│\u001B[0m  Features: Full tgk & Kitty Graphics 0.50.0, TrueColor, DEC 1016/2033/2048   \u001B[1;36m│\u001B[0m\r\n");
-                termInstance.write("\u001B[1;36m│\u001B[0m  Try toolbar buttons above or type '\u001B[33mhelp\u001B[0m', '\u001B[33mkitty\u001B[0m', '\u001B[33mcolors\u001B[0m', '\u001B[33mhtop\u001B[0m'.         \u001B[1;36m│\u001B[0m\r\n");
-                termInstance.write("\u001B[1;36m╰─────────────────────────────────────────────────────────────────────────────╯\u001B[0m\r\n\r\n");
-                termInstance.write("kmp-wasm-shell$ ");
-            }, 300);
-
-            // Controls event listeners
-            document.getElementById('select-theme').addEventListener('change', (e) => {
-                if (termInstance && termInstance.setTheme) termInstance.setTheme(e.target.value);
-            });
-
-            document.getElementById('select-cursor').addEventListener('change', (e) => {
-                if (termInstance && termInstance.setCursorStyle) termInstance.setCursorStyle(e.target.value);
-            });
-
-            document.getElementById('btn-font-inc').addEventListener('click', () => {
-                currentFontSize = Math.min(26, currentFontSize + 1);
-                document.getElementById('label-font').innerText = `${currentFontSize}px`;
-                if (termInstance && termInstance.setFontSize) termInstance.setFontSize(currentFontSize);
-            });
-
-            document.getElementById('btn-font-dec').addEventListener('click', () => {
-                currentFontSize = Math.max(10, currentFontSize - 1);
-                document.getElementById('label-font').innerText = `${currentFontSize}px`;
-                if (termInstance && termInstance.setFontSize) termInstance.setFontSize(currentFontSize);
-            });
-
-            document.getElementById('btn-colors').addEventListener('click', () => {
-                runColorsDemo();
-                if (termInstance) termInstance.write("kmp-wasm-shell$ ");
-            });
-
-            document.getElementById('btn-styles').addEventListener('click', () => {
-                runStylesDemo();
-                if (termInstance) termInstance.write("kmp-wasm-shell$ ");
-            });
-
-            document.getElementById('btn-kitty').addEventListener('click', () => {
-                runKittyDemo();
-                if (termInstance) termInstance.write("kmp-wasm-shell$ ");
-            });
-
-            document.getElementById('btn-unicode').addEventListener('click', () => {
-                runUnicodeDemo();
-                if (termInstance) termInstance.write("kmp-wasm-shell$ ");
-            });
-
-            document.getElementById('btn-progress').addEventListener('click', runProgressDemo);
-            document.getElementById('btn-matrix').addEventListener('click', runMatrixDemo);
-            document.getElementById('btn-htop').addEventListener('click', runHtopDemo);
-
-            document.getElementById('btn-clear').addEventListener('click', () => {
-                stopActiveAnimation();
-                if (termInstance) termInstance.write("\u001B[2J\u001B[Hkmp-wasm-shell$ ");
-            });
-
-            document.getElementById('btn-focus').addEventListener('click', () => {
-                if (termInstance) termInstance.focus();
-            });
-        });
-    </script>
+  </footer>
 </body>
 </html>
