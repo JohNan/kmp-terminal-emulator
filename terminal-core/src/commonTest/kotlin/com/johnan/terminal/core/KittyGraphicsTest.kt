@@ -3,6 +3,7 @@ package com.johnan.terminal.core
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -1373,5 +1374,55 @@ class KittyGraphicsTest {
         assertNotNull(images2[1])
         assertNull(images2[4])
         assertNotNull(images2[5])
+    }
+
+    @Test
+    fun `testAlternateScreenHidesPrimaryScrollbackAndAlignsKittyPlacement`() {
+        val emulator = TerminalEmulator(
+            config = TerminalConfig(initialRows = 10, initialCols = 20),
+        )
+        emulator.setCellDimensionsPx(10, 20)
+        val b64 = base64Encode(ByteArray(16) { -1 })
+
+        // Accumulate primary scrollback, an OSC 133 prompt mark, and a primary placement
+        emulator.processOutputSync("\u001B]133;A\u0007prompt\u001B]133;C\u0007output-line\r\n\u001B]133;D;0\u0007")
+        for (i in 1..20) {
+            emulator.processOutputSync("primary-$i\r\n")
+        }
+        emulator.processOutputSync("\u001B_Ga=T,f=32,s=2,v=2,i=800,p=1,c=2,r=1,C=1;$b64\u001B\\")
+        val primaryState = emulator.snapshotScreenState()
+        val primaryScrollbackSize = primaryState.scrollback.size
+        assertTrue(primaryScrollbackSize >= 10, "Expected primary scrollback >= 10, got $primaryScrollbackSize")
+        assertTrue(primaryState.promptMarks.isNotEmpty())
+        assertEquals(1, primaryState.imagePlacements.count { it.imageId == 800 })
+
+        // Enter alternate screen, home cursor, write marker, and place fullscreen Kitty image
+        emulator.processOutputSync("\u001B[?1049h\u001B[1;1HALT_MARKER")
+        emulator.processOutputSync("\u001B[1;1H\u001B_Ga=T,f=32,s=2,v=2,i=900,p=1,c=20,r=10,C=1,z=-1;$b64\u001B\\")
+        val altState = emulator.snapshotScreenState()
+        assertTrue(altState.isAlternateScreen)
+        assertTrue(altState.scrollback.isEmpty())
+        assertTrue(altState.promptMarks.isEmpty())
+        val altPlacement = altState.imagePlacements.single()
+        assertEquals(900, altPlacement.imageId)
+        assertEquals(0, altPlacement.anchorLine)
+        assertNull(emulator.extractLastCommandOutput())
+        assertTrue(emulator.searchSync("primary-1").isEmpty())
+        val altMatches = emulator.searchSync("ALT_MARKER")
+        assertEquals(1, altMatches.size)
+        assertEquals(0, altMatches[0].startRow)
+        val fromState = TerminalScreenState.from(emulator.getScreenBuffer())
+        assertTrue(fromState.isAlternateScreen)
+        assertTrue(fromState.scrollback.isEmpty())
+        assertTrue(fromState.promptMarks.isEmpty())
+
+        // Exit alternate screen: primary scrollback, prompt marks, and placements restore intact
+        emulator.processOutputSync("\u001B[?1049l")
+        val restored = emulator.snapshotScreenState()
+        assertFalse(restored.isAlternateScreen)
+        assertEquals(primaryScrollbackSize, restored.scrollback.size)
+        assertTrue(restored.promptMarks.isNotEmpty())
+        assertEquals(1, restored.imagePlacements.count { it.imageId == 800 })
+        assertTrue(restored.imagePlacements.none { it.imageId == 900 })
     }
 }

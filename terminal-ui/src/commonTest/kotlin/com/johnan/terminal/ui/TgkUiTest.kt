@@ -148,4 +148,37 @@ class TgkUiTest {
         )
         assertEquals(Pair(199, 199), maxClamped)
     }
+
+    @Test
+    fun alternateScreenPlacementAlignsToViewportOrigin() {
+        val visibleRange = calculateVisibleRowRange(
+            scrollOffset = 0f,
+            viewportHeight = 26 * 34f,
+            cellHeight = 34f,
+            totalRows = 26,
+            overscanRows = 1,
+        )
+        assertEquals(0 until 26, visibleRange)
+
+        val fullscreenPlacement = TerminalImagePlacement(
+            imageId = 1,
+            placementId = 1,
+            anchorLine = 0,
+            col = 0,
+            cols = 120,
+            rows = 26,
+            explicitCols = 120,
+            explicitRows = 26,
+        )
+        assertEquals(
+            IntSize(1800, 884),
+            computeKittyPlacementDestSize(
+                placement = fullscreenPlacement,
+                srcW = 1800,
+                srcH = 884,
+                cellWidth = 15f,
+                cellHeight = 34f,
+            ),
+        )
+    }
 }
