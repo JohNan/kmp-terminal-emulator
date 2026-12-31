@@ -1310,6 +1310,11 @@ class AnsiParser(
             }
         }
 
+        if (currentHeader["a"] == "q" && currentHeader.containsKey("e")) {
+            handleKittyFeatureQuery(currentHeader)
+            return
+        }
+
         val isChunked = currentHeader["m"] == "1"
         val maxChunkBase64 = maxOf(
             MAX_CONTROL_STRING_SIZE.toLong(),
@@ -1433,6 +1438,7 @@ class AnsiParser(
 
                     val imageId = if (id != 0) id else screenBuffer.allocateInternalImageId()
                     val version = screenBuffer.nextVersion()
+                    val isTransient = ((fullHeader["N"]?.toIntOrNull() ?: 0) and 1) != 0
                     val img = TerminalImage(
                         id = imageId,
                         imageNumber = imageNumber,
@@ -1441,6 +1447,7 @@ class AnsiParser(
                         rgbaBytes = decodedImage.rgbaBytes,
                         encodedPngBytes = decodedImage.encodedPng,
                         version = version,
+                        isTransient = isTransient,
                     )
                     if (!screenBuffer.storeImage(img)) {
                         sendError("ENOMEM:Image exceeds maxImageMemoryBytes")
@@ -1547,9 +1554,11 @@ class AnsiParser(
                     )
                 }
 
+                val frameIsTransient = ((fullHeader["N"]?.toIntOrNull() ?: 0) and 1) != 0
                 var resultingFrameNum = 0
                 val stored = screenBuffer.updateImageAnimation(targetImage.id) { current ->
                     val nextVersion = screenBuffer.nextVersion()
+                    val mergedTransient = current.isTransient || frameIsTransient
                     when {
                         editFrameNum == 1 -> {
                             resultingFrameNum = 1
@@ -1557,6 +1566,7 @@ class AnsiParser(
                                 rgbaBytes = canvas,
                                 rootGapMs = gapMs ?: current.rootGapMs,
                                 version = nextVersion,
+                                isTransient = mergedTransient,
                             )
                         }
                         editFrameNum in 2..current.totalFrameCount -> {
@@ -1570,7 +1580,11 @@ class AnsiParser(
                                 rgbaBytes = canvas,
                                 gapMs = gapMs ?: prevFrame.gapMs,
                             )
-                            current.copyWithAnimation(frames = updatedFrames, version = nextVersion)
+                            current.copyWithAnimation(
+                                frames = updatedFrames,
+                                version = nextVersion,
+                                isTransient = mergedTransient,
+                            )
                         }
                         else -> {
                             val updatedFrames = current.frames.toMutableList()
@@ -1585,7 +1599,11 @@ class AnsiParser(
                                     gapMs = gapMs ?: 40,
                                 ),
                             )
-                            current.copyWithAnimation(frames = updatedFrames, version = nextVersion)
+                            current.copyWithAnimation(
+                                frames = updatedFrames,
+                                version = nextVersion,
+                                isTransient = mergedTransient,
+                            )
                         }
                     }
                 }
@@ -1755,6 +1773,90 @@ class AnsiParser(
                 )
             }
         }
+    }
+
+    private fun handleKittyFeatureQuery(header: Map<String, String>) {
+        val id = parseKittyU32(header["i"])
+        val quiet = header["q"]?.toIntOrNull() ?: 0
+        if (id == 0 || quiet != 0) return
+
+        val queriedAction = header["e"]?.takeIf { it.length == 1 }?.firstOrNull()
+        val supportedActions = "tTpdfacq"
+        if (queriedAction == null || queriedAction !in supportedActions) {
+            terminalEmulator.sendResponse("\u001B_Gi=${id.toUInt()};OK\u001B\\")
+            return
+        }
+
+        val replyParts = mutableListOf("i=${id.toUInt()}", "e=$queriedAction")
+        for ((key, value) in header) {
+            if (key == "a" || key == "e" || key == "i" || key == "I" || key == "m" || key == "q") continue
+            if (isKittyFeatureKeySupported(queriedAction, key, value)) {
+                replyParts.add("$key=$value")
+            }
+        }
+        terminalEmulator.sendResponse("\u001B_G${replyParts.joinToString(",")};OK\u001B\\")
+    }
+
+    private fun isSupportedKittyTransmitKey(
+        key: String,
+        value: String,
+        allowUsageHints: Boolean,
+    ): Boolean = when (key) {
+        "f" -> value.toIntOrNull().let { it == 24 || it == 100 }
+        "o" -> value == "z"
+        "s", "v" -> (value.toIntOrNull() ?: 0) > 0
+        "N" -> allowUsageHints && value.toIntOrNull() == 1
+        "t" -> false
+        else -> false
+    }
+
+    private fun isSupportedKittyPlacementKey(
+        key: String,
+        value: String,
+    ): Boolean = when (key) {
+        "p", "P", "Q" -> parseKittyU32(value) != 0
+        "x", "y", "w", "h", "X", "Y", "c", "r" -> (value.toIntOrNull() ?: 0) > 0
+        "z", "H", "V" -> (value.toIntOrNull() ?: 0) != 0
+        "C", "U" -> value.toIntOrNull() == 1
+        else -> false
+    }
+
+    private fun isKittyFeatureKeySupported(
+        action: Char,
+        key: String,
+        value: String,
+    ): Boolean = when (action) {
+        't' -> isSupportedKittyTransmitKey(key, value, allowUsageHints = true)
+        'T' -> isSupportedKittyTransmitKey(key, value, allowUsageHints = true) ||
+            isSupportedKittyPlacementKey(key, value)
+        'p' -> isSupportedKittyPlacementKey(key, value)
+        'q' -> isSupportedKittyTransmitKey(key, value, allowUsageHints = false)
+        'f' -> isSupportedKittyTransmitKey(key, value, allowUsageHints = true) ||
+            when (key) {
+                "x", "y", "c", "r" -> (value.toIntOrNull() ?: 0) > 0
+                "z" -> (value.toIntOrNull() ?: 0) != 0
+                "X" -> value.toIntOrNull() == 1
+                "Y" -> (value.toLongOrNull() ?: 0L) in 1L..0xFFFF_FFFFL
+                else -> false
+            }
+        'c' -> when (key) {
+            "r", "c", "x", "y", "X", "Y", "w", "h" -> (value.toIntOrNull() ?: 0) > 0
+            "C" -> value.toIntOrNull() == 1
+            else -> false
+        }
+        'a' -> when (key) {
+            "s" -> value.toIntOrNull().let { it == 1 || it == 2 || it == 3 }
+            "v", "c", "r" -> (value.toIntOrNull() ?: 0) > 0
+            "z" -> (value.toIntOrNull() ?: 0) != 0
+            else -> false
+        }
+        'd' -> when (key) {
+            "d" -> value.length == 1 && value[0] in "AiInNcCpPqQrRxXyYzZfF"
+            "p", "x", "y" -> parseKittyU32(value) != 0
+            "z" -> (value.toIntOrNull() ?: 0) != 0
+            else -> false
+        }
+        else -> false
     }
 
     private class DecodedKittyPayload(

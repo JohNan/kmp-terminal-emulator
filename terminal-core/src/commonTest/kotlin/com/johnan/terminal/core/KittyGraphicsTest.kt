@@ -1290,4 +1290,88 @@ class KittyGraphicsTest {
         assertNotNull(emulator.snapshotScreenState().images[5])
         assertEquals(1, emulator.snapshotScreenState().imagePlacements.size)
     }
+
+    @Test
+    fun `testFeatureQueriesTgkDoctorAndSpecCompliance`() {
+        val responses = mutableListOf<String>()
+        val emulator = TerminalEmulator(
+            config = TerminalConfig(initialRows = 10, initialCols = 20),
+            onTerminalResponse = { responses.add(it) },
+        )
+
+        // Exact tg doctor 0.2.0 feature queries with u32 IDs (> Int.MAX_VALUE)
+        emulator.processOutputSync("\u001B_Ga=q,i=3173784372,e=T,f=100,N=1,U=1\u001B\\")
+        assertEquals("\u001B_Gi=3173784372,e=T,f=100,N=1,U=1;OK\u001B\\", responses.removeLast())
+
+        emulator.processOutputSync("\u001B_Ga=q,i=3173784373,e=f,r=1,X=1\u001B\\")
+        assertEquals("\u001B_Gi=3173784373,e=f,r=1,X=1;OK\u001B\\", responses.removeLast())
+
+        // Default and unsupported keys/values omitted; t=f does NOT trigger EBADF
+        emulator.processOutputSync("\u001B_Ga=q,i=31,e=T,f=32,t=f,N=2,C=1,U=0\u001B\\")
+        assertEquals("\u001B_Gi=31,e=T,C=1;OK\u001B\\", responses.removeLast())
+
+        // Unsupported action omits e and all other keys
+        emulator.processOutputSync("\u001B_Ga=q,i=31,e=Z,U=1\u001B\\")
+        assertEquals("\u001B_Gi=31;OK\u001B\\", responses.removeLast())
+
+        // Missing i or q=1/q=2 produces no response
+        emulator.processOutputSync("\u001B_Ga=q,e=T,U=1\u001B\\")
+        emulator.processOutputSync("\u001B_Ga=q,i=32,e=T,U=1,q=1\u001B\\")
+        emulator.processOutputSync("\u001B_Ga=q,i=33,e=T,U=1,q=2\u001B\\")
+        assertTrue(responses.isEmpty(), "Expected no responses, got: $responses")
+
+        // Action-specific keys: e=c, e=d (default d=a omitted, d=A echoed), e=a
+        emulator.processOutputSync("\u001B_Ga=q,i=40,e=c,C=1,r=1,c=2\u001B\\")
+        assertEquals("\u001B_Gi=40,e=c,C=1,r=1,c=2;OK\u001B\\", responses.removeLast())
+
+        emulator.processOutputSync("\u001B_Ga=q,i=41,e=d,d=A\u001B\\")
+        assertEquals("\u001B_Gi=41,e=d,d=A;OK\u001B\\", responses.removeLast())
+
+        emulator.processOutputSync("\u001B_Ga=q,i=42,e=d,d=a\u001B\\")
+        assertEquals("\u001B_Gi=42,e=d;OK\u001B\\", responses.removeLast())
+
+        emulator.processOutputSync("\u001B_Ga=q,i=43,e=a,s=3\u001B\\")
+        assertEquals("\u001B_Gi=43,e=a,s=3;OK\u001B\\", responses.removeLast())
+
+        // Interleaved mid-chunked transmission with arbitrary payload does not corrupt upload
+        val rgba = byteArrayOf(11, 22, 33, -1, 44, 55, 66, -1)
+        val b64 = base64Encode(rgba)
+        val mid = b64.length / 2
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=2,v=1,i=50,m=1;${b64.substring(0, mid)}\u001B\\")
+        emulator.processOutputSync("\u001B_Ga=q,i=51,e=T,f=100,U=1;not-valid-base64!!!\u001B\\")
+        assertEquals("\u001B_Gi=51,e=T,f=100,U=1;OK\u001B\\", responses.removeLast())
+        assertNull(emulator.snapshotScreenState().images[51])
+        emulator.processOutputSync("\u001B_Gm=0;${b64.substring(mid)}\u001B\\")
+        val uploaded = emulator.snapshotScreenState().images[50]
+        assertNotNull(uploaded)
+        assertTrue(rgba.contentEquals(uploaded.rgbaBytes))
+    }
+
+    @Test
+    fun `testTransientUsageHintEvictionPriority`() {
+        // Capacity for exactly 2 images of 2x2 RGBA (16 bytes each -> 32 bytes total)
+        val emulator = TerminalEmulator(
+            config = TerminalConfig(initialRows = 10, initialCols = 20, maxImageMemoryBytes = 32),
+        )
+        val b64 = base64Encode(ByteArray(16) { it.toByte() })
+
+        // Case 1: unplaced transient image (id=2) evicted before older non-transient image (id=1)
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=2,v=2,i=1;$b64\u001B\\")
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=2,v=2,i=2,N=1;$b64\u001B\\")
+        assertTrue(emulator.snapshotScreenState().images[2]!!.isTransient)
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=2,v=2,i=3;$b64\u001B\\")
+        val images1 = emulator.snapshotScreenState().images
+        assertNotNull(images1[1])
+        assertNull(images1[2])
+        assertNotNull(images1[3])
+
+        // Case 2: placed transient image (id=4) still evicted before older non-transient image (id=1)
+        emulator.processOutputSync("\u001B_Ga=d,d=I,i=3\u001B\\")
+        emulator.processOutputSync("\u001B_Ga=T,f=32,s=2,v=2,i=4,N=1,C=1;$b64\u001B\\")
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=2,v=2,i=5;$b64\u001B\\")
+        val images2 = emulator.snapshotScreenState().images
+        assertNotNull(images2[1])
+        assertNull(images2[4])
+        assertNotNull(images2[5])
+    }
 }
