@@ -263,13 +263,20 @@ class ScreenBuffer(
     fun findLatestImageByNumber(imageNumber: Int): TerminalImage? =
         images.values.lastOrNull { it.imageNumber == imageNumber }
 
-    fun allocateInternalImageId(): Int = nextInternalImageId++
+    fun allocateInternalImageId(): Int {
+        var id = nextInternalImageId++
+        if (nextInternalImageId == 0) nextInternalImageId = 1
+        if (id == 0) {
+            id = nextInternalImageId++
+        }
+        return id
+    }
 
     fun nextVersion(): Long = nextImageVersion++
 
     fun getPlacements(): List<TerminalImagePlacement> {
         val list = if (isAlternateScreen) alternatePlacements else primaryPlacements
-        return if (list.isEmpty()) emptyList() else list.toList()
+        return if (list.isEmpty()) emptyList() else list.sortedBy { it.zIndex }
     }
 
     fun storeImage(image: TerminalImage): Boolean {
@@ -293,7 +300,7 @@ class ScreenBuffer(
 
     fun addPlacement(placement: TerminalImagePlacement) {
         val activePlacements = if (isAlternateScreen) alternatePlacements else primaryPlacements
-        if (placement.imageId > 0 && placement.placementId > 0) {
+        if (placement.imageId != 0 && placement.placementId != 0) {
             activePlacements.removeAll { it.imageId == placement.imageId && it.placementId == placement.placementId }
         }
         activePlacements.add(placement)
@@ -302,7 +309,7 @@ class ScreenBuffer(
     }
 
     fun findPlacement(imageId: Int, placementId: Int = 0): TerminalImagePlacement? {
-        if (imageId <= 0) return null
+        if (imageId == 0) return null
         val activePlacements = if (isAlternateScreen) alternatePlacements else primaryPlacements
         for (i in activePlacements.size - 1 downTo 0) {
             val p = activePlacements[i]
@@ -319,7 +326,7 @@ class ScreenBuffer(
         parentImageId: Int,
         parentPlacementId: Int,
     ): Boolean {
-        if (parentImageId <= 0) return false
+        if (parentImageId == 0) return false
         if (parentImageId == imageId &&
             (parentPlacementId == 0 || placementId == 0 || parentPlacementId == placementId)
         ) {
@@ -330,11 +337,11 @@ class ScreenBuffer(
         var curPlId = parentPlacementId
         var steps = 0
         val maxSteps = activePlacements.size + 1
-        while (curImgId > 0 && steps < maxSteps) {
+        while (curImgId != 0 && steps < maxSteps) {
             val current = findPlacement(curImgId, curPlId) ?: return false
             val nextImg = current.parentImageId
             val nextPl = current.parentPlacementId
-            if (nextImg <= 0) return false
+            if (nextImg == 0) return false
             if (nextImg == imageId && (nextPl == 0 || placementId == 0 || nextPl == placementId)) {
                 return true
             }
@@ -410,8 +417,8 @@ class ScreenBuffer(
 
         if (lowerMode == 'f') {
             val targetIds = when {
-                id > 0 -> listOf(id)
-                imageNumber > 0 -> images.values.filter { it.imageNumber == imageNumber }.map { it.id }
+                id != 0 -> listOf(id)
+                imageNumber != 0 -> images.values.filter { it.imageNumber == imageNumber }.map { it.id }
                 else -> images.keys.toList()
             }
             for (imgId in targetIds) {
@@ -432,11 +439,20 @@ class ScreenBuffer(
         }
 
         val removedCandidateIds = mutableSetOf<Int>()
-        if (lowerMode == 'i' && id > 0) {
+        val rangeLo = x.toUInt()
+        val rangeHi = y.toUInt()
+        val hasValidRange = rangeLo != 0u && rangeHi != 0u && rangeLo <= rangeHi
+        if (lowerMode == 'i' && id != 0) {
             removedCandidateIds.add(id)
-        } else if (lowerMode == 'n' && imageNumber > 0) {
+        } else if (lowerMode == 'n' && imageNumber != 0) {
             for ((imgId, img) in images) {
                 if (img.imageNumber == imageNumber) {
+                    removedCandidateIds.add(imgId)
+                }
+            }
+        } else if (lowerMode == 'r' && hasValidRange) {
+            for (imgId in images.keys) {
+                if (imgId.toUInt() in rangeLo..rangeHi) {
                     removedCandidateIds.add(imgId)
                 }
             }
@@ -464,6 +480,14 @@ class ScreenBuffer(
                     cellCol in p.col until (p.col + p.cols) &&
                         cellAbsLine in p.anchorLine until (p.anchorLine + p.rows)
                 }
+                'q' -> {
+                    val cellCol = x - 1
+                    val cellAbsLine = currentScreenRowOffset + (y - 1)
+                    cellCol in p.col until (p.col + p.cols) &&
+                        cellAbsLine in p.anchorLine until (p.anchorLine + p.rows) &&
+                        p.zIndex == z
+                }
+                'r' -> hasValidRange && p.imageId.toUInt() in rangeLo..rangeHi
                 'x' -> (x - 1) in p.col until (p.col + p.cols)
                 'y' -> (currentScreenRowOffset + y - 1) in p.anchorLine until (p.anchorLine + p.rows)
                 'z' -> p.zIndex == z

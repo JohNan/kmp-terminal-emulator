@@ -82,7 +82,7 @@ The repository includes multiple demo implementations targeting different enviro
 <summary><strong>5. Web Distribution Package (<code>npm-package</code>)</strong> &mdash; Pre-packaged NPM bundle &amp; TypeScript types</summary>
 
 - **Directory**: [`npm-package`](npm-package)
-- A self-contained npm-ready package (`@JohNan/kmp-terminal` `1.2.2`) generated via `./build-npm.sh` that bundles the production WebAssembly executable, JavaScript interop loader (`demo-web.js`), Compose web resources, and first-class TypeScript definitions (`index.d.ts`) for the expanded `window.createKmpTerminal()` API (`KmpTerminalConfig` callbacks and `KmpTerminalInstance` methods).
+- A self-contained npm-ready package (`@JohNan/kmp-terminal` `1.3.0`) generated via `./build-npm.sh` that bundles the production WebAssembly executable, JavaScript interop loader (`demo-web.js`), Compose web resources, and first-class TypeScript definitions (`index.d.ts`) for the expanded `window.createKmpTerminal()` API (`KmpTerminalConfig` callbacks and `KmpTerminalInstance` methods).
 
 </details>
 
@@ -159,7 +159,7 @@ An open-source headless workspace orchestrator and multiplatform companion suite
   - Direct C-ABI dynamic and static library exports from `:terminal-core` for non-JVM / non-Compose runtimes.
   - Additive synchronous execution APIs (`processOutputSync`, `resizeSync`, `clearSync`, `resetSync`, `searchSync`).
   - Zero-allocation bulk grid serializer (`packGridToBuffer`) packing cell data into contiguous integers (codepoint, fg RGB, bg RGB, attribute bitmask) for high-throughput FFI consumers (Rust, C, C++).
-  - Full protocol parity across C-ABI and Rust FFI (`kmp-terminal-rs` in `demo-rust`), providing `CursorShape`, `UnderlineStyle`, response draining (`drain_response`), Kitty keyboard flags (`kitty_keyboard_flags`), key event encoding (`encode_key_event`), working directory tracking (`working_directory`), exit codes (`last_exit_code`), command execution status (`is_command_running`), semantic output extraction (`extract_last_command_output`), `OSC 9;4` task progress (`progress`), `DEC Mode 2031` dark/light theme reporting (`theme_reporting_enabled`, `report_theme_changed`), regex/multi-line search (`search`), grapheme cluster extraction (`cell_grapheme`, `attrs().has_extra_cluster()`), dynamic palette RGB queries (`dynamic_foreground_rgb`, `effective_palette_rgb`), and scrollback soft-wrap flags (`is_scrollback_row_wrapped`).
+  - Full protocol parity across C-ABI and Rust FFI (`kmp-terminal-rs` in `demo-rust`), providing `CursorShape`, `UnderlineStyle`, response draining (`drain_response`), Kitty keyboard flags (`kitty_keyboard_flags`), key event encoding (`encode_key_event`), working directory tracking (`working_directory`), exit codes (`last_exit_code`), command execution status (`is_command_running`), semantic output extraction (`extract_last_command_output`), `OSC 9;4` task progress (`progress`), `DEC Mode 2031` dark/light theme reporting (`theme_reporting_enabled`, `report_theme_changed`), `DEC Mode 1016` SGR-Pixels mouse mode (`sgr_pixels_mouse_mode`), `DEC Mode 2048` in-band resize (`in_band_resize_enabled`), `DEC Mode 2033` visibility reporting (`visibility_reporting_enabled`, `is_visible`, `report_visibility_changed`), regex/multi-line search (`search`), grapheme cluster extraction (`cell_grapheme`, `attrs().has_extra_cluster()`), dynamic palette RGB queries (`dynamic_foreground_rgb`, `effective_palette_rgb`), and scrollback soft-wrap flags (`is_scrollback_row_wrapped`).
 - **Type-Safe Configuration & Palette System**:
   - `TerminalConfig` & `terminalConfig { ... }` DSL for core engine dimensions, scrollback capacity, OSC 52 security policies, tab stops, and bell behavior.
   - `TerminalPalette`: Pure Kotlin 24-bit RGB color palette models and fast ANSI code resolution (`TerminalColor.toRgbInt`).
@@ -187,9 +187,10 @@ An open-source headless workspace orchestrator and multiplatform companion suite
   - **Regex, Whole-Word, Multi-Line Wrapped & Non-BMP/Wide Search**: `SearchOptions(ignoreCase, useRegex, wholeWord)`, `validateSearchRegex`, and `SearchState(..., options, regexError)` across `ScreenBuffer.search` and `TerminalEmulator.searchSync` / `search`, paired with `TerminalSearchBar`, `stepSearchMatchIndex`, `executeSearchState`, multi-row wrapped `SearchOverlay(..., cols)`, and `Ctrl+F` / `Cmd+F` / `Ctrl+Shift+F` shortcut interception in `TerminalRenderer`.
   - **Task Progress Reporting (`OSC 9;4`)**: Parses ConEmu / Windows Terminal `OSC 9;4` progress states (`TerminalProgressState`: `NORMAL`, `ERROR`, `INDETERMINATE`, `PAUSED`) into `TerminalProgress`, exposed via `TerminalEmulator.progress` and `TerminalScreenState.progress`, and rendered as a slim 3dp top bar when `TerminalRenderOptimizationConfig.showProgressBar = true`.
   - **Dark/Light Theme Reporting (`DEC Mode 2031` & `CSI ? 996 n`)**: Tracks mode `2031` (`CSI ? 2031 h/l` + `DECRQM`), answers `CSI ? 996 n` DSR queries (`\e[?997;1n` dark / `\e[?997;2n` light), exposes `themeReportingEnabled`, `isDarkTheme`, and `reportThemeChanged(isDark)` on `TerminalEmulator`, and wires `TerminalRenderer.onThemeChanged` to `isSystemInDarkTheme()`.
+  - **Visibility Reporting (`DEC Mode 2033` & `CSI ? 998 n`) & In-Band Resize (`DEC Mode 2048`)**: Tracks mode `2033` (`CSI ? 2033 h/l` + `DECRQM`), answers `CSI ? 998 n` DSR queries (`\e[?999;1n` visible / `\e[?999;2n` hidden), exposes `visibilityReportingEnabled`, `isVisible`, `reportVisibilityChanged(visible)`, and `inBandResizeEnabled` on `TerminalEmulator`, and wires `TerminalRenderer(isVisible, onVisibilityChanged)` with automatic `onDispose` hidden notifications.
   - Focus Reporting (DEC Mode 1004 `\e[?1004h` / `\e[?1004l`): Emits `\e[I` on terminal window/input focus gain and `\e[O` on focus loss.
   - Terminal Capabilities & Query Modes: Primary & Secondary Device Attributes (DA1 / DA2 `\e[>c`), Device Status Reports (`DSR 5`/`6`), Terminal Version reporting (XTVERSION `\e[>0q` -> `TerminalEmulator.TERMINAL_VERSION`), Soft Reset (`DECSTR`), and DEC Request Mode (DECRQM `\e[?<mode>$p`).
-  - SGR Mouse Tracking (1006) and legacy xterm mouse tracking via `PointerMouseEvent` and `MouseButton` (`LEFT`, `MIDDLE`, `RIGHT`, `NONE`) with `encode(sgrMode)` supporting press, release, drag, wheel, and Shift/Alt/Ctrl modifiers.
+  - SGR Mouse Tracking (`1006`), SGR-Pixels (`1016`), All-Motion Hover (`1003`), and legacy xterm mouse tracking via `PointerMouseEvent` (optional `pixelX`/`pixelY`) and `MouseButton` (`LEFT`, `MIDDLE`, `RIGHT`, `NONE`) with `encode(sgrMode, sgrPixelsMode)` supporting press, release, drag, unpressed hover motion, wheel, and Shift/Alt/Ctrl modifiers.
   - Bracketed paste sanitization (`TerminalEmulator.formatPaste`) stripping embedded paste-terminator escape sequences, plus OSC 52 clipboard integration with configurable security policies (`ASK`, `ALWAYS_ALLOW`, `ALWAYS_DENY`).
   - Independent deep state cloning (`TerminalEmulator.copy()`) for headless sessions and speculative execution (e.g. Mosh).
   - Soft-wrap row querying (`ScreenBuffer.isRowWrapped(row)`), preserved across compact Struct-of-Arrays (SoA) scrollback rows (`LazyScrollbackList`) and `packGridToBuffer` / `packViewportCells`.
@@ -204,7 +205,7 @@ An open-source headless workspace orchestrator and multiplatform companion suite
   - **DEC Sixel Graphics (`DCS P1;P2;P3 q <data> ST`)**: Pure-KMP two-pass `SixelDecoder` (`DecodedSixelImage`) supporting RGB/HLS color registers, repeat counts (`!`), raster attributes (`"`), and transparent background selection (`P2 = 1`), configurable via `TerminalConfig.sixelGraphicsEnabled`.
   - Protocol formats: 24-bit RGB (`f=24`), 32-bit RGBA (`f=32`), and pure KMP zero-dependency PNG (`f=100`).
   - Compression: Pure Kotlin RFC 1950/1951 Deflate/zlib decompressor (`o=z`) supporting single-chunk and multi-chunk (`m=1`/`m=0`) transfers.
-  - Control commands: Transmit (`a=t`), Transmit & Display (`a=T`), Place (`a=p`), Animation Frame (`a=f`), Animation Control (`a=a`), Delete (`a=d`), and Query (`a=q`).
+  - Control commands: Transmit (`a=t`), Transmit & Display (`a=T`), Place (`a=p`), Animation Frame (`a=f` with in-place edits), Animation Control (`a=a`), Compose (`a=c`), Delete (`a=d`, including `d=r` ID range and `d=q` quiet/range options), and Query (`a=q`), with full unsigned 32-bit image ID support and pixel-exact 1:1 / aspect-preserving placement rendering (`explicitCols`, `explicitRows`).
   - **Animated Images & Relative Placements**: Supports frame composition (`TerminalImageFrame`, `KittyAnimationState`: `STOPPED`, `LOADING`, `RUNNING`, loop counts) and relative parent/child cell offsets (`P=`, `Q=`, `H=`, `V=` in `TerminalImagePlacement`) with cycle detection.
   - **Unicode Placeholders & TUI `U=1` Passthrough**: `U=1`, `U+10EEEE` using the canonical 297-diacritic encoding table for seamless scrolling and reflow inside `tmux`, `zellij`, and `:terminal-tui` surfaces/renderers.
   - Layering and z-index ordering: 3-pass draw loop respecting negative, background, text, and overlay z-indices.
@@ -265,13 +266,13 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             // Core ANSI engine, scrollback buffer, and text selection (zero UI dependencies)
-            implementation("io.github.johnan:terminal-core:1.2.2")
+            implementation("io.github.johnan:terminal-core:1.3.0")
 
             // Optional: Compose Multiplatform canvas renderer & gestures
-            implementation("io.github.johnan:terminal-ui:1.2.2")
+            implementation("io.github.johnan:terminal-ui:1.3.0")
 
             // Optional: Terminal User Interface (TUI) differential renderer & raw input engine
-            implementation("io.github.johnan:terminal-tui:1.2.2")
+            implementation("io.github.johnan:terminal-tui:1.3.0")
         }
     }
 }

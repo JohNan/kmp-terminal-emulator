@@ -67,8 +67,11 @@ class KittyGraphicsTest {
     private fun makePng(
         width: Int,
         height: Int,
-        colorType: Int, // 6 for RGBA, 2 for RGB
-        scanlineBytes: ByteArray, // height * (1 + width * bpp)
+        colorType: Int, // 6 for RGBA, 2 for RGB, 0 for grayscale, 3 for indexed, 4 for gray+alpha
+        scanlineBytes: ByteArray, // height * (1 + ceil(width * bpp / 8))
+        bitDepth: Int = 8,
+        plte: ByteArray? = null,
+        trns: ByteArray? = null,
     ): ByteArray {
         val out = ArrayList<Byte>()
         // Signature
@@ -85,13 +88,19 @@ class KittyGraphicsTest {
         ihdrData[5] = ((height ushr 16) and 0xFF).toByte()
         ihdrData[6] = ((height ushr 8) and 0xFF).toByte()
         ihdrData[7] = (height and 0xFF).toByte()
-        ihdrData[8] = 8 // bitDepth
+        ihdrData[8] = bitDepth.toByte()
         ihdrData[9] = colorType.toByte()
         ihdrData[10] = 0 // compression
         ihdrData[11] = 0 // filter
         ihdrData[12] = 0 // interlace
 
         writeChunk(out, "IHDR", ihdrData)
+        if (plte != null) {
+            writeChunk(out, "PLTE", plte)
+        }
+        if (trns != null) {
+            writeChunk(out, "tRNS", trns)
+        }
 
         // IDAT
         val zlibPayload = makeUncompressedZlib(scanlineBytes)
@@ -986,5 +995,299 @@ class KittyGraphicsTest {
         assertNotNull(img)
         assertEquals(1, img.totalFrameCount)
         assertEquals(KittyAnimationState.STOPPED, img.animationState)
+    }
+
+    @Test
+    fun `testU32ImageAndPlacementIds`() {
+        val responses = mutableListOf<String>()
+        val emulator = TerminalEmulator(
+            config = TerminalConfig(initialRows = 10, initialCols = 20),
+            onTerminalResponse = { responses.add(it) },
+        )
+        val rgba = byteArrayOf(10, 20, 30, -1)
+        val payload = base64Encode(rgba)
+
+        val highId = 0x8000_0001u
+        val maxId = 0xFFFF_FFFFu
+
+        emulator.processOutputSync("\u001B_Ga=T,f=32,s=1,v=1,i=$highId,p=$maxId,C=1,q=0;$payload\u001B\\")
+        assertEquals("\u001B_Gi=$highId,p=$maxId;OK\u001B\\", responses.removeLast())
+        val imgHigh = emulator.snapshotScreenState().images[highId.toInt()]
+        assertNotNull(imgHigh)
+        val pHigh = emulator.snapshotScreenState().imagePlacements.firstOrNull {
+            it.imageId == highId.toInt() && it.placementId == maxId.toInt()
+        }
+        assertNotNull(pHigh)
+
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=1,v=1,i=$maxId,q=0;$payload\u001B\\")
+        assertEquals("\u001B_Gi=$maxId;OK\u001B\\", responses.removeLast())
+        assertNotNull(emulator.snapshotScreenState().images[maxId.toInt()])
+
+        // Query u32 ID
+        emulator.processOutputSync("\u001B_Ga=q,i=$highId,s=1,v=1,f=32;$payload\u001B\\")
+        assertEquals("\u001B_Gi=$highId;OK\u001B\\", responses.removeLast())
+
+        // Delete by u32 range d=R
+        emulator.processOutputSync("\u001B_Ga=d,d=R,x=$highId,y=$maxId\u001B\\")
+        assertNull(emulator.snapshotScreenState().images[highId.toInt()])
+        assertNull(emulator.snapshotScreenState().images[maxId.toInt()])
+        assertTrue(emulator.snapshotScreenState().imagePlacements.isEmpty())
+    }
+
+    @Test
+    fun `testQueryWithoutIdAndEmptyPayloadAndUnpaddedBase64`() {
+        val responses = mutableListOf<String>()
+        val emulator = TerminalEmulator(
+            config = TerminalConfig(initialRows = 10, initialCols = 20),
+            onTerminalResponse = { responses.add(it) },
+        )
+
+        // a=q with omitted i= and empty payload still responds OK
+        emulator.processOutputSync("\u001B_Ga=q,t=d,f=32,s=1,v=1;\u001B\\")
+        assertEquals("\u001B_G;OK\u001B\\", responses.removeLast())
+
+        // Unpadded RFC 4648 Base64 for 1x1 RGB (3 bytes -> 4 chars, no padding) and 1x1 RGBA (4 bytes -> 6 chars)
+        val unpaddedRgb = base64Encode(byteArrayOf(11, 22, 33)).trimEnd('=')
+        val unpaddedRgba = base64Encode(byteArrayOf(1, 2, 3, 4)).trimEnd('=')
+        assertEquals(6, unpaddedRgba.length)
+        emulator.processOutputSync("\u001B_Ga=q,i=301,f=24,s=1,v=1;$unpaddedRgb\u001B\\")
+        assertEquals("\u001B_Gi=301;OK\u001B\\", responses.removeLast())
+        assertNull(emulator.snapshotScreenState().images[301])
+
+        // 1-byte RGB partial group check via o=z unpadded zlib payload
+        val rgb = byteArrayOf(50, 60, 70)
+        val unpaddedZlib = base64Encode(makeUncompressedZlib(rgb)).trimEnd('=')
+        assertTrue(!unpaddedZlib.endsWith('='))
+        emulator.processOutputSync("\u001B_Ga=q,i=302,f=24,s=1,v=1,o=z;$unpaddedZlib\u001B\\")
+        assertEquals("\u001B_Gi=302;OK\u001B\\", responses.removeLast())
+
+        // Reject invalid base64 length (effectiveLen % 4 == 1) and internal '='
+        assertFailsWith<IllegalArgumentException> { Base64Codec.decode("A") }
+        assertFailsWith<IllegalArgumentException> { Base64Codec.decode("AA=A") }
+        assertFailsWith<IllegalArgumentException> { Base64Codec.decode("AAA===") }
+        assertTrue(byteArrayOf('f'.code.toByte()).contentEquals(Base64Codec.decode("Zg")))
+        assertTrue(byteArrayOf('f'.code.toByte(), 'o'.code.toByte()).contentEquals(Base64Codec.decode("Zm8")))
+
+        // 1-bit grayscale PNG with tRNS via a=q
+        val gray1Scanlines = byteArrayOf(0, 0b1000_0000.toByte()) // 2 pixels: 1 (white/trns), 0 (black)
+        val gray1Png = makePng(
+            width = 2,
+            height = 1,
+            colorType = 0,
+            scanlineBytes = gray1Scanlines,
+            bitDepth = 1,
+            trns = byteArrayOf(0, 1),
+        )
+        val decodedGray1 = PngDecoder.decode(gray1Png)
+        assertEquals(0, decodedGray1.rgbaBytes[3].toInt() and 0xFF) // sample 1 transparent
+        assertEquals(0, decodedGray1.rgbaBytes[4].toInt() and 0xFF) // sample 0 black
+        assertEquals(255, decodedGray1.rgbaBytes[7].toInt() and 0xFF) // sample 0 opaque
+        emulator.processOutputSync("\u001B_Ga=q,i=303,f=100;${base64Encode(gray1Png).trimEnd('=')}\u001B\\")
+        assertEquals("\u001B_Gi=303;OK\u001B\\", responses.removeLast())
+
+        // 16-bit RGBA PNG via a=q
+        val rgba16Scanlines = byteArrayOf(
+            0,
+            0xAA.toByte(),
+            0x11, // R
+            0xBB.toByte(),
+            0x22, // G
+            0xCC.toByte(),
+            0x33, // B
+            0xDD.toByte(),
+            0x44, // A
+        )
+        val rgba16Png = makePng(
+            width = 1,
+            height = 1,
+            colorType = 6,
+            scanlineBytes = rgba16Scanlines,
+            bitDepth = 16,
+        )
+        val decodedRgba16 = PngDecoder.decode(rgba16Png)
+        assertEquals(0xAA.toByte(), decodedRgba16.rgbaBytes[0])
+        assertEquals(0xBB.toByte(), decodedRgba16.rgbaBytes[1])
+        assertEquals(0xCC.toByte(), decodedRgba16.rgbaBytes[2])
+        assertEquals(0xDD.toByte(), decodedRgba16.rgbaBytes[3])
+        emulator.processOutputSync("\u001B_Ga=q,i=304,f=100;${base64Encode(rgba16Png)}\u001B\\")
+        assertEquals("\u001B_Gi=304;OK\u001B\\", responses.removeLast())
+    }
+
+    @Test
+    fun `testImageNumberAllocatesIdAndEchoesIt`() {
+        val responses = mutableListOf<String>()
+        val emulator = TerminalEmulator(
+            config = TerminalConfig(initialRows = 10, initialCols = 20),
+            onTerminalResponse = { responses.add(it) },
+        )
+        val rgba = byteArrayOf(1, 2, 3, -1)
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=1,v=1,I=777,q=0;${base64Encode(rgba)}\u001B\\")
+        val okResp = responses.removeLast()
+        val stored = emulator.snapshotScreenState().images.values.first { it.imageNumber == 777 }
+        assertEquals("\u001B_Gi=${stored.id.toUInt()},I=777;OK\u001B\\", okResp)
+    }
+
+    @Test
+    fun `testFrameInPlaceDirtyRectEditPreservesUntouchedPixels`() {
+        val responses = mutableListOf<String>()
+        val emulator = TerminalEmulator(
+            config = TerminalConfig(initialRows = 10, initialCols = 20),
+            onTerminalResponse = { responses.add(it) },
+        )
+        // 2x1 root: pixel 0 = green, pixel 1 = blue
+        val root = byteArrayOf(0, -1, 0, -1, 0, 0, -1, -1)
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=2,v=1,i=400,q=0;${base64Encode(root)}\u001B\\")
+        assertEquals("\u001B_Gi=400;OK\u001B\\", responses.removeLast())
+
+        // Edit frame 1 (r=1) with no base frame (c omitted): patch 1x1 red at x=1, y=0
+        val patch = byteArrayOf(-1, 0, 0, -1)
+        emulator.processOutputSync(
+            "\u001B_Ga=f,f=32,s=1,v=1,i=400,r=1,x=1,y=0,X=1,q=0;${base64Encode(patch)}\u001B\\"
+        )
+        assertEquals("\u001B_Gi=400,r=1;OK\u001B\\", responses.removeLast())
+
+        val img = emulator.snapshotScreenState().images[400]!!
+        // Pixel 0 preserved (green)
+        assertEquals(0, img.rgbaBytes[0].toInt() and 0xFF)
+        assertEquals(255, img.rgbaBytes[1].toInt() and 0xFF)
+        assertEquals(0, img.rgbaBytes[2].toInt() and 0xFF)
+        // Pixel 1 patched (red)
+        assertEquals(255, img.rgbaBytes[4].toInt() and 0xFF)
+        assertEquals(0, img.rgbaBytes[5].toInt() and 0xFF)
+        assertEquals(0, img.rgbaBytes[6].toInt() and 0xFF)
+    }
+
+    @Test
+    fun `testComposeFramesCrossFrameAndOverlappingBlit`() {
+        val responses = mutableListOf<String>()
+        val emulator = TerminalEmulator(
+            config = TerminalConfig(initialRows = 10, initialCols = 20),
+            onTerminalResponse = { responses.add(it) },
+        )
+        // 3x1 root: [Red, SemiGreen(0,200,0,128), Blue]
+        val root = byteArrayOf(
+            -1,
+            0,
+            0,
+            -1,
+            0,
+            200.toByte(),
+            0,
+            128.toByte(),
+            0,
+            0,
+            -1,
+            -1,
+        )
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=3,v=1,i=410,q=0;${base64Encode(root)}\u001B\\")
+        responses.clear()
+
+        // Create frame 2 filled with opaque black (0x000000FF)
+        emulator.processOutputSync("\u001B_Ga=f,i=410,Y=255,q=0\u001B\\")
+        assertEquals("\u001B_Gi=410,r=2;OK\u001B\\", responses.removeLast())
+
+        // Cross-frame compose: copy (1,0) 1x1 semi-green from frame 1 onto frame 2 (0,0) with alpha blend (C=0)
+        emulator.processOutputSync("\u001B_Ga=c,i=410,r=1,c=2,X=1,Y=0,x=0,y=0,w=1,h=1,C=0,q=0\u001B\\")
+        assertEquals("\u001B_Gi=410;OK\u001B\\", responses.removeLast())
+        val frame2 = emulator.snapshotScreenState().images[410]!!.getFrameRgbaBytes(1)
+        assertTrue((frame2[1].toInt() and 0xFF) in 95..105) // blended green over black
+        assertEquals(255, frame2[3].toInt() and 0xFF)
+
+        // Overlapping in-place scroll blit on frame 1 (r=1,c=1): shift [Red, SemiGreen] right to x=1..2 with C=1
+        emulator.processOutputSync("\u001B_Ga=c,i=410,r=1,c=1,X=0,Y=0,x=1,y=0,w=2,h=1,C=1,q=0\u001B\\")
+        assertEquals("\u001B_Gi=410;OK\u001B\\", responses.removeLast())
+        val frame1 = emulator.snapshotScreenState().images[410]!!.getFrameRgbaBytes(0)
+        // Pixel 1 should be Red (from old pixel 0)
+        assertEquals(255, frame1[4].toInt() and 0xFF)
+        assertEquals(0, frame1[5].toInt() and 0xFF)
+        assertEquals(255, frame1[7].toInt() and 0xFF)
+        // Pixel 2 should be SemiGreen (from old pixel 1, not clobbered by Red!)
+        assertEquals(0, frame1[8].toInt() and 0xFF)
+        assertEquals(200, frame1[9].toInt() and 0xFF)
+        assertEquals(128, frame1[11].toInt() and 0xFF)
+    }
+
+    @Test
+    fun `testDeleteModesRAndQAndZIndexSortingAndExplicitColsRows`() {
+        val emulator = TerminalEmulator(config = TerminalConfig(initialRows = 10, initialCols = 20))
+        emulator.setCellDimensionsPx(10, 20)
+        val px = byteArrayOf(1, 2, 3, -1)
+        val b64 = base64Encode(px)
+
+        // Store unplaced image 500
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=1,v=1,i=500;$b64\u001B\\")
+        // Store and place 501 (z=10), 502 (z=-5), 503 (z=0) at (1,1) 2x2
+        emulator.processOutputSync("\u001B_Ga=T,f=32,s=1,v=1,i=501,c=2,r=2,z=10,C=1;$b64\u001B\\")
+        emulator.processOutputSync("\u001B_Ga=T,f=32,s=1,v=1,i=502,c=2,r=2,z=-5,C=1;$b64\u001B\\")
+        emulator.processOutputSync("\u001B_Ga=T,f=32,s=1,v=1,i=503,z=0,C=1;$b64\u001B\\")
+
+        val sorted = emulator.snapshotScreenState().imagePlacements
+        assertEquals(listOf(-5, 0, 10), sorted.map { it.zIndex })
+        assertEquals(2, sorted.first { it.imageId == 501 }.explicitCols)
+        assertEquals(2, sorted.first { it.imageId == 501 }.explicitRows)
+        assertEquals(0, sorted.first { it.imageId == 503 }.explicitCols)
+        assertEquals(0, sorted.first { it.imageId == 503 }.explicitRows)
+
+        // d=q deletes placement at (1,1) with matching z=10 only
+        emulator.processOutputSync("\u001B_Ga=d,d=q,x=1,y=1,z=10\u001B\\")
+        assertTrue(emulator.snapshotScreenState().imagePlacements.none { it.imageId == 501 })
+        assertNotNull(emulator.snapshotScreenState().images[501]) // lowercase keeps image
+
+        // d=Q deletes placement at (1,1) with z=-5 and removes unreferenced image 502
+        emulator.processOutputSync("\u001B_Ga=d,d=Q,x=1,y=1,z=-5\u001B\\")
+        assertNull(emulator.snapshotScreenState().images[502])
+
+        // d=R removes unplaced image 500 and placed 503 in range 500..505
+        emulator.processOutputSync("\u001B_Ga=d,d=R,x=500,y=505\u001B\\")
+        assertNull(emulator.snapshotScreenState().images[500])
+        assertNull(emulator.snapshotScreenState().images[503])
+        assertTrue(emulator.snapshotScreenState().imagePlacements.isEmpty())
+    }
+
+    @Test
+    fun `testChunkOverflowDrainAndRecovery`() {
+        val responses = mutableListOf<String>()
+        val emulator = TerminalEmulator(
+            config = TerminalConfig(initialRows = 10, initialCols = 20, maxImageMemoryBytes = 1024),
+            onTerminalResponse = { responses.add(it) },
+        )
+        // maxChunkBase64 is 16 MiB; send two 9 MiB chunks (m=1) then final (m=0)
+        val chunk = "A".repeat(9 * 1024 * 1024)
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=1,v=1,i=600,m=1,q=0;$chunk\u001B\\")
+        assertTrue(responses.isEmpty())
+        emulator.processOutputSync("\u001B_Gm=1;$chunk\u001B\\")
+        assertTrue(responses.isEmpty())
+        emulator.processOutputSync("\u001B_Gm=0;AAAA\u001B\\")
+        assertEquals(1, responses.size)
+        assertTrue(responses[0].startsWith("\u001B_Gi=600;ENOMEM:"))
+
+        // Recovery: subsequent valid transfer succeeds cleanly
+        val px = byteArrayOf(5, 6, 7, -1)
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=1,v=1,i=601,q=0;${base64Encode(px)}\u001B\\")
+        assertEquals("\u001B_Gi=601;OK\u001B\\", responses.last())
+        assertNotNull(emulator.snapshotScreenState().images[601])
+    }
+
+    @Test
+    fun `testAnonymousTransmitAndDisplayStaysSilent`() {
+        val responses = mutableListOf<String>()
+        val emulator = TerminalEmulator(
+            config = TerminalConfig(initialRows = 10, initialCols = 20),
+            onTerminalResponse = { responses.add(it) },
+        )
+        emulator.processOutputSync("\u001B_Ga=T,f=32,s=1,v=1;AAAAAA==\u001B\\")
+        assertTrue(responses.isEmpty(), "Anonymous a=T without i= or I= must not emit OK: $responses")
+        assertEquals(1, emulator.snapshotScreenState().imagePlacements.size)
+    }
+
+    @Test
+    fun `testDeleteRangeIgnoresOmittedLowerBound`() {
+        val emulator = TerminalEmulator(config = TerminalConfig(initialRows = 10, initialCols = 20))
+        val px = byteArrayOf(1, 2, 3, -1)
+        emulator.processOutputSync("\u001B_Ga=T,f=32,s=1,v=1,i=5;${base64Encode(px)}\u001B\\")
+        // Omitted x defaults to 0; d=R,y=10 must NOT delete image 5
+        emulator.processOutputSync("\u001B_Ga=d,d=R,y=10\u001B\\")
+        assertNotNull(emulator.snapshotScreenState().images[5])
+        assertEquals(1, emulator.snapshotScreenState().imagePlacements.size)
     }
 }

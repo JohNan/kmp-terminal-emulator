@@ -514,6 +514,20 @@ fun TerminalCanvas(
                         onMouseEventState = onMouseEventState,
                         onPointerMouseEventState = onPointerMouseEventState,
                     )
+                    .terminalAllMotionHoverInput(
+                        mouseTrackingMode = terminalState.mouseTrackingMode,
+                        effectiveGestureConfig = effectiveGestureConfig,
+                        terminalState = terminalStateHolder,
+                        selectionState = selectionStateHolder,
+                        cellWidthState = cellWidthState,
+                        cellHeightState = cellHeightState,
+                        verticalOffsetState = verticalOffsetState,
+                        terminalColsState = terminalColsState,
+                        totalRowsState = totalRowsState,
+                        scrollbackLineCountState = scrollbackLineCountState,
+                        onMouseEventState = onMouseEventState,
+                        onPointerMouseEventState = onPointerMouseEventState,
+                    )
                     .terminalUrlHoverDetection(
                         allRowsState = allRowsState,
                         gestureConfigState = gestureConfigState,

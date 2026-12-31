@@ -217,6 +217,42 @@ fun terminalIsSgrMouseModeEnabled(handle: COpaquePointer): Int {
     return if (emulator.sgrMouseModeEnabled) 1 else 0
 }
 
+@CName("terminal_is_sgr_pixels_mouse_mode_enabled")
+fun terminalIsSgrPixelsMouseModeEnabled(handle: COpaquePointer): Int {
+    val emulator = handle.asStableRef<NativeTerminalHolder>().get().emulator
+    return if (emulator.sgrPixelsMouseModeEnabled) 1 else 0
+}
+
+@CName("terminal_is_in_band_resize_enabled")
+fun terminalIsInBandResizeEnabled(handle: COpaquePointer): Int {
+    val emulator = handle.asStableRef<NativeTerminalHolder>().get().emulator
+    return if (emulator.inBandResizeEnabled) 1 else 0
+}
+
+@CName("terminal_is_visibility_reporting_enabled")
+fun terminalIsVisibilityReportingEnabled(handle: COpaquePointer): Int {
+    val emulator = handle.asStableRef<NativeTerminalHolder>().get().emulator
+    return if (emulator.visibilityReportingEnabled) 1 else 0
+}
+
+@CName("terminal_is_visible")
+fun terminalIsVisible(handle: COpaquePointer): Int {
+    val emulator = handle.asStableRef<NativeTerminalHolder>().get().emulator
+    return if (emulator.isVisible) 1 else 0
+}
+
+@CName("terminal_report_visibility_changed")
+fun terminalReportVisibilityChanged(
+    handle: COpaquePointer,
+    visible: Int,
+    outUtf8: CPointer<ByteVar>?,
+    capacity: Int,
+): Int {
+    val emulator = handle.asStableRef<NativeTerminalHolder>().get().emulator
+    val seq = emulator.reportVisibilityChanged(visible != 0) ?: return -1
+    return writeUtf8ToBuffer(seq, outUtf8, capacity)
+}
+
 @CName("terminal_read_grid")
 fun terminalReadGrid(
     handle: COpaquePointer,

@@ -47,6 +47,7 @@ class AnsiParser(
 
     private var kittyChunkHeader: Map<String, String>? = null
     private val kittyChunkPayload = StringBuilder()
+    private var kittyChunkOverflowed: Boolean = false
 
     /**
      * Creates a copy of this parser bound to [terminalEmulator] and [screenBuffer], including any partially
@@ -77,6 +78,7 @@ class AnsiParser(
         clone.escapeInStringState = escapeInStringState
         clone.kittyChunkHeader = kittyChunkHeader?.toMap()
         clone.kittyChunkPayload.append(kittyChunkPayload)
+        clone.kittyChunkOverflowed = kittyChunkOverflowed
         return clone
     }
 
@@ -422,6 +424,9 @@ class AnsiParser(
                 terminalEmulator.resetAllDynamicColors()
                 terminalEmulator.updateProgress(null)
                 terminalEmulator.themeReportingEnabled = false
+                terminalEmulator.sgrPixelsMouseModeEnabled = false
+                terminalEmulator.visibilityReportingEnabled = false
+                terminalEmulator.inBandResizeEnabled = false
                 state = State.NORMAL
             }
             '=' -> {
@@ -602,9 +607,12 @@ class AnsiParser(
                 val isPrivate = paramBuffer.isNotEmpty() && paramBuffer[0] == '?'
                 log("DSR") { "isPrivate=$isPrivate, param=$param" }
                 if (isPrivate) {
-                    if (param == 996) {
-                        val mode = if (terminalEmulator.isDarkTheme) 1 else 2
-                        terminalEmulator.sendResponse("\u001B[?997;${mode}n")
+                    when (param) {
+                        996 -> {
+                            val mode = if (terminalEmulator.isDarkTheme) 1 else 2
+                            terminalEmulator.sendResponse("\u001B[?997;${mode}n")
+                        }
+                        998 -> terminalEmulator.sendVisibilityReport()
                     }
                 } else {
                     when (param) {
@@ -799,6 +807,9 @@ class AnsiParser(
                     screenBuffer.setGraphemeClusteringEnabled(terminalEmulator.config.graphemeClusteringDefault)
                     terminalEmulator.updateProgress(null)
                     terminalEmulator.themeReportingEnabled = false
+                    terminalEmulator.sgrPixelsMouseModeEnabled = false
+                    terminalEmulator.visibilityReportingEnabled = false
+                    terminalEmulator.inBandResizeEnabled = false
                 } else if (paramBuffer.startsWith("?") && paramBuffer.endsWith("$")) {
                     val mode = parseParam(0, 0)
                     log("DECRQM") { "mode=$mode" }
@@ -815,10 +826,13 @@ class AnsiParser(
                         1003 -> if (terminalEmulator.mouseTrackingMode == MouseTrackingMode.AllMotion) 1 else 2
                         1004 -> if (terminalEmulator.focusReportingEnabled) 1 else 2
                         1006 -> if (terminalEmulator.sgrMouseModeEnabled) 1 else 2
+                        1016 -> if (terminalEmulator.sgrPixelsMouseModeEnabled) 1 else 2
                         2004 -> if (terminalEmulator.bracketedPasteModeEnabled) 1 else 2
                         2026 -> if (terminalEmulator.synchronizedOutputEnabled) 1 else 2
                         2027 -> if (screenBuffer.graphemeClusteringEnabled) 1 else 2
                         2031 -> if (terminalEmulator.themeReportingEnabled) 1 else 2
+                        2033 -> if (terminalEmulator.visibilityReportingEnabled) 1 else 2
+                        2048 -> if (terminalEmulator.inBandResizeEnabled) 1 else 2
                         else -> 0
                     }
                     terminalEmulator.sendResponse("\u001B[?$mode;${status}\$y")
@@ -1259,6 +1273,25 @@ class AnsiParser(
         return sb.toString()
     }
 
+    private fun parseKittyU32(raw: String?): Int {
+        val v = raw?.toLongOrNull() ?: return 0
+        return if (v in 1L..0xFFFF_FFFFL) v.toInt() else 0
+    }
+
+    private fun formatKittyKeys(
+        resolvedId: Int,
+        imageNumber: Int,
+        placementId: Int,
+        frameNumber: Int = 0,
+    ): String {
+        val keys = ArrayList<String>(4)
+        if (resolvedId != 0) keys.add("i=${resolvedId.toUInt()}")
+        if (imageNumber != 0) keys.add("I=${imageNumber.toUInt()}")
+        if (placementId != 0) keys.add("p=${placementId.toUInt()}")
+        if (frameNumber > 0) keys.add("r=$frameNumber")
+        return if (keys.isNotEmpty()) keys.joinToString(",") + ";" else ";"
+    }
+
     private fun processKittyApc(content: String) {
         val semiIdx = content.indexOf(';')
         val headerStr = if (semiIdx >= 0) content.substring(0, semiIdx) else content
@@ -1278,28 +1311,77 @@ class AnsiParser(
         }
 
         val isChunked = currentHeader["m"] == "1"
+        val maxChunkBase64 = maxOf(
+            MAX_CONTROL_STRING_SIZE.toLong(),
+            (terminalEmulator.config.maxImageMemoryBytes.toLong() * 4L) / 3L + 4096L,
+        )
+
+        if (kittyChunkOverflowed) {
+            if (isChunked) {
+                return
+            }
+            val overflowHeader = kittyChunkHeader?.toMutableMap() ?: mutableMapOf()
+            overflowHeader.putAll(currentHeader)
+            kittyChunkOverflowed = false
+            kittyChunkHeader = null
+            kittyChunkPayload.clear()
+            val quiet = overflowHeader["q"]?.toIntOrNull() ?: 0
+            if (quiet < 2) {
+                val keyStr = formatKittyKeys(
+                    resolvedId = parseKittyU32(overflowHeader["i"]),
+                    imageNumber = parseKittyU32(overflowHeader["I"]),
+                    placementId = parseKittyU32(overflowHeader["p"]),
+                )
+                terminalEmulator.sendResponse(
+                    "\u001B_G${keyStr}ENOMEM:Chunked payload exceeds maxImageMemoryBytes\u001B\\",
+                )
+            }
+            return
+        }
+
+        if (!isChunked &&
+            kittyChunkHeader != null &&
+            currentHeader["m"] == null &&
+            currentHeader["a"] != null &&
+            currentHeader["a"] != kittyChunkHeader!!["a"]
+        ) {
+            kittyChunkHeader = null
+            kittyChunkPayload.clear()
+        }
+
         val fullHeader: Map<String, String>
         val fullPayload: String
 
         if (isChunked) {
-            if (kittyChunkPayload.length + payloadChunk.length > MAX_CONTROL_STRING_SIZE) {
-                kittyChunkHeader = null
-                kittyChunkPayload.clear()
-                return
-            }
             val existingHeader = kittyChunkHeader?.toMutableMap() ?: mutableMapOf()
             existingHeader.putAll(currentHeader)
             kittyChunkHeader = existingHeader
-            kittyChunkPayload.append(payloadChunk)
-            return
-        } else if (kittyChunkHeader != null) {
-            if (kittyChunkPayload.length + payloadChunk.length > MAX_CONTROL_STRING_SIZE) {
-                kittyChunkHeader = null
+            if (kittyChunkPayload.length.toLong() + payloadChunk.length.toLong() > maxChunkBase64) {
+                kittyChunkOverflowed = true
                 kittyChunkPayload.clear()
                 return
             }
+            kittyChunkPayload.append(payloadChunk)
+            return
+        } else if (kittyChunkHeader != null) {
             val existingHeader = kittyChunkHeader!!.toMutableMap()
             existingHeader.putAll(currentHeader)
+            if (kittyChunkPayload.length.toLong() + payloadChunk.length.toLong() > maxChunkBase64) {
+                kittyChunkHeader = null
+                kittyChunkPayload.clear()
+                val quiet = existingHeader["q"]?.toIntOrNull() ?: 0
+                if (quiet < 2) {
+                    val keyStr = formatKittyKeys(
+                        resolvedId = parseKittyU32(existingHeader["i"]),
+                        imageNumber = parseKittyU32(existingHeader["I"]),
+                        placementId = parseKittyU32(existingHeader["p"]),
+                    )
+                    terminalEmulator.sendResponse(
+                        "\u001B_G${keyStr}ENOMEM:Chunked payload exceeds maxImageMemoryBytes\u001B\\",
+                    )
+                }
+                return
+            }
             kittyChunkPayload.append(payloadChunk)
             fullHeader = existingHeader
             fullPayload = kittyChunkPayload.toString()
@@ -1313,28 +1395,20 @@ class AnsiParser(
         val action = fullHeader["a"]?.firstOrNull() ?: 'T'
         val medium = fullHeader["t"] ?: "d"
         val quiet = fullHeader["q"]?.toIntOrNull() ?: 0
-        val id = fullHeader["i"]?.toIntOrNull() ?: 0
-        val imageNumber = fullHeader["I"]?.toIntOrNull() ?: 0
-        val placementId = fullHeader["p"]?.toIntOrNull() ?: 0
+        val id = parseKittyU32(fullHeader["i"])
+        val imageNumber = parseKittyU32(fullHeader["I"])
+        val placementId = parseKittyU32(fullHeader["p"])
 
-        fun sendError(message: String) {
+        fun sendError(message: String, resolvedId: Int = id) {
             if (quiet < 2) {
-                val keys = mutableListOf<String>()
-                if (id > 0) keys.add("i=$id")
-                if (imageNumber > 0) keys.add("I=$imageNumber")
-                if (placementId > 0) keys.add("p=$placementId")
-                val keyStr = if (keys.isNotEmpty()) keys.joinToString(",") + ";" else ";"
+                val keyStr = formatKittyKeys(resolvedId, imageNumber, placementId, 0)
                 terminalEmulator.sendResponse("\u001B_G$keyStr$message\u001B\\")
             }
         }
 
-        fun sendOk() {
-            if (quiet == 0 && (id > 0 || imageNumber > 0)) {
-                val keys = mutableListOf<String>()
-                if (id > 0) keys.add("i=$id")
-                if (imageNumber > 0) keys.add("I=$imageNumber")
-                if (placementId > 0) keys.add("p=$placementId")
-                val keyStr = if (keys.isNotEmpty()) keys.joinToString(",") + ";" else ";"
+        fun sendOk(resolvedId: Int = id, frameNumber: Int = 0, forceRespond: Boolean = false) {
+            if (quiet == 0 && (forceRespond || id != 0 || imageNumber != 0)) {
+                val keyStr = formatKittyKeys(resolvedId, imageNumber, placementId, frameNumber)
                 terminalEmulator.sendResponse("\u001B_G${keyStr}OK\u001B\\")
             }
         }
@@ -1345,17 +1419,19 @@ class AnsiParser(
         }
 
         when (action) {
-            'q', 't', 'T' -> {
+            'q' -> {
+                if (fullPayload.isNotEmpty()) {
+                    decodeKittyImagePayload(fullHeader, fullPayload) { sendError(it) } ?: return
+                }
+                sendOk(resolvedId = id, forceRespond = true)
+                return
+            }
+            't', 'T' -> {
                 var targetImage: TerminalImage? = null
                 if (fullPayload.isNotEmpty()) {
-                    val decodedImage = decodeKittyImagePayload(fullHeader, fullPayload, ::sendError) ?: return
+                    val decodedImage = decodeKittyImagePayload(fullHeader, fullPayload) { sendError(it) } ?: return
 
-                    if (action == 'q') {
-                        sendOk()
-                        return
-                    }
-
-                    val imageId = if (id > 0) id else screenBuffer.allocateInternalImageId()
+                    val imageId = if (id != 0) id else screenBuffer.allocateInternalImageId()
                     val version = screenBuffer.nextVersion()
                     val img = TerminalImage(
                         id = imageId,
@@ -1374,22 +1450,21 @@ class AnsiParser(
                 }
 
                 if (action == 't') {
-                    sendOk()
+                    sendOk(resolvedId = targetImage?.id ?: id)
                     return
                 }
 
                 // If action == 'T'
-                if (targetImage == null) {
-                    targetImage = resolveKittyTargetImage(id, imageNumber)
-                }
-
-                if (targetImage == null) {
+                val resolvedTarget = targetImage ?: resolveKittyTargetImage(id, imageNumber)
+                if (resolvedTarget == null) {
                     sendError("ENOENT:Image not found")
                     return
                 }
 
-                if (!placeKittyImage(targetImage, fullHeader, placementId, ::sendError)) return
-                sendOk()
+                if (!placeKittyImage(resolvedTarget, fullHeader, placementId) { sendError(it, resolvedTarget.id) }) {
+                    return
+                }
+                sendOk(resolvedId = resolvedTarget.id)
             }
             'p' -> {
                 val targetImage = resolveKittyTargetImage(id, imageNumber)
@@ -1398,8 +1473,8 @@ class AnsiParser(
                     return
                 }
 
-                if (!placeKittyImage(targetImage, fullHeader, placementId, ::sendError)) return
-                sendOk()
+                if (!placeKittyImage(targetImage, fullHeader, placementId) { sendError(it, targetImage.id) }) return
+                sendOk(resolvedId = targetImage.id)
             }
             'f' -> {
                 val targetImage = resolveKittyTargetImage(id, imageNumber)
@@ -1410,7 +1485,7 @@ class AnsiParser(
                 val rootW = targetImage.widthPx
                 val rootH = targetImage.heightPx
                 if (rootW <= 0 || rootH <= 0) {
-                    sendError("EINVAL:Target image has invalid dimensions")
+                    sendError("EINVAL:Target image has invalid dimensions", targetImage.id)
                     return
                 }
                 val baseFrameNum = fullHeader["c"]?.toIntOrNull() ?: 0
@@ -1422,31 +1497,37 @@ class AnsiParser(
                 val bgFillRgba = fullHeader["Y"]?.toLongOrNull()
 
                 val decodedFrame = if (fullPayload.isNotEmpty()) {
-                    decodeKittyImagePayload(fullHeader, fullPayload, ::sendError) ?: return
+                    decodeKittyImagePayload(fullHeader, fullPayload) { sendError(it, targetImage.id) } ?: return
                 } else {
                     null
                 }
 
                 val canvasSize = rootW.toLong() * rootH.toLong() * 4L
                 if (canvasSize > terminalEmulator.config.maxImageMemoryBytes.toLong()) {
-                    sendError("ENOMEM:Animation frame exceeds maxImageMemoryBytes")
+                    sendError("ENOMEM:Animation frame exceeds maxImageMemoryBytes", targetImage.id)
                     return
                 }
-                val canvas = if (baseFrameNum in 1..targetImage.totalFrameCount) {
-                    targetImage.getFrameRgbaBytes(baseFrameNum - 1).copyOf()
-                } else {
-                    ByteArray(canvasSize.toInt()).also { buf ->
-                        if (bgFillRgba != null && bgFillRgba != 0L) {
-                            val r = ((bgFillRgba ushr 24) and 0xFF).toByte()
-                            val g = ((bgFillRgba ushr 16) and 0xFF).toByte()
-                            val b = ((bgFillRgba ushr 8) and 0xFF).toByte()
-                            val a = (bgFillRgba and 0xFF).toByte()
-                            var p = 0
-                            while (p < buf.size) {
-                                buf[p++] = r
-                                buf[p++] = g
-                                buf[p++] = b
-                                buf[p++] = a
+                val canvas = when {
+                    baseFrameNum in 1..targetImage.totalFrameCount -> {
+                        targetImage.getFrameRgbaBytes(baseFrameNum - 1).copyOf()
+                    }
+                    editFrameNum in 1..targetImage.totalFrameCount -> {
+                        targetImage.getFrameRgbaBytes(editFrameNum - 1).copyOf()
+                    }
+                    else -> {
+                        ByteArray(canvasSize.toInt()).also { buf ->
+                            if (bgFillRgba != null && bgFillRgba != 0L) {
+                                val r = ((bgFillRgba ushr 24) and 0xFF).toByte()
+                                val g = ((bgFillRgba ushr 16) and 0xFF).toByte()
+                                val b = ((bgFillRgba ushr 8) and 0xFF).toByte()
+                                val a = (bgFillRgba and 0xFF).toByte()
+                                var p = 0
+                                while (p < buf.size) {
+                                    buf[p++] = r
+                                    buf[p++] = g
+                                    buf[p++] = b
+                                    buf[p++] = a
+                                }
                             }
                         }
                     }
@@ -1466,10 +1547,12 @@ class AnsiParser(
                     )
                 }
 
+                var resultingFrameNum = 0
                 val stored = screenBuffer.updateImageAnimation(targetImage.id) { current ->
                     val nextVersion = screenBuffer.nextVersion()
                     when {
                         editFrameNum == 1 -> {
+                            resultingFrameNum = 1
                             current.copyWithAnimation(
                                 rgbaBytes = canvas,
                                 rootGapMs = gapMs ?: current.rootGapMs,
@@ -1477,6 +1560,7 @@ class AnsiParser(
                             )
                         }
                         editFrameNum in 2..current.totalFrameCount -> {
+                            resultingFrameNum = editFrameNum
                             val updatedFrames = current.frames.toMutableList()
                             val prevFrame = updatedFrames[editFrameNum - 2]
                             updatedFrames[editFrameNum - 2] = TerminalImageFrame(
@@ -1491,6 +1575,7 @@ class AnsiParser(
                         else -> {
                             val updatedFrames = current.frames.toMutableList()
                             val newFrameNum = current.totalFrameCount + 1
+                            resultingFrameNum = newFrameNum
                             updatedFrames.add(
                                 TerminalImageFrame(
                                     frameNumber = newFrameNum,
@@ -1505,10 +1590,92 @@ class AnsiParser(
                     }
                 }
                 if (!stored) {
-                    sendError("ENOMEM:Animation frame exceeds maxImageMemoryBytes")
+                    sendError("ENOMEM:Animation frame exceeds maxImageMemoryBytes", targetImage.id)
                     return
                 }
-                sendOk()
+                sendOk(resolvedId = targetImage.id, frameNumber = resultingFrameNum)
+            }
+            'c' -> {
+                val targetImage = resolveKittyTargetImage(id, imageNumber)
+                if (targetImage == null) {
+                    sendError("ENOENT:Image not found")
+                    return
+                }
+                val rootW = targetImage.widthPx
+                val rootH = targetImage.heightPx
+                if (rootW <= 0 || rootH <= 0) {
+                    sendError("EINVAL:Target image has invalid dimensions", targetImage.id)
+                    return
+                }
+                val srcFrameNum = fullHeader["r"]?.toIntOrNull() ?: 0
+                val dstFrameNum = fullHeader["c"]?.toIntOrNull() ?: 0
+                if (srcFrameNum !in 1..targetImage.totalFrameCount || dstFrameNum !in 1..targetImage.totalFrameCount) {
+                    sendError("ENOENT:Frame not found", targetImage.id)
+                    return
+                }
+                val srcX = (fullHeader["X"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+                val srcY = (fullHeader["Y"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+                val dstX = (fullHeader["x"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+                val dstY = (fullHeader["y"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+                val reqW = fullHeader["w"]?.toIntOrNull() ?: 0
+                val reqH = fullHeader["h"]?.toIntOrNull() ?: 0
+                val replace = (fullHeader["C"]?.toIntOrNull() ?: 0) == 1
+
+                val maxSrcW = (rootW - srcX).coerceAtLeast(0)
+                val maxSrcH = (rootH - srcY).coerceAtLeast(0)
+                val maxDstW = (rootW - dstX).coerceAtLeast(0)
+                val maxDstH = (rootH - dstY).coerceAtLeast(0)
+                val copyW = (if (reqW > 0) minOf(reqW, maxSrcW) else maxSrcW).coerceAtMost(maxDstW)
+                val copyH = (if (reqH > 0) minOf(reqH, maxSrcH) else maxSrcH).coerceAtMost(maxDstH)
+
+                if (copyW > 0 && copyH > 0) {
+                    val srcBytes = targetImage.getFrameRgbaBytes(srcFrameNum - 1)
+                    val rowBytes = copyW * 4
+                    val rectBuf = ByteArray(rowBytes * copyH)
+                    for (row in 0 until copyH) {
+                        val srcRowStart = ((srcY + row) * rootW + srcX) * 4
+                        srcBytes.copyInto(
+                            destination = rectBuf,
+                            destinationOffset = row * rowBytes,
+                            startIndex = srcRowStart,
+                            endIndex = srcRowStart + rowBytes,
+                        )
+                    }
+                    val dstCanvas = targetImage.getFrameRgbaBytes(dstFrameNum - 1).copyOf()
+                    compositeRgbaFrame(
+                        dst = dstCanvas,
+                        dstW = rootW,
+                        dstH = rootH,
+                        src = rectBuf,
+                        srcW = copyW,
+                        srcH = copyH,
+                        offsetX = dstX,
+                        offsetY = dstY,
+                        replace = replace,
+                    )
+                    val stored = screenBuffer.updateImageAnimation(targetImage.id) { current ->
+                        val nextVersion = screenBuffer.nextVersion()
+                        if (dstFrameNum == 1) {
+                            current.copyWithAnimation(rgbaBytes = dstCanvas, version = nextVersion)
+                        } else {
+                            val updatedFrames = current.frames.toMutableList()
+                            val prevFrame = updatedFrames[dstFrameNum - 2]
+                            updatedFrames[dstFrameNum - 2] = TerminalImageFrame(
+                                frameNumber = dstFrameNum,
+                                widthPx = rootW,
+                                heightPx = rootH,
+                                rgbaBytes = dstCanvas,
+                                gapMs = prevFrame.gapMs,
+                            )
+                            current.copyWithAnimation(frames = updatedFrames, version = nextVersion)
+                        }
+                    }
+                    if (!stored) {
+                        sendError("ENOMEM:Animation frame exceeds maxImageMemoryBytes", targetImage.id)
+                        return
+                    }
+                }
+                sendOk(resolvedId = targetImage.id)
             }
             'a' -> {
                 val targetImage = resolveKittyTargetImage(id, imageNumber)
@@ -1562,12 +1729,20 @@ class AnsiParser(
                         version = screenBuffer.nextVersion(),
                     )
                 }
-                sendOk()
+                sendOk(resolvedId = targetImage.id)
             }
             'd' -> {
                 val deleteMode = fullHeader["d"]?.firstOrNull() ?: 'a'
-                val x = fullHeader["x"]?.toIntOrNull() ?: 0
-                val y = fullHeader["y"]?.toIntOrNull() ?: 0
+                val x = if (deleteMode.lowercaseChar() == 'r') {
+                    parseKittyU32(fullHeader["x"])
+                } else {
+                    fullHeader["x"]?.toIntOrNull() ?: 0
+                }
+                val y = if (deleteMode.lowercaseChar() == 'r') {
+                    parseKittyU32(fullHeader["y"])
+                } else {
+                    fullHeader["y"]?.toIntOrNull() ?: 0
+                }
                 val z = fullHeader["z"]?.toIntOrNull() ?: 0
                 screenBuffer.deleteKittyGraphics(
                     mode = deleteMode,
@@ -1590,8 +1765,8 @@ class AnsiParser(
     )
 
     private fun resolveKittyTargetImage(id: Int, imageNumber: Int): TerminalImage? = when {
-        id > 0 -> screenBuffer.getImage(id)
-        imageNumber > 0 -> screenBuffer.findLatestImageByNumber(imageNumber)
+        id != 0 -> screenBuffer.getImage(id)
+        imageNumber != 0 -> screenBuffer.findLatestImageByNumber(imageNumber)
         else -> null
     }
 
@@ -1767,26 +1942,42 @@ class AnsiParser(
         val srcY = header["y"]?.toIntOrNull() ?: 0
         val srcW = header["w"]?.toIntOrNull() ?: 0
         val srcH = header["h"]?.toIntOrNull() ?: 0
-        val cellOffsetX = header["X"]?.toIntOrNull() ?: 0
-        val cellOffsetY = header["Y"]?.toIntOrNull() ?: 0
+        val cellOffsetX = (header["X"]?.toIntOrNull() ?: 0).coerceIn(0, (cellW - 1).coerceAtLeast(0))
+        val cellOffsetY = (header["Y"]?.toIntOrNull() ?: 0).coerceIn(0, (cellH - 1).coerceAtLeast(0))
+        val explicitCols = (header["c"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+        val explicitRows = (header["r"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
         val zIndex = header["z"]?.toIntOrNull() ?: 0
         val isVirtual = header["U"]?.toIntOrNull() == 1
         val cursorPolicy = header["C"]?.toIntOrNull() ?: 0
 
-        val parentImageId = header["P"]?.toIntOrNull() ?: 0
-        val parentPlacementId = header["Q"]?.toIntOrNull() ?: 0
+        val parentImageId = parseKittyU32(header["P"])
+        val parentPlacementId = parseKittyU32(header["Q"])
         val relH = header["H"]?.toIntOrNull() ?: 0
         val relV = header["V"]?.toIntOrNull() ?: 0
 
         val effWidthPx = if (srcW > 0) srcW else image.widthPx
         val effHeightPx = if (srcH > 0) srcH else image.heightPx
 
-        val cols = (header["c"]?.toIntOrNull() ?: ((effWidthPx + cellW - 1) / cellW)).coerceAtLeast(1)
-        val rows = (header["r"]?.toIntOrNull() ?: ((effHeightPx + cellH - 1) / cellH)).coerceAtLeast(1)
+        val cols = when {
+            explicitCols > 0 -> explicitCols
+            explicitRows > 0 && effHeightPx > 0 -> {
+                val scaledW = ((explicitRows * cellH * effWidthPx.toLong()) / effHeightPx).toInt().coerceAtLeast(1)
+                ((scaledW + cellOffsetX + cellW - 1) / cellW).coerceAtLeast(1)
+            }
+            else -> ((effWidthPx + cellOffsetX + cellW - 1) / cellW).coerceAtLeast(1)
+        }
+        val rows = when {
+            explicitRows > 0 -> explicitRows
+            explicitCols > 0 && effWidthPx > 0 -> {
+                val scaledH = ((explicitCols * cellW * effHeightPx.toLong()) / effWidthPx).toInt().coerceAtLeast(1)
+                ((scaledH + cellOffsetY + cellH - 1) / cellH).coerceAtLeast(1)
+            }
+            else -> ((effHeightPx + cellOffsetY + cellH - 1) / cellH).coerceAtLeast(1)
+        }
 
         val anchorLine: Int
         val col: Int
-        val isRelative = parentImageId > 0
+        val isRelative = parentImageId != 0
         if (isRelative) {
             if (isVirtual) {
                 sendError("EINVAL:Relative placement cannot be virtual")
@@ -1828,6 +2019,8 @@ class AnsiParser(
             parentPlacementId = parentPlacementId,
             relativeColOffset = if (isRelative) relH else 0,
             relativeRowOffset = if (isRelative) relV else 0,
+            explicitCols = explicitCols,
+            explicitRows = explicitRows,
         )
         screenBuffer.addPlacement(placement)
 
@@ -2159,6 +2352,14 @@ class AnsiParser(
                         if (terminalEmulator.config.mouseTrackingEnabled) {
                             log("MouseTracking", "SGR Format (1006)")
                             terminalEmulator.sgrMouseModeEnabled = true
+                            terminalEmulator.sgrPixelsMouseModeEnabled = false
+                        }
+                    }
+                    1016 -> {
+                        if (terminalEmulator.config.mouseTrackingEnabled) {
+                            log("MouseTracking", "SGR Pixels Format (1016)")
+                            terminalEmulator.sgrPixelsMouseModeEnabled = true
+                            terminalEmulator.sgrMouseModeEnabled = false
                         }
                     }
                     2004 -> {
@@ -2176,6 +2377,16 @@ class AnsiParser(
                     2031 -> {
                         log("ThemeReporting", "Enabled (2031)")
                         terminalEmulator.themeReportingEnabled = true
+                    }
+                    2033 -> {
+                        log("VisibilityReporting", "Enabled (2033)")
+                        terminalEmulator.visibilityReportingEnabled = true
+                        terminalEmulator.sendVisibilityReport()
+                    }
+                    2048 -> {
+                        log("InBandResize", "Enabled (2048)")
+                        terminalEmulator.inBandResizeEnabled = true
+                        terminalEmulator.sendInBandResizeReport()
                     }
                     else -> log("UNKNOWN_DEC_SET") { "mode=$mode" }
                 }
@@ -2241,6 +2452,10 @@ class AnsiParser(
                         log("MouseTracking", "SGR Format Disabled (1006)")
                         terminalEmulator.sgrMouseModeEnabled = false
                     }
+                    1016 -> {
+                        log("MouseTracking", "SGR Pixels Format Disabled (1016)")
+                        terminalEmulator.sgrPixelsMouseModeEnabled = false
+                    }
                     2004 -> {
                         log("BracketedPaste", "Disabled")
                         terminalEmulator.bracketedPasteModeEnabled = false
@@ -2256,6 +2471,14 @@ class AnsiParser(
                     2031 -> {
                         log("ThemeReporting", "Disabled (2031)")
                         terminalEmulator.themeReportingEnabled = false
+                    }
+                    2033 -> {
+                        log("VisibilityReporting", "Disabled (2033)")
+                        terminalEmulator.visibilityReportingEnabled = false
+                    }
+                    2048 -> {
+                        log("InBandResize", "Disabled (2048)")
+                        terminalEmulator.inBandResizeEnabled = false
                     }
                     else -> log("UNKNOWN_DEC_RESET") { "mode=$mode" }
                 }
