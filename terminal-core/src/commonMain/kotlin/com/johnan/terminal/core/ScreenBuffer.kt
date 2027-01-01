@@ -2161,18 +2161,38 @@ class ScreenBuffer(
             }
         }
 
+        private fun mightContainUrl(row: Array<TerminalCell>): Boolean {
+            val limit = row.size - 3
+            var i = 4
+            while (i < limit) {
+                if (row[i].char == ':' &&
+                    row[i + 1].char == '/' &&
+                    row[i + 2].char == '/' &&
+                    (row[i - 1].char == 'p' || row[i - 1].char == 's')
+                ) {
+                    return true
+                }
+                i++
+            }
+            return false
+        }
+
         /**
          * Finds URL match boundaries within a row of terminal cells.
          */
         fun getUrlRanges(row: Array<TerminalCell>): List<UrlRange> = UrlCache.getOrPut(row) {
-            val ranges = mutableListOf<UrlRange>()
+            val size = row.size
+            var ranges: MutableList<UrlRange>? = null
             var col = 0
-            while (col < row.size) {
+            while (col < size) {
                 val link = row[col].hyperlinkUrl
                 if (!link.isNullOrEmpty()) {
                     val startCol = col
-                    while (col < row.size && row[col].hyperlinkUrl == link) {
+                    while (col < size && row[col].hyperlinkUrl == link) {
                         col++
+                    }
+                    if (ranges == null) {
+                        ranges = mutableListOf()
                     }
                     ranges.add(UrlRange(startCol, col, url = link))
                 } else {
@@ -2180,28 +2200,31 @@ class ScreenBuffer(
                 }
             }
 
-            val explicitCount = ranges.size
-            val text = TerminalRowCharSequence(row)
-            val matches = urlPattern.findAll(text)
-            var addedRegex = false
+            if (mightContainUrl(row)) {
+                val explicitCount = ranges?.size ?: 0
+                val text = TerminalRowCharSequence(row)
+                var addedRegex = false
 
-            for (match in matches) {
-                val start = match.range.first
-                val end = match.range.last + 1
-                if (ranges.none { maxOf(it.startCol, start) < minOf(it.endCol, end) }) {
-                    ranges.add(UrlRange(start, end, url = null))
-                    addedRegex = true
+                for (match in urlPattern.findAll(text)) {
+                    val start = match.range.first
+                    val end = match.range.last + 1
+                    val overlaps = ranges != null &&
+                        ranges.any { maxOf(it.startCol, start) < minOf(it.endCol, end) }
+                    if (!overlaps) {
+                        if (ranges == null) {
+                            ranges = mutableListOf()
+                        }
+                        ranges.add(UrlRange(start, end, url = null))
+                        addedRegex = true
+                    }
                 }
-            }
 
-            if (ranges.isEmpty()) {
-                emptyList()
-            } else {
-                if (explicitCount > 0 && addedRegex) {
+                if (ranges != null && explicitCount > 0 && addedRegex) {
                     ranges.sortBy { it.startCol }
                 }
-                ranges.toList()
             }
+
+            ranges ?: emptyList()
         }
 
         /**
@@ -2578,21 +2601,17 @@ class ScreenBuffer(
         }
 
         val maxActiveRow = lastNonEmptyRow
+        val segEnds = IntArray(maxActiveRow + 1)
+        val reflowedRows = ArrayList<TerminalRow>(maxActiveRow + 1)
+        var newCursorRow = 0
+        var newCursorCol = 0
 
-        class LogicalLine(
-            val cells: List<TerminalCell>,
-            val hasCursor: Boolean,
-            val cursorOffset: Int,
-        )
-
-        val logicalLines = mutableListOf<LogicalLine>()
         var r = 0
         while (r <= maxActiveRow) {
             val startR = r
-            val lineCells = mutableListOf<TerminalCell>()
             var lineHasCursor = false
             var lineCursorOffset = -1
-            var omittedPads = 0
+            var lineTotalLen = 0
 
             while (r <= maxActiveRow) {
                 val rowObj = primaryBuffer[r]
@@ -2606,17 +2625,13 @@ class ScreenBuffer(
                 if (r == cursorRow) {
                     lineHasCursor = true
                     val clampedCol = if (isWrappedWidePad) cursorCol.coerceAtMost(cols - 2) else cursorCol
-                    lineCursorOffset = (r - startR) * cols + clampedCol - omittedPads
+                    lineCursorOffset = lineTotalLen + clampedCol
                 }
 
                 if (rowObj.isWrapped && r < maxActiveRow) {
                     val endCol = if (isWrappedWidePad) cols - 1 else cols
-                    for (c in 0 until endCol) {
-                        lineCells.add(rowObj[c])
-                    }
-                    if (isWrappedWidePad) {
-                        omittedPads++
-                    }
+                    segEnds[r] = endCol
+                    lineTotalLen += endCol
                     r++
                 } else {
                     var lastUsed = -1
@@ -2627,122 +2642,186 @@ class ScreenBuffer(
                         }
                     }
                     val count = lastUsed + 1
-                    for (c in 0 until count) {
-                        lineCells.add(rowObj[c])
-                    }
+                    segEnds[r] = count
+                    lineTotalLen += count
                     r++
                     break
                 }
             }
+            val endR = r - 1
 
-            logicalLines.add(
-                LogicalLine(
-                    cells = lineCells,
-                    hasCursor = lineHasCursor,
-                    cursorOffset = lineCursorOffset,
-                ),
-            )
-        }
-
-        val reflowedRows = mutableListOf<TerminalRow>()
-        var newCursorRow = 0
-        var newCursorCol = 0
-
-        for (line in logicalLines) {
-            val lineStartRowIndex = reflowedRows.size
-            if (line.cells.isEmpty()) {
+            if (lineTotalLen == 0) {
                 val emptyRow = TerminalRow(newCols)
                 reflowedRows.add(emptyRow)
-                if (line.hasCursor) {
-                    newCursorRow = lineStartRowIndex
-                    newCursorCol = minOf(line.cursorOffset.coerceAtLeast(0), newCols - 1)
+                if (lineHasCursor) {
+                    newCursorRow = reflowedRows.size - 1
+                    newCursorCol = minOf(lineCursorOffset.coerceAtLeast(0), newCols - 1)
                 }
-            } else {
-                var currentRow = TerminalRow(newCols)
-                var destCol = 0
-                var mappedCursorRow = -1
-                var mappedCursorCol = 0
+                continue
+            }
 
-                var c = 0
-                while (c < line.cells.size) {
-                    val cell = line.cells[c]
-                    val hasSpacer = cell.width == 2 && c + 1 < line.cells.size && line.cells[c + 1].isWideSpacer
-                    val unitWidth = if (cell.width == 2 && newCols >= 2) 2 else 1
-                    val step = if (hasSpacer) 2 else 1
+            var currentRow = TerminalRow(newCols)
+            var destCol = 0
+            var mappedCursorRow = -1
+            var mappedCursorCol = 0
+            var logicalIdx = 0
 
+            var segRow = startR
+            var segCol = 0
+            while (segRow <= endR) {
+                val segEnd = segEnds[segRow]
+                if (segCol >= segEnd) {
+                    segRow++
+                    segCol = 0
+                    continue
+                }
+
+                val srcRow = primaryBuffer[segRow]
+                val srcAttrs = srcRow.attrs
+                val srcIsEmpty = srcRow.isEmpty()
+
+                if (!srcIsEmpty && srcRow.widthAt(segCol) == 2) {
+                    var hasSpacer = false
+                    var spacerRowIdx = -1
+                    var spacerCol = -1
+                    if (segCol + 1 < segEnd) {
+                        if (srcRow.isWideSpacerAt(segCol + 1)) {
+                            hasSpacer = true
+                            spacerRowIdx = segRow
+                            spacerCol = segCol + 1
+                        }
+                    } else {
+                        var nextSegRow = segRow + 1
+                        while (nextSegRow <= endR && segEnds[nextSegRow] == 0) {
+                            nextSegRow++
+                        }
+                        if (nextSegRow <= endR && primaryBuffer[nextSegRow].isWideSpacerAt(0)) {
+                            hasSpacer = true
+                            spacerRowIdx = nextSegRow
+                            spacerCol = 0
+                        }
+                    }
+
+                    val unitWidth = if (newCols >= 2) 2 else 1
                     if (unitWidth == 2 && destCol == newCols - 1) {
                         currentRow.isWrapped = true
                         currentRow.wrappedForWideChar = true
+                        currentRow.recalculateNonDefaultCells()
                         currentRow.incrementVersion()
                         reflowedRows.add(currentRow)
                         currentRow = TerminalRow(newCols)
                         destCol = 0
                     } else if (destCol >= newCols) {
                         currentRow.isWrapped = true
+                        currentRow.recalculateNonDefaultCells()
                         currentRow.incrementVersion()
                         reflowedRows.add(currentRow)
                         currentRow = TerminalRow(newCols)
                         destCol = 0
                     }
 
-                    if (line.hasCursor && (line.cursorOffset == c || (hasSpacer && line.cursorOffset == c + 1))) {
+                    if (lineHasCursor &&
+                        (lineCursorOffset == logicalIdx || (hasSpacer && lineCursorOffset == logicalIdx + 1))
+                    ) {
                         mappedCursorRow = reflowedRows.size
                         mappedCursorCol = destCol
                     }
 
                     if (unitWidth == 2) {
-                        currentRow.setCell(destCol, cell)
-                        val spacerCell = if (hasSpacer) {
-                            line.cells[c + 1]
+                        currentRow.copyCellUnchecked(srcRow, segCol, destCol)
+                        if (hasSpacer) {
+                            currentRow.copyCellUnchecked(primaryBuffer[spacerRowIdx], spacerCol, destCol + 1)
                         } else {
-                            TerminalCell.createCodepoint(
+                            val spacerAttrs =
+                                (srcAttrs[segCol] and TerminalRow.ATTR_WIDE_CHAR.inv()) or TerminalRow.ATTR_WIDE_SPACER
+                            currentRow.setPrimitiveCell(
+                                index = destCol + 1,
                                 codepoint = ' '.code,
-                                foregroundColor = cell.foregroundColor,
-                                backgroundColor = cell.backgroundColor,
-                                bold = cell.bold,
-                                italic = cell.italic,
-                                underline = cell.underline,
-                                reverse = cell.reverse,
-                                dim = cell.dim,
-                                blink = cell.blink,
-                                strikethrough = cell.strikethrough,
-                                overline = cell.overline,
-                                conceal = cell.conceal,
-                                width = 0,
-                                isWideSpacer = true,
-                                underlineColor = cell.underlineColor,
-                                underlineStyle = cell.underlineStyle,
-                                hyperlinkUrl = cell.hyperlinkUrl,
+                                fgRawColor = srcRow.fgRaw[segCol],
+                                bgRawColor = srcRow.bgRaw[segCol],
+                                packedAttrs = spacerAttrs,
+                                underlineColorRaw =
+                                    srcRow.underlineColors?.get(segCol) ?: TerminalColor.RAW_COLOR_DEFAULT,
+                                hyperlinkUrl = srcRow.hyperlinks?.get(segCol),
                             )
                         }
-                        currentRow.setCell(destCol + 1, spacerCell)
                         destCol += 2
                     } else {
-                        if (cell.width == 2 && newCols == 1) {
-                            currentRow.setCell(destCol, cell.copy(width = 1))
-                        } else {
-                            currentRow.setCell(destCol, cell)
-                        }
+                        currentRow.copyCellUnchecked(srcRow, segCol, destCol)
+                        currentRow.attrs[destCol] = currentRow.attrs[destCol] and TerminalRow.ATTR_WIDE_CHAR.inv()
                         destCol += 1
                     }
 
-                    c += step
+                    if (hasSpacer) {
+                        logicalIdx += 2
+                        if (spacerRowIdx == segRow) {
+                            segCol += 2
+                        } else {
+                            segRow = spacerRowIdx
+                            segCol = 1
+                        }
+                    } else {
+                        logicalIdx += 1
+                        segCol += 1
+                    }
+                    continue
                 }
 
-                currentRow.isWrapped = false
-                currentRow.incrementVersion()
-                reflowedRows.add(currentRow)
+                if (destCol >= newCols) {
+                    currentRow.isWrapped = true
+                    currentRow.recalculateNonDefaultCells()
+                    currentRow.incrementVersion()
+                    reflowedRows.add(currentRow)
+                    currentRow = TerminalRow(newCols)
+                    destCol = 0
+                }
 
-                if (line.hasCursor) {
-                    if (mappedCursorRow >= 0) {
-                        newCursorRow = mappedCursorRow
-                        newCursorCol = mappedCursorCol
-                    } else {
-                        val extra = (line.cursorOffset - line.cells.size).coerceAtLeast(0)
-                        val endPos = destCol + extra
-                        newCursorRow = reflowedRows.size - 1
-                        newCursorCol = endPos.coerceAtMost(newCols - 1).coerceAtLeast(0)
+                val maxRun = minOf(segEnd - segCol, newCols - destCol)
+                val runLen: Int
+                if (srcIsEmpty) {
+                    runLen = maxRun
+                } else {
+                    var scan = 0
+                    while (scan < maxRun && (srcAttrs[segCol + scan] and TerminalRow.ATTR_WIDE_CHAR) == 0) {
+                        scan++
                     }
+                    runLen = if (scan > 0) scan else 1
+                }
+
+                if (lineHasCursor &&
+                    lineCursorOffset >= logicalIdx &&
+                    lineCursorOffset < logicalIdx + runLen
+                ) {
+                    mappedCursorRow = reflowedRows.size
+                    mappedCursorCol = destCol + (lineCursorOffset - logicalIdx)
+                }
+
+                if (!srcIsEmpty) {
+                    if (runLen == 1) {
+                        currentRow.copyCellUnchecked(srcRow, segCol, destCol)
+                    } else {
+                        currentRow.copyRangeUnchecked(srcRow, segCol, destCol, runLen)
+                    }
+                }
+                destCol += runLen
+                segCol += runLen
+                logicalIdx += runLen
+            }
+
+            currentRow.isWrapped = false
+            currentRow.recalculateNonDefaultCells()
+            currentRow.incrementVersion()
+            reflowedRows.add(currentRow)
+
+            if (lineHasCursor) {
+                if (mappedCursorRow >= 0) {
+                    newCursorRow = mappedCursorRow
+                    newCursorCol = mappedCursorCol
+                } else {
+                    val extra = (lineCursorOffset - lineTotalLen).coerceAtLeast(0)
+                    val endPos = destCol + extra
+                    newCursorRow = reflowedRows.size - 1
+                    newCursorCol = endPos.coerceAtMost(newCols - 1).coerceAtLeast(0)
                 }
             }
         }

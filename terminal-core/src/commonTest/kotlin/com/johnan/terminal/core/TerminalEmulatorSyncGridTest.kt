@@ -309,4 +309,118 @@ class TerminalEmulatorSyncGridTest {
             )
         }
     }
+
+    @Test
+    fun testDynamicPaletteOverrideCountTransitionsAndCopyIndependence() {
+        val emu = TerminalEmulator(rows = 2, cols = 8)
+        assertEquals(emptyMap<Int, Int>(), emu.snapshotScreenState().dynamicPaletteOverrides)
+
+        // Repeated set on same index must not double-count
+        emu.setDynamicPaletteColor(1, 0x112233)
+        emu.setDynamicPaletteColor(1, 0x445566)
+        emu.setDynamicPaletteColor(200, 0xAABBCC)
+        assertEquals(
+            mapOf(1 to 0x445566, 200 to 0xAABBCC),
+            emu.snapshotScreenState().dynamicPaletteOverrides,
+        )
+
+        // Copy must be independent
+        val clone = emu.copy()
+        assertEquals(
+            mapOf(1 to 0x445566, 200 to 0xAABBCC),
+            clone.snapshotScreenState().dynamicPaletteOverrides,
+        )
+
+        // Resetting single index (including already-unset index) keeps count exact
+        emu.resetDynamicPaletteColor(9)
+        emu.resetDynamicPaletteColor(1)
+        assertEquals(mapOf(200 to 0xAABBCC), emu.snapshotScreenState().dynamicPaletteOverrides)
+        assertEquals(
+            mapOf(1 to 0x445566, 200 to 0xAABBCC),
+            clone.snapshotScreenState().dynamicPaletteOverrides,
+        )
+
+        // Reset all clears overrides cleanly
+        emu.resetAllDynamicColors()
+        assertEquals(emptyMap<Int, Int>(), emu.snapshotScreenState().dynamicPaletteOverrides)
+        assertEquals(
+            mapOf(1 to 0x445566, 200 to 0xAABBCC),
+            clone.snapshotScreenState().dynamicPaletteOverrides,
+        )
+    }
+
+    @Test
+    fun testPackGridToBufferWithExtraClustersReverseAndNarrowScrollbackPadding() {
+        val emu = TerminalEmulator(TerminalConfig(initialRows = 2, initialCols = 4, maxScrollback = 10))
+        // Row 0 (will scroll into scrollback at width 4)
+        emu.processOutputSync("OLD!\r\n")
+        // Combining cluster + reverse video on row 1
+        emu.processOutputSync("\u001B[31;42;7me\u0301\u001B[0m")
+
+        val palette = TerminalPalette.DEFAULT
+        val buf = IntArray(2 * 4 * TerminalEmulator.PACKED_CELL_INTS)
+        val written = emu.packGridToBuffer(buf, palette = palette, isDark = true)
+        assertEquals(8, written)
+        // Row 1 cell 0 has extra cluster and reversed red/green
+        val base = 4 * TerminalEmulator.PACKED_CELL_INTS
+        assertEquals('e'.code, buf[base])
+        assertEquals(palette.green, buf[base + 1])
+        assertEquals(palette.red, buf[base + 2])
+        assertTrue((buf[base + 3] and TerminalEmulator.ATTR_HAS_EXTRA_CLUSTER) != 0)
+        assertTrue((buf[base + 3] and TerminalEmulator.ATTR_REVERSE) != 0)
+
+        // Scroll 'OLD!' into scrollback and widen terminal to trigger padding in packViewportCells
+        emu.processOutputSync("\r\nNEW")
+        emu.resizeSync(newRows = 2, newCols = 6)
+        val wideBuf = IntArray(2 * 6 * TerminalEmulator.PACKED_CELL_INTS)
+        val wideWritten = emu.packViewportCells(
+            maxCells = 12,
+            scrollbackOffset = 1,
+            palette = palette,
+            isDark = true,
+        ) { offset, cp, fg, bg, attrs ->
+            wideBuf[offset] = cp
+            wideBuf[offset + 1] = fg
+            wideBuf[offset + 2] = bg
+            wideBuf[offset + 3] = attrs
+        }
+        assertEquals(12, wideWritten)
+        assertEquals('O'.code, wideBuf[0])
+        assertEquals(' '.code, wideBuf[5 * TerminalEmulator.PACKED_CELL_INTS])
+        assertEquals(palette.foreground, wideBuf[5 * TerminalEmulator.PACKED_CELL_INTS + 1])
+        assertEquals(palette.background, wideBuf[5 * TerminalEmulator.PACKED_CELL_INTS + 2])
+    }
+
+    @Test
+    fun testResizePreservesSideTablesAcrossWideWrapAndSingleColumn() {
+        val sb = ScreenBuffer(initialRows = 2, initialCols = 6, maxScrollback = 10)
+        sb.setTextAttributes(underlineColor = TerminalColor.Rgb(10, 20, 30))
+        sb.setHyperlinkUrl("https://example.com")
+        sb.writeCodepoint('e'.code)
+        sb.writeCodepoint(0x0301)
+        sb.writeCodepoint('漢'.code)
+        sb.writeChar('A')
+
+        // Narrow to cols=3 so '漢' wraps across rows
+        sb.resize(newRows = 4, newCols = 3)
+        val cellsAfterWrap = sb.getRow(0).toList() + sb.getRow(1).toList()
+        val eCell = cellsAfterWrap.first { it.char == 'e' }
+        val hanCell = cellsAfterWrap.first { it.char == '漢' }
+        assertEquals("\u0301", eCell.extraCluster)
+        assertEquals("https://example.com", eCell.hyperlinkUrl)
+        assertEquals(TerminalColor.Rgb(10, 20, 30), eCell.underlineColor)
+        assertEquals("https://example.com", hanCell.hyperlinkUrl)
+        assertEquals(TerminalColor.Rgb(10, 20, 30), hanCell.underlineColor)
+        assertEquals(2, hanCell.width)
+
+        // Narrow to cols=1 -> wide char degrades cleanly to width=1 preserving side tables
+        sb.resize(newRows = 6, newCols = 1)
+        val allNarrow = (0 until sb.rows).map { sb.getRow(it)[0] }
+        val narrowHan = allNarrow.first { it.char == '漢' }
+        assertEquals(1, narrowHan.width)
+        assertEquals("https://example.com", narrowHan.hyperlinkUrl)
+        assertEquals(TerminalColor.Rgb(10, 20, 30), narrowHan.underlineColor)
+        val narrowE = allNarrow.first { it.char == 'e' }
+        assertEquals("\u0301", narrowE.extraCluster)
+    }
 }

@@ -40,33 +40,40 @@ data class TerminalSelection(
      */
     fun extractText(screenBuffer: ScreenBuffer): String {
         val norm = normalized()
-        val scrollback = screenBuffer.getScrollback()
-        val visibleRows = screenBuffer.getAllRows()
-        val allRows = scrollback + visibleRows
+        val sbSize = screenBuffer.scrollbackSize
+        val totalRows = sbSize + screenBuffer.rows
 
-        if (norm.startRow < 0 || norm.endRow >= allRows.size) {
+        if (norm.startRow < 0 || norm.endRow >= totalRows) {
             return ""
         }
 
-        val lines = mutableListOf<String>()
+        val result = StringBuilder()
         for (row in norm.startRow..norm.endRow) {
-            if (row >= allRows.size) break
+            if (row > norm.startRow) {
+                result.append('\n')
+            }
+            val termRow = if (row < sbSize) {
+                screenBuffer.getScrollbackTerminalRow(row)
+            } else {
+                screenBuffer.getTerminalRow(row - sbSize)
+            }
+            val rowCols = termRow.cols
+            val sCol = if (row == norm.startRow) norm.startCol.coerceAtLeast(0) else 0
+            val eCol = if (row == norm.endRow) norm.endCol.coerceAtMost(rowCols - 1) else rowCols - 1
 
-            val cells = allRows[row]
-            val startCol = if (row == norm.startRow) norm.startCol else 0
-            val endCol = if (row == norm.endRow) norm.endCol else cells.size - 1
-
-            val lineBuilder = StringBuilder()
-            for (col in startCol..endCol.coerceAtMost(cells.lastIndex)) {
-                val cell = cells[col]
-                if (cell.isWideSpacer) continue
-                lineBuilder.append(cell.glyphString())
+            val rowStart = result.length
+            for (col in sCol..eCol) {
+                termRow.appendGlyphTo(col, result)
             }
 
-            lines.add(lineBuilder.toString().trimEnd())
+            var trimmedLen = result.length
+            while (trimmedLen > rowStart && result[trimmedLen - 1].isWhitespace()) {
+                trimmedLen--
+            }
+            result.setLength(trimmedLen)
         }
 
-        return lines.joinToString("\n")
+        return result.toString()
     }
 
     /**

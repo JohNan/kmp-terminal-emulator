@@ -546,6 +546,7 @@ object UnicodeWidth {
     )
 
     private fun isInRanges(cp: Int, ranges: IntArray): Boolean {
+        if (ranges.isEmpty() || cp < ranges[0] || cp > ranges[ranges.size - 1]) return false
         var low = 0
         var high = (ranges.size ushr 1) - 1
         while (low <= high) {
@@ -563,6 +564,9 @@ object UnicodeWidth {
     }
 
     fun wcwidth(codepoint: Int): Int = when {
+        codepoint in 0x20..0x7E -> 1
+        codepoint in 0x00A0..0x02FF -> 1
+        codepoint in 0x30A0..0xA4CF || codepoint in 0xAC00..0xD7A3 -> 2
         codepoint == KITTY_PLACEHOLDER_CODEPOINT -> 1
         KittyUnicodePlaceholders.diacriticToIndex(codepoint) >= 0 -> 0
         codepoint == 0 ||
@@ -643,9 +647,13 @@ object UnicodeWidth {
 
     fun isEmojiModifier(codepoint: Int): Boolean = codepoint in 0x1F3FB..0x1F3FF
 
-    fun isEmojiModifierBase(codepoint: Int): Boolean = isInRanges(codepoint, EMOJI_MODIFIER_BASE_RANGES)
+    fun isEmojiModifierBase(codepoint: Int): Boolean {
+        if (codepoint < 0x261D || codepoint > 0x1FAF8) return false
+        return isInRanges(codepoint, EMOJI_MODIFIER_BASE_RANGES)
+    }
 
     fun isExtendedPictographic(codepoint: Int): Boolean {
+        if (codepoint < 0x00A9 || codepoint > 0x1FAFF || codepoint in 0x329A..0x1EFFF) return false
         if (isRegionalIndicator(codepoint) || isEmojiModifier(codepoint)) return false
         return when (codepoint) {
             0x00A9,

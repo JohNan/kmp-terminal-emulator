@@ -228,4 +228,47 @@ class TerminalSelectionTest {
         assertEquals("", TerminalSelection(-1, 0, 0, 4).extractText(state))
         assertEquals("", TerminalSelection(0, 0, 1, 4).extractText(state))
     }
+
+    @Test
+    fun testExtractTextFromBufferScrollbackWideClusterAndSelectAll() {
+        val buffer = ScreenBuffer(initialRows = 2, initialCols = 12, maxScrollback = 10)
+        // Line 0 (scrollback): wide CJK + emoji + trailing spaces
+        buffer.writeCodepoint('漢'.code)
+        buffer.writeCodepoint('字'.code)
+        buffer.writeCodepoint(0x1F600)
+        buffer.writeChar(' ')
+        buffer.writeChar(' ')
+        buffer.lineFeed()
+        buffer.carriageReturn()
+        // Line 1 (scrollback): grapheme cluster with combining acute accent
+        buffer.writeCodepoint('e'.code)
+        buffer.writeCodepoint(0x0301)
+        buffer.writeChar(' ')
+        buffer.writeChar('Z')
+        buffer.lineFeed()
+        buffer.carriageReturn()
+        // Line 2 (visible row 0)
+        "RowA  ".forEach { buffer.writeChar(it) }
+        buffer.lineFeed()
+        buffer.carriageReturn()
+        // Line 3 (visible row 1)
+        "RowB".forEach { buffer.writeChar(it) }
+
+        assertEquals(2, buffer.scrollbackSize)
+        val span = TerminalSelection(0, 0, 3, 11)
+        assertEquals("漢字\uD83D\uDE00\ne\u0301 Z\nRowA\nRowB", span.extractText(buffer))
+
+        // Partial slice across scrollback boundary
+        assertEquals("Z\nRowA", TerminalSelection(1, 2, 2, 11).extractText(buffer))
+
+        // selectAll uses scrollbackSize + rows accurately
+        val state = TerminalSelectionLogic.selectAll(buffer)
+        assertTrue(state is SelectionState.SelectionComplete)
+        val sel = (state as SelectionState.SelectionComplete).selection
+        assertEquals(0, sel.startRow)
+        assertEquals(0, sel.startCol)
+        assertEquals(3, sel.endRow)
+        assertEquals(11, sel.endCol)
+        assertEquals("漢字\uD83D\uDE00\ne\u0301 Z\nRowA\nRowB", sel.extractText(buffer))
+    }
 }
