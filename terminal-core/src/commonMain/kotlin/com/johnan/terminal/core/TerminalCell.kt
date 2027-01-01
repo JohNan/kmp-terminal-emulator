@@ -40,15 +40,28 @@ data class TerminalCell(
      */
     fun glyphString(): String {
         if (isWideSpacer) return ""
-        if (extraCluster == null) {
+        val extra = extraCluster
+        if (extra == null) {
+            if (codepoint in 0..127) return ASCII_STRINGS[codepoint]
             if (codepoint <= 0xFFFF) return codepoint.toChar().toString()
             val high = ((codepoint - 0x10000) shr 10) + 0xD800
             val low = ((codepoint - 0x10000) and 0x3FF) + 0xDC00
             return charArrayOf(high.toChar(), low.toChar()).concatToString()
         }
-        val sb = StringBuilder(2 + extraCluster.length)
+        if (codepoint in 0..0xFFFF) {
+            if (extra.length == 1) {
+                return charArrayOf(codepoint.toChar(), extra[0]).concatToString()
+            }
+            val chars = CharArray(1 + extra.length)
+            chars[0] = codepoint.toChar()
+            for (i in extra.indices) {
+                chars[i + 1] = extra[i]
+            }
+            return chars.concatToString()
+        }
+        val sb = StringBuilder(2 + extra.length)
         UnicodeWidth.appendCodepoint(sb, codepoint)
-        sb.append(extraCluster)
+        sb.append(extra)
         return sb.toString()
     }
 
@@ -86,6 +99,10 @@ data class TerminalCell(
 
         private val ASCII_CACHE = Array(128) { i ->
             TerminalCell(char = i.toChar())
+        }
+
+        private val ASCII_STRINGS = Array(128) { i ->
+            i.toChar().toString()
         }
 
         internal fun getCachedAscii(code: Int): TerminalCell = ASCII_CACHE[code]

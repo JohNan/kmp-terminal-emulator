@@ -548,6 +548,7 @@ fun TerminalCanvas(
             syncImageBitmapCache(imageBitmapCache, terminalState.images, activeAnimationFrames)
 
             val reusablePath = remember { Path() }
+            val visibleRowRenderData = remember { ArrayList<RowRenderData?>(64) }
 
             Canvas(
                 modifier =
@@ -592,8 +593,13 @@ fun TerminalCanvas(
                     )
                 }
 
+                visibleRowRenderData.clear()
                 for (rowIndex in visibleRowRange) {
-                    val row = allRows.getOrNull(rowIndex) ?: continue
+                    val row = allRows.getOrNull(rowIndex)
+                    if (row == null) {
+                        visibleRowRenderData.add(null)
+                        continue
+                    }
                     val y = rowIndex * cellHeight
 
                     val cachedData = renderBatchCache[row] ?: run {
@@ -622,6 +628,7 @@ fun TerminalCanvas(
                             renderBatchCache[row] = it
                         }
                     }
+                    visibleRowRenderData.add(cachedData)
 
                     val activeHover = hoveredUrl
                     if (activeHover != null && activeHover.row == rowIndex) {
@@ -682,10 +689,10 @@ fun TerminalCanvas(
                 val strokeWidthLight = 1.dp.toPx()
                 val strokeWidthHeavy = 2.5.dp.toPx()
 
+                var visibleIdx = 0
                 for (rowIndex in visibleRowRange) {
-                    val row = allRows.getOrNull(rowIndex) ?: continue
+                    val cachedData = visibleRowRenderData[visibleIdx++] ?: continue
                     val y = rowIndex * cellHeight
-                    val cachedData = renderBatchCache[row] ?: continue
 
                     for (i in 0 until cachedData.batches.size) {
                         val batch = cachedData.batches[i]
@@ -730,6 +737,7 @@ fun TerminalCanvas(
                         }
                     }
                 }
+                visibleRowRenderData.clear()
 
                 if (hasPlacements && isVisibleRangeValid) {
                     drawKittyPlacementsPass(
