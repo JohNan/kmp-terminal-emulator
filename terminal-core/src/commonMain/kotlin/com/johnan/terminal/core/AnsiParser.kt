@@ -1763,7 +1763,7 @@ class AnsiParser(
 
                     val imageId = if (id != 0) id else screenBuffer.allocateInternalImageId()
                     val version = screenBuffer.nextVersion()
-                    val isTransient = ((fullHeader["N"]?.toIntOrNull() ?: 0) and 1) != 0
+                    val isTransient = ((parseKittyUnsigned(fullHeader["N"]) ?: 0L) and 1L) != 0L
                     val img = TerminalImage(
                         id = imageId,
                         imageNumber = imageNumber,
@@ -1879,7 +1879,7 @@ class AnsiParser(
                     )
                 }
 
-                val frameIsTransient = ((fullHeader["N"]?.toIntOrNull() ?: 0) and 1) != 0
+                val frameIsTransient = ((parseKittyUnsigned(fullHeader["N"]) ?: 0L) and 1L) != 0L
                 var resultingFrameNum = 0
                 val stored = screenBuffer.updateImageAnimation(targetImage.id) { current ->
                     val nextVersion = screenBuffer.nextVersion()
@@ -2100,6 +2100,35 @@ class AnsiParser(
         }
     }
 
+    private fun parseKittyUnsigned(raw: String?): Long? {
+        if (raw.isNullOrEmpty()) return null
+        var acc = 0L
+        for (i in 0 until raw.length) {
+            val ch = raw[i]
+            if (ch !in '0'..'9') return null
+            acc = acc * 10L + (ch - '0')
+            if (acc > 0xFFFF_FFFFL) return null
+        }
+        return acc
+    }
+
+    private fun parseKittyPositiveInt(raw: String?): Int? =
+        parseKittyUnsigned(raw)?.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt()
+
+    private fun parseKittyPositiveU32(raw: String?): Long? =
+        parseKittyUnsigned(raw)?.takeIf { it in 1L..0xFFFF_FFFFL }
+
+    private fun parseKittySignedNonZeroInt(raw: String?): Int? {
+        if (raw.isNullOrEmpty()) return null
+        val start = if (raw[0] == '-') 1 else 0
+        if (start == raw.length) return null
+        for (i in start until raw.length) {
+            if (raw[i] !in '0'..'9') return null
+        }
+        val parsed = raw.toIntOrNull() ?: return null
+        return if (parsed != 0) parsed else null
+    }
+
     private fun handleKittyFeatureQuery(header: Map<String, String>) {
         val id = parseKittyU32(header["i"])
         val quiet = header["q"]?.toIntOrNull() ?: 0
@@ -2115,73 +2144,78 @@ class AnsiParser(
         val replyParts = mutableListOf("i=${id.toUInt()}", "e=$queriedAction")
         for ((key, value) in header) {
             if (key == "a" || key == "e" || key == "i" || key == "I" || key == "m" || key == "q") continue
-            if (isKittyFeatureKeySupported(queriedAction, key, value)) {
-                replyParts.add("$key=$value")
+            val supportedValue = supportedKittyFeatureValue(queriedAction, key, value)
+            if (supportedValue != null) {
+                replyParts.add("$key=$supportedValue")
             }
         }
         terminalEmulator.sendResponse("\u001B_G${replyParts.joinToString(",")};OK\u001B\\")
     }
 
-    private fun isSupportedKittyTransmitKey(
+    private fun supportedKittyTransmitValue(
         key: String,
         value: String,
         allowUsageHints: Boolean,
-    ): Boolean = when (key) {
-        "f" -> value.toIntOrNull().let { it == 24 || it == 100 }
-        "o" -> value == "z"
-        "s", "v" -> (value.toIntOrNull() ?: 0) > 0
-        "N" -> allowUsageHints && value.toIntOrNull() == 1
-        "t" -> false
-        else -> false
+    ): String? = when (key) {
+        "f" -> parseKittyUnsigned(value)?.takeIf { it == 24L || it == 100L }?.toString()
+        "o" -> if (value == "z") "z" else null
+        "s", "v" -> parseKittyPositiveInt(value)?.toString()
+        "N" -> if (allowUsageHints) {
+            parseKittyUnsigned(value)?.let { it and 1L }?.takeIf { it != 0L }?.toString()
+        } else {
+            null
+        }
+        "t" -> null
+        else -> null
     }
 
-    private fun isSupportedKittyPlacementKey(
+    private fun supportedKittyPlacementValue(
         key: String,
         value: String,
-    ): Boolean = when (key) {
-        "p", "P", "Q" -> parseKittyU32(value) != 0
-        "x", "y", "w", "h", "X", "Y", "c", "r" -> (value.toIntOrNull() ?: 0) > 0
-        "z", "H", "V" -> (value.toIntOrNull() ?: 0) != 0
-        "C", "U" -> value.toIntOrNull() == 1
-        else -> false
+    ): String? = when (key) {
+        "p", "P", "Q" -> parseKittyPositiveU32(value)?.toString()
+        "x", "y", "w", "h", "X", "Y", "c", "r" -> parseKittyPositiveInt(value)?.toString()
+        "z", "H", "V" -> parseKittySignedNonZeroInt(value)?.toString()
+        "C", "U" -> parseKittyUnsigned(value)?.takeIf { it == 1L }?.toString()
+        else -> null
     }
 
-    private fun isKittyFeatureKeySupported(
+    private fun supportedKittyFeatureValue(
         action: Char,
         key: String,
         value: String,
-    ): Boolean = when (action) {
-        't' -> isSupportedKittyTransmitKey(key, value, allowUsageHints = true)
-        'T' -> isSupportedKittyTransmitKey(key, value, allowUsageHints = true) ||
-            isSupportedKittyPlacementKey(key, value)
-        'p' -> isSupportedKittyPlacementKey(key, value)
-        'q' -> isSupportedKittyTransmitKey(key, value, allowUsageHints = false)
-        'f' -> isSupportedKittyTransmitKey(key, value, allowUsageHints = true) ||
-            when (key) {
-                "x", "y", "c", "r" -> (value.toIntOrNull() ?: 0) > 0
-                "z" -> (value.toIntOrNull() ?: 0) != 0
-                "X" -> value.toIntOrNull() == 1
-                "Y" -> (value.toLongOrNull() ?: 0L) in 1L..0xFFFF_FFFFL
-                else -> false
+    ): String? = when (action) {
+        't' -> supportedKittyTransmitValue(key, value, allowUsageHints = true)
+        'T' -> supportedKittyTransmitValue(key, value, allowUsageHints = true)
+            ?: supportedKittyPlacementValue(key, value)
+        'p' -> supportedKittyPlacementValue(key, value)
+        'q' -> supportedKittyTransmitValue(key, value, allowUsageHints = false)
+        'f' -> supportedKittyTransmitValue(key, value, allowUsageHints = true)
+            ?: when (key) {
+                "x", "y", "c", "r" -> parseKittyPositiveInt(value)?.toString()
+                "z" -> parseKittySignedNonZeroInt(value)?.toString()
+                "X" -> parseKittyUnsigned(value)?.takeIf { it == 1L }?.toString()
+                "Y" -> parseKittyPositiveU32(value)?.toString()
+                else -> null
             }
         'c' -> when (key) {
-            "r", "c", "x", "y", "X", "Y", "w", "h" -> (value.toIntOrNull() ?: 0) > 0
-            "C" -> value.toIntOrNull() == 1
-            else -> false
+            "r", "c", "x", "y", "X", "Y", "w", "h" -> parseKittyPositiveInt(value)?.toString()
+            "C" -> parseKittyUnsigned(value)?.takeIf { it == 1L }?.toString()
+            else -> null
         }
         'a' -> when (key) {
-            "s" -> value.toIntOrNull().let { it == 1 || it == 2 || it == 3 }
-            "v", "c", "r" -> (value.toIntOrNull() ?: 0) > 0
-            "z" -> (value.toIntOrNull() ?: 0) != 0
-            else -> false
+            "s" -> parseKittyUnsigned(value)?.takeIf { it in 1L..3L }?.toString()
+            "v", "c", "r" -> parseKittyPositiveInt(value)?.toString()
+            "z" -> parseKittySignedNonZeroInt(value)?.toString()
+            else -> null
         }
         'd' -> when (key) {
-            "d" -> value.length == 1 && value[0] in "AiInNcCpPqQrRxXyYzZfF"
-            "p", "x", "y" -> parseKittyU32(value) != 0
-            "z" -> (value.toIntOrNull() ?: 0) != 0
-            else -> false
+            "d" -> value.takeIf { it.length == 1 && it[0] in "AiInNcCpPqQrRxXyYzZfF" }
+            "p", "x", "y" -> parseKittyPositiveU32(value)?.toString()
+            "z" -> parseKittySignedNonZeroInt(value)?.toString()
+            else -> null
         }
-        else -> false
+        else -> null
     }
 
     private class DecodedKittyPayload(

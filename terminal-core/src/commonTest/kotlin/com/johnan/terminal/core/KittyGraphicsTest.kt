@@ -1349,6 +1349,63 @@ class KittyGraphicsTest {
     }
 
     @Test
+    fun `testFeatureQueriesCanonicalEchoBitmaskAndActionMatrix`() {
+        val responses = mutableListOf<String>()
+        val emulator = TerminalEmulator(
+            config = TerminalConfig(initialRows = 10, initialCols = 20),
+            onTerminalResponse = { responses.add(it) },
+        )
+
+        // Exact issue #127 standalone query produces no side effects
+        emulator.processOutputSync("\u001B_Ga=q,i=31,e=T,U=1\u001B\\")
+        assertEquals("\u001B_Gi=31,e=T,U=1;OK\u001B\\", responses.removeLast())
+        assertTrue(emulator.snapshotScreenState().images.isEmpty())
+        assertTrue(emulator.snapshotScreenState().imagePlacements.isEmpty())
+
+        // Placement action (e=p) with Unicode placeholder and relative placement keys
+        emulator.processOutputSync("\u001B_Ga=q,i=60,e=p,U=1,P=1,Q=2,H=-1,V=2,z=-5,C=1\u001B\\")
+        assertEquals("\u001B_Gi=60,e=p,U=1,P=1,Q=2,H=-1,V=2,z=-5,C=1;OK\u001B\\", responses.removeLast())
+
+        // Transmit-only action (e=t) omits placement keys while echoing transmit keys
+        emulator.processOutputSync("\u001B_Ga=q,i=61,e=t,f=24,o=z,N=1,U=1,C=1\u001B\\")
+        assertEquals("\u001B_Gi=61,e=t,f=24,o=z,N=1;OK\u001B\\", responses.removeLast())
+
+        // Query action (e=q) echoes transmit keys and omits usage hints / placement keys
+        emulator.processOutputSync("\u001B_Ga=q,i=62,e=q,f=100,o=z,N=1,U=1\u001B\\")
+        assertEquals("\u001B_Gi=62,e=q,f=100,o=z;OK\u001B\\", responses.removeLast())
+
+        // Empty e= omits e and all feature keys
+        emulator.processOutputSync("\u001B_Ga=q,i=63,e=,U=1\u001B\\")
+        assertEquals("\u001B_Gi=63;OK\u001B\\", responses.removeLast())
+
+        // N= bitmask reports supported bit (N=1) for N=3 and rejects negative N=-1
+        emulator.processOutputSync("\u001B_Ga=q,i=64,e=T,N=3\u001B\\")
+        assertEquals("\u001B_Gi=64,e=T,N=1;OK\u001B\\", responses.removeLast())
+        emulator.processOutputSync("\u001B_Ga=q,i=65,e=f,N=3\u001B\\")
+        assertEquals("\u001B_Gi=65,e=f,N=1;OK\u001B\\", responses.removeLast())
+        emulator.processOutputSync("\u001B_Ga=q,i=66,e=T,N=-1\u001B\\")
+        assertEquals("\u001B_Gi=66,e=T;OK\u001B\\", responses.removeLast())
+
+        val b64 = base64Encode(byteArrayOf(1, 2, 3, -1))
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=1,v=1,i=67,N=-1;$b64\u001B\\")
+        assertEquals(false, emulator.snapshotScreenState().images[67]?.isTransient)
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=1,v=1,i=70,N=3;$b64\u001B\\")
+        assertEquals(true, emulator.snapshotScreenState().images[70]?.isTransient)
+
+        // Canonical integer formatting and malformed sign / zero / overflow rejection
+        emulator.processOutputSync("\u001B_Ga=q,i=68,e=T,f=0100,U=01,z=-05,H=+1,C=+1,s=0004,v=0\u001B\\")
+        assertEquals("\u001B_Gi=68,e=T,f=100,U=1,z=-5,s=4;OK\u001B\\", responses.removeLast())
+        emulator.processOutputSync("\u001B_Ga=q,i=69,e=T,z=-0,x=0,Y=4294967296\u001B\\")
+        assertEquals("\u001B_Gi=69,e=T;OK\u001B\\", responses.removeLast())
+
+        // u32 boundary on e=f background fill (Y): max u32 echoed canonically, u32+1 omitted
+        emulator.processOutputSync("\u001B_Ga=q,i=71,e=f,Y=04294967295\u001B\\")
+        assertEquals("\u001B_Gi=71,e=f,Y=4294967295;OK\u001B\\", responses.removeLast())
+        emulator.processOutputSync("\u001B_Ga=q,i=72,e=f,Y=4294967296\u001B\\")
+        assertEquals("\u001B_Gi=72,e=f;OK\u001B\\", responses.removeLast())
+    }
+
+    @Test
     fun `testTransientUsageHintEvictionPriority`() {
         // Capacity for exactly 2 images of 2x2 RGBA (16 bytes each -> 32 bytes total)
         val emulator = TerminalEmulator(
