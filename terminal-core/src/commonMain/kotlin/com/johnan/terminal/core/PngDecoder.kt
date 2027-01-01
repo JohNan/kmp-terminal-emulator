@@ -15,6 +15,12 @@ object PngDecoder {
         0x0A.toByte(),
     )
 
+    private const val CHUNK_IHDR = 0x49484452
+    private const val CHUNK_PLTE = 0x504C5445
+    private const val CHUNK_TRNS = 0x74524E53
+    private const val CHUNK_IDAT = 0x49444154
+    private const val CHUNK_IEND = 0x49454E44
+
     data class DecodedPng(
         val width: Int,
         val height: Int,
@@ -54,19 +60,26 @@ object PngDecoder {
         var colorType = 0
         var plte: ByteArray? = null
         var trns: ByteArray? = null
-        val idatChunks = mutableListOf<ByteArray>()
-        var totalIdatBytes = 0
+        var firstIdatOffset = 0
+        var firstIdatLength = 0
+        var idatCount = 0
+        var idatOffsets: ArrayList<Int>? = null
+        var idatLengths: ArrayList<Int>? = null
+        var totalIdatBytes = 0L
 
         while (offset + 8 <= pngBytes.size) {
             val length = readInt32(pngBytes, offset)
             require(length >= 0) { "Invalid PNG chunk length: $length" }
             offset += 4
-            val type = (0 until 4).map { pngBytes[offset + it].toInt().toChar() }.joinToString("")
+            val type = readInt32(pngBytes, offset)
             offset += 4
-            require(offset + length + 4 <= pngBytes.size) { "Premature end of PNG file in chunk $type" }
+            require(length.toLong() + 4L <= (pngBytes.size - offset).toLong()) {
+                "Premature end of PNG file in chunk ${chunkTypeToString(type)}"
+            }
 
             when (type) {
-                "IHDR" -> {
+                CHUNK_IHDR -> {
+                    require(length >= 13) { "Invalid PNG IHDR length: $length" }
                     width = readInt32(pngBytes, offset)
                     height = readInt32(pngBytes, offset + 4)
                     bitDepth = pngBytes[offset + 8].toInt() and 0xFF
@@ -77,11 +90,11 @@ object PngDecoder {
 
                     require(width > 0 && height > 0) { "Invalid PNG dimensions: ${width}x$height" }
                     val validBitDepth = when (colorType) {
-                        0 -> bitDepth in intArrayOf(1, 2, 4, 8, 16)
-                        2 -> bitDepth in intArrayOf(8, 16)
-                        3 -> bitDepth in intArrayOf(1, 2, 4, 8)
-                        4 -> bitDepth in intArrayOf(8, 16)
-                        6 -> bitDepth in intArrayOf(8, 16)
+                        0 -> bitDepth == 1 || bitDepth == 2 || bitDepth == 4 || bitDepth == 8 || bitDepth == 16
+                        2 -> bitDepth == 8 || bitDepth == 16
+                        3 -> bitDepth == 1 || bitDepth == 2 || bitDepth == 4 || bitDepth == 8
+                        4 -> bitDepth == 8 || bitDepth == 16
+                        6 -> bitDepth == 8 || bitDepth == 16
                         else -> throw IllegalArgumentException("Unsupported PNG color type: $colorType")
                     }
                     require(validBitDepth) {
@@ -95,18 +108,32 @@ object PngDecoder {
                         throw IllegalArgumentException("PNG dimensions exceed maxOutputBytes")
                     }
                 }
-                "PLTE" -> {
+                CHUNK_PLTE -> {
                     plte = pngBytes.copyOfRange(offset, offset + length)
                 }
-                "tRNS" -> {
+                CHUNK_TRNS -> {
                     trns = pngBytes.copyOfRange(offset, offset + length)
                 }
-                "IDAT" -> {
-                    val chunk = pngBytes.copyOfRange(offset, offset + length)
-                    idatChunks.add(chunk)
-                    totalIdatBytes += length
+                CHUNK_IDAT -> {
+                    if (idatCount == 0) {
+                        firstIdatOffset = offset
+                        firstIdatLength = length
+                    } else {
+                        val offsets = idatOffsets ?: ArrayList<Int>().also {
+                            it.add(firstIdatOffset)
+                            idatOffsets = it
+                        }
+                        val lengths = idatLengths ?: ArrayList<Int>().also {
+                            it.add(firstIdatLength)
+                            idatLengths = it
+                        }
+                        offsets.add(offset)
+                        lengths.add(length)
+                    }
+                    idatCount++
+                    totalIdatBytes += length.toLong()
                 }
-                "IEND" -> {
+                CHUNK_IEND -> {
                     offset += length + 4
                     break
                 }
@@ -114,14 +141,8 @@ object PngDecoder {
             offset += length + 4
         }
 
-        require(width > 0 && height > 0 && totalIdatBytes > 0) { "Incomplete PNG data" }
-
-        val idatBytes = ByteArray(totalIdatBytes)
-        var idatOffset = 0
-        for (chunk in idatChunks) {
-            chunk.copyInto(idatBytes, idatOffset)
-            idatOffset += chunk.size
-        }
+        require(width > 0 && height > 0 && totalIdatBytes > 0L) { "Incomplete PNG data" }
+        require(totalIdatBytes <= Int.MAX_VALUE.toLong()) { "PNG IDAT size exceeds limit: $totalIdatBytes" }
 
         val channels = when (colorType) {
             0 -> 1
@@ -146,97 +167,238 @@ object PngDecoder {
             "PNG decompressed size exceeds maxOutputBytes budget: $expectedTotalBytes"
         }
 
-        val decompressed = ZlibInflater.inflate(idatBytes, expectedTotalBytes.toInt())
+        val decompressed = if (idatCount == 1) {
+            ZlibInflater.inflate(
+                input = pngBytes,
+                startOffset = firstIdatOffset,
+                length = firstIdatLength,
+                maxOutputBytes = expectedTotalBytes.toInt(),
+                expectedOutputBytes = expectedTotalBytes.toInt(),
+            )
+        } else {
+            val idatBytes = ByteArray(totalIdatBytes.toInt())
+            val offsets = idatOffsets!!
+            val lengths = idatLengths!!
+            var idatOffset = 0
+            for (i in 0 until offsets.size) {
+                val srcOffset = offsets[i]
+                val srcLen = lengths[i]
+                pngBytes.copyInto(idatBytes, idatOffset, srcOffset, srcOffset + srcLen)
+                idatOffset += srcLen
+            }
+            ZlibInflater.inflate(
+                input = idatBytes,
+                startOffset = 0,
+                length = idatBytes.size,
+                maxOutputBytes = expectedTotalBytes.toInt(),
+                expectedOutputBytes = expectedTotalBytes.toInt(),
+            )
+        }
 
         require(decompressed.size.toLong() == expectedTotalBytes) {
             "Decompressed PNG data size mismatch: expected $expectedTotalBytes, got ${decompressed.size}"
         }
 
         val rgbaBytes = ByteArray(width * height * 4)
-        var prevScanline = ByteArray(scanlineDataSize)
-        var currScanline = ByteArray(scanlineDataSize)
         var decompOffset = 0
 
-        val trnsR = if (colorType == 2 && trns != null && trns.size >= 6) (trns[1].toInt() and 0xFF) else -1
-        val trnsG = if (colorType == 2 && trns != null && trns.size >= 6) (trns[3].toInt() and 0xFF) else -1
-        val trnsB = if (colorType == 2 && trns != null && trns.size >= 6) (trns[5].toInt() and 0xFF) else -1
-        val trnsR16 = if (colorType == 2 && trns != null && trns.size >= 6) readUInt16(trns, 0) else -1
-        val trnsG16 = if (colorType == 2 && trns != null && trns.size >= 6) readUInt16(trns, 2) else -1
-        val trnsB16 = if (colorType == 2 && trns != null && trns.size >= 6) readUInt16(trns, 4) else -1
-        val trnsGray16 = if (colorType == 0 && trns != null && trns.size >= 2) readUInt16(trns, 0) else -1
-
-        for (y in 0 until height) {
-            val filterType = decompressed[decompOffset++].toInt() and 0xFF
-            for (x in 0 until scanlineDataSize) {
-                val a = if (x >= filterStride) (currScanline[x - filterStride].toInt() and 0xFF) else 0
-                val b = if (y > 0) (prevScanline[x].toInt() and 0xFF) else 0
-                val c = if (x >= filterStride && y > 0) (prevScanline[x - filterStride].toInt() and 0xFF) else 0
-                val raw = decompressed[decompOffset + x].toInt() and 0xFF
-                val recon = when (filterType) {
-                    0 -> raw
-                    1 -> raw + a
-                    2 -> raw + b
-                    3 -> raw + (a + b) / 2
-                    4 -> raw + paethPredictor(a, b, c)
-                    else -> throw IllegalArgumentException("Unknown PNG filter type: $filterType")
-                } and 0xFF
-                currScanline[x] = recon.toByte()
+        if (bitDepth == 8 && colorType == 6) {
+            for (y in 0 until height) {
+                val filterType = decompressed[decompOffset++].toInt() and 0xFF
+                val dstOffset = y * scanlineDataSize
+                val prevOffset = if (y > 0) dstOffset - scanlineDataSize else 0
+                unfilterScanline(
+                    filterType = filterType,
+                    src = decompressed,
+                    srcOffset = decompOffset,
+                    dst = rgbaBytes,
+                    dstOffset = dstOffset,
+                    prev = rgbaBytes,
+                    prevOffset = prevOffset,
+                    len = scanlineDataSize,
+                    stride = filterStride,
+                    hasPrev = y > 0,
+                )
+                decompOffset += scanlineDataSize
             }
-            decompOffset += scanlineDataSize
+        } else {
+            var prevScanline = ByteArray(scanlineDataSize)
+            var currScanline = ByteArray(scanlineDataSize)
 
-            val rowDstOffset = y * width * 4
-            when (bitDepth) {
-                8 -> decodeRow8Bit(
-                    colorType = colorType,
-                    width = width,
-                    currScanline = currScanline,
-                    scanlineDataSize = scanlineDataSize,
-                    rgbaBytes = rgbaBytes,
-                    rowDstOffset = rowDstOffset,
-                    plte = plte,
-                    trns = trns,
-                    trnsR = trnsR,
-                    trnsG = trnsG,
-                    trnsB = trnsB,
-                    trnsGray = trnsGray16,
+            val trnsR = if (colorType == 2 && trns != null && trns.size >= 6) (trns[1].toInt() and 0xFF) else -1
+            val trnsG = if (colorType == 2 && trns != null && trns.size >= 6) (trns[3].toInt() and 0xFF) else -1
+            val trnsB = if (colorType == 2 && trns != null && trns.size >= 6) (trns[5].toInt() and 0xFF) else -1
+            val trnsR16 = if (colorType == 2 && trns != null && trns.size >= 6) readUInt16(trns, 0) else -1
+            val trnsG16 = if (colorType == 2 && trns != null && trns.size >= 6) readUInt16(trns, 2) else -1
+            val trnsB16 = if (colorType == 2 && trns != null && trns.size >= 6) readUInt16(trns, 4) else -1
+            val trnsGray16 = if (colorType == 0 && trns != null && trns.size >= 2) readUInt16(trns, 0) else -1
+
+            for (y in 0 until height) {
+                val filterType = decompressed[decompOffset++].toInt() and 0xFF
+                unfilterScanline(
+                    filterType = filterType,
+                    src = decompressed,
+                    srcOffset = decompOffset,
+                    dst = currScanline,
+                    dstOffset = 0,
+                    prev = prevScanline,
+                    prevOffset = 0,
+                    len = scanlineDataSize,
+                    stride = filterStride,
+                    hasPrev = y > 0,
                 )
-                16 -> decodeRow16Bit(
-                    colorType = colorType,
-                    width = width,
-                    currScanline = currScanline,
-                    rgbaBytes = rgbaBytes,
-                    rowDstOffset = rowDstOffset,
-                    trnsR16 = trnsR16,
-                    trnsG16 = trnsG16,
-                    trnsB16 = trnsB16,
-                    trnsGray16 = trnsGray16,
-                )
-                else -> decodeRowSubByte(
-                    colorType = colorType,
-                    bitDepth = bitDepth,
-                    width = width,
-                    currScanline = currScanline,
-                    rgbaBytes = rgbaBytes,
-                    rowDstOffset = rowDstOffset,
-                    plte = plte,
-                    trns = trns,
-                    trnsGray = trnsGray16,
-                )
+                decompOffset += scanlineDataSize
+
+                val rowDstOffset = y * width * 4
+                when (bitDepth) {
+                    8 -> decodeRow8Bit(
+                        colorType = colorType,
+                        width = width,
+                        currScanline = currScanline,
+                        rgbaBytes = rgbaBytes,
+                        rowDstOffset = rowDstOffset,
+                        plte = plte,
+                        trns = trns,
+                        trnsR = trnsR,
+                        trnsG = trnsG,
+                        trnsB = trnsB,
+                        trnsGray = trnsGray16,
+                    )
+                    16 -> decodeRow16Bit(
+                        colorType = colorType,
+                        width = width,
+                        currScanline = currScanline,
+                        rgbaBytes = rgbaBytes,
+                        rowDstOffset = rowDstOffset,
+                        trnsR16 = trnsR16,
+                        trnsG16 = trnsG16,
+                        trnsB16 = trnsB16,
+                        trnsGray16 = trnsGray16,
+                    )
+                    else -> decodeRowSubByte(
+                        colorType = colorType,
+                        bitDepth = bitDepth,
+                        width = width,
+                        currScanline = currScanline,
+                        rgbaBytes = rgbaBytes,
+                        rowDstOffset = rowDstOffset,
+                        plte = plte,
+                        trns = trns,
+                        trnsGray = trnsGray16,
+                    )
+                }
+
+                val temp = prevScanline
+                prevScanline = currScanline
+                currScanline = temp
             }
-
-            val temp = prevScanline
-            prevScanline = currScanline
-            currScanline = temp
         }
 
         return DecodedPng(width, height, rgbaBytes)
+    }
+
+    private fun unfilterScanline(
+        filterType: Int,
+        src: ByteArray,
+        srcOffset: Int,
+        dst: ByteArray,
+        dstOffset: Int,
+        prev: ByteArray,
+        prevOffset: Int,
+        len: Int,
+        stride: Int,
+        hasPrev: Boolean,
+    ) {
+        val prefixLen = minOf(stride, len)
+        when (filterType) {
+            0 -> {
+                src.copyInto(dst, dstOffset, srcOffset, srcOffset + len)
+            }
+            1 -> {
+                src.copyInto(dst, dstOffset, srcOffset, srcOffset + prefixLen)
+                for (x in prefixLen until len) {
+                    val raw = src[srcOffset + x].toInt()
+                    val a = dst[dstOffset + x - stride].toInt()
+                    dst[dstOffset + x] = (raw + a).toByte()
+                }
+            }
+            2 -> {
+                if (!hasPrev) {
+                    src.copyInto(dst, dstOffset, srcOffset, srcOffset + len)
+                } else {
+                    for (x in 0 until len) {
+                        val raw = src[srcOffset + x].toInt()
+                        val b = prev[prevOffset + x].toInt()
+                        dst[dstOffset + x] = (raw + b).toByte()
+                    }
+                }
+            }
+            3 -> {
+                if (!hasPrev) {
+                    src.copyInto(dst, dstOffset, srcOffset, srcOffset + prefixLen)
+                    for (x in prefixLen until len) {
+                        val raw = src[srcOffset + x].toInt()
+                        val a = dst[dstOffset + x - stride].toInt() and 0xFF
+                        dst[dstOffset + x] = (raw + (a ushr 1)).toByte()
+                    }
+                } else {
+                    for (x in 0 until prefixLen) {
+                        val raw = src[srcOffset + x].toInt()
+                        val b = prev[prevOffset + x].toInt() and 0xFF
+                        dst[dstOffset + x] = (raw + (b ushr 1)).toByte()
+                    }
+                    for (x in prefixLen until len) {
+                        val raw = src[srcOffset + x].toInt()
+                        val a = dst[dstOffset + x - stride].toInt() and 0xFF
+                        val b = prev[prevOffset + x].toInt() and 0xFF
+                        dst[dstOffset + x] = (raw + ((a + b) ushr 1)).toByte()
+                    }
+                }
+            }
+            4 -> {
+                if (!hasPrev) {
+                    src.copyInto(dst, dstOffset, srcOffset, srcOffset + prefixLen)
+                    for (x in prefixLen until len) {
+                        val raw = src[srcOffset + x].toInt()
+                        val a = dst[dstOffset + x - stride].toInt()
+                        dst[dstOffset + x] = (raw + a).toByte()
+                    }
+                } else {
+                    for (x in 0 until prefixLen) {
+                        val raw = src[srcOffset + x].toInt()
+                        val b = prev[prevOffset + x].toInt()
+                        dst[dstOffset + x] = (raw + b).toByte()
+                    }
+                    for (x in prefixLen until len) {
+                        val raw = src[srcOffset + x].toInt()
+                        val a = dst[dstOffset + x - stride].toInt() and 0xFF
+                        val b = prev[prevOffset + x].toInt() and 0xFF
+                        val c = prev[prevOffset + x - stride].toInt() and 0xFF
+                        val d1 = b - c
+                        val d2 = a - c
+                        val d3 = d1 + d2
+                        val pa = if (d1 < 0) -d1 else d1
+                        val pb = if (d2 < 0) -d2 else d2
+                        val pc = if (d3 < 0) -d3 else d3
+                        val predictor = if (pa <= pb && pa <= pc) {
+                            a
+                        } else if (pb <= pc) {
+                            b
+                        } else {
+                            c
+                        }
+                        dst[dstOffset + x] = (raw + predictor).toByte()
+                    }
+                }
+            }
+            else -> throw IllegalArgumentException("Unknown PNG filter type: $filterType")
+        }
     }
 
     private fun decodeRow8Bit(
         colorType: Int,
         width: Int,
         currScanline: ByteArray,
-        scanlineDataSize: Int,
         rgbaBytes: ByteArray,
         rowDstOffset: Int,
         plte: ByteArray?,
@@ -247,9 +409,6 @@ object PngDecoder {
         trnsGray: Int,
     ) {
         when (colorType) {
-            6 -> {
-                currScanline.copyInto(rgbaBytes, rowDstOffset, 0, scanlineDataSize)
-            }
             2 -> {
                 for (x in 0 until width) {
                     val srcIdx = x * 3
@@ -420,17 +579,10 @@ object PngDecoder {
         ((data[offset + 2].toInt() and 0xFF) shl 8) or
         (data[offset + 3].toInt() and 0xFF)
 
-    private fun paethPredictor(a: Int, b: Int, c: Int): Int {
-        val p = a + b - c
-        val pa = kotlin.math.abs(p - a)
-        val pb = kotlin.math.abs(p - b)
-        val pc = kotlin.math.abs(p - c)
-        return if (pa <= pb && pa <= pc) {
-            a
-        } else if (pb <= pc) {
-            b
-        } else {
-            c
-        }
-    }
+    private fun chunkTypeToString(type: Int): String = charArrayOf(
+        ((type ushr 24) and 0xFF).toChar(),
+        ((type ushr 16) and 0xFF).toChar(),
+        ((type ushr 8) and 0xFF).toChar(),
+        (type and 0xFF).toChar(),
+    ).concatToString()
 }

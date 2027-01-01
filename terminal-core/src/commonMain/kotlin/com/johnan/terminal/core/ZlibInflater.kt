@@ -148,6 +148,9 @@ object ZlibInflater {
     private val FIXED_LIT_TREE by lazy { HuffmanTree(FIXED_LIT_LENGTHS) }
     private val FIXED_DIST_TREE by lazy { HuffmanTree(FIXED_DIST_LENGTHS) }
 
+    private const val ADLER_MOD = 65521L
+    private const val ADLER_NMAX = 5552
+
     /**
      * Inflates an RFC 1950 zlib-compressed payload.
      *
@@ -155,25 +158,43 @@ object ZlibInflater {
      * @param maxOutputBytes Maximum allowed decompressed byte count.
      * @return Decompressed byte array.
      */
-    fun inflate(input: ByteArray, maxOutputBytes: Int = 32 * 1024 * 1024): ByteArray {
-        require(input.size >= 6) { "Zlib input too short: ${input.size} bytes" }
+    fun inflate(input: ByteArray, maxOutputBytes: Int = 32 * 1024 * 1024): ByteArray =
+        inflate(input, 0, input.size, maxOutputBytes)
 
-        val cmf = input[0].toInt() and 0xFF
-        val flg = input[1].toInt() and 0xFF
+    internal fun inflate(
+        input: ByteArray,
+        startOffset: Int,
+        length: Int,
+        maxOutputBytes: Int = 32 * 1024 * 1024,
+        expectedOutputBytes: Int = -1,
+    ): ByteArray {
+        require(maxOutputBytes >= 0) { "Invalid maxOutputBytes: $maxOutputBytes" }
+        require(startOffset >= 0 && length >= 0 && startOffset.toLong() + length.toLong() <= input.size.toLong()) {
+            "Invalid Zlib input range: startOffset=$startOffset, length=$length, size=${input.size}"
+        }
+        require(length >= 6) { "Zlib input too short: $length bytes" }
+
+        val endOffset = startOffset + length
+        val cmf = input[startOffset].toInt() and 0xFF
+        val flg = input[startOffset + 1].toInt() and 0xFF
         require((cmf * 256 + flg) % 31 == 0) { "Invalid Zlib header checksum" }
 
         val cm = cmf and 0x0F
         require(cm == 8) { "Unsupported compression method: $cm" }
 
         val fdict = (flg and 0x20) != 0
-        var offset = 2
+        var offset = startOffset + 2
         if (fdict) {
             offset += 4
         }
 
-        val reader = BitReader(input, offset, input.size)
-        var output = ByteArray(minOf(input.size * 2, maxOutputBytes).coerceAtLeast(1024))
-        var outputSize = 0
+        val reader = BitReader(input, offset, endOffset)
+        val initialCap = if (expectedOutputBytes > 0) {
+            minOf(expectedOutputBytes, maxOutputBytes)
+        } else {
+            minOf(length.toLong() * 2L, maxOutputBytes.toLong()).toInt().coerceAtLeast(1024)
+        }
+        val out = InflateOutput(ByteArray(initialCap), 0, maxOutputBytes)
 
         var isFinal = false
         while (!isFinal) {
@@ -188,26 +209,13 @@ object ZlibInflater {
                     val len = reader.readByte() or (reader.readByte() shl 8)
                     val nlen = reader.readByte() or (reader.readByte() shl 8)
                     require((len xor nlen) == 0xFFFF) { "Invalid uncompressed block length: len=$len, nlen=$nlen" }
-                    if (outputSize + len > maxOutputBytes) {
-                        throw IllegalArgumentException("Decompressed payload exceeds maxOutputBytes")
-                    }
-                    while (output.size < outputSize + len) {
-                        val newCap = (output.size.toLong() * 2).coerceAtMost(maxOutputBytes.toLong()).toInt()
-                        output = output.copyOf(maxOf(newCap, outputSize + len))
-                    }
-                    reader.readBytes(output, outputSize, len)
-                    outputSize += len
+                    out.ensureCapacity(len)
+                    reader.readBytes(out.data, out.size, len)
+                    out.size += len
                 }
                 1 -> {
                     // Compressed with fixed Huffman codes
-                    outputSize = decodeHuffmanBlock(
-                        reader,
-                        FIXED_LIT_TREE,
-                        FIXED_DIST_TREE,
-                        output,
-                        outputSize,
-                        maxOutputBytes,
-                    ).also { output = it.first }.second
+                    decodeHuffmanBlock(reader, FIXED_LIT_TREE, FIXED_DIST_TREE, out)
                 }
                 2 -> {
                     // Compressed with dynamic Huffman codes
@@ -249,17 +257,10 @@ object ZlibInflater {
                         }
                     }
 
-                    val litTree = HuffmanTree(codeLengths.copyOfRange(0, hlit))
-                    val distTree = HuffmanTree(codeLengths.copyOfRange(hlit, totalCodes))
+                    val litTree = HuffmanTree(codeLengths, 0, hlit)
+                    val distTree = HuffmanTree(codeLengths, hlit, hdist)
 
-                    outputSize = decodeHuffmanBlock(
-                        reader,
-                        litTree,
-                        distTree,
-                        output,
-                        outputSize,
-                        maxOutputBytes,
-                    ).also { output = it.first }.second
+                    decodeHuffmanBlock(reader, litTree, distTree, out)
                 }
                 else -> throw IllegalArgumentException("Unsupported Deflate block type: $btype")
             }
@@ -272,103 +273,306 @@ object ZlibInflater {
         val chk2 = reader.readByte()
         val chk3 = reader.readByte()
         val expectedAdler = (chk0 shl 24) or (chk1 shl 16) or (chk2 shl 8) or chk3
-        val actualAdler = computeAdler32(output, outputSize)
+        val actualAdler = computeAdler32(out.data, out.size)
         require(expectedAdler == actualAdler) {
             "Adler-32 checksum mismatch: expected $expectedAdler, got $actualAdler"
         }
 
-        return if (output.size == outputSize) output else output.copyOf(outputSize)
+        return if (out.data.size == out.size) out.data else out.data.copyOf(out.size)
+    }
+
+    private class InflateOutput(
+        var data: ByteArray,
+        var size: Int,
+        val maxBytes: Int,
+    ) {
+        fun ensureCapacity(additional: Int) {
+            if (additional < 0 || additional > maxBytes - size) {
+                throw IllegalArgumentException("Decompressed payload exceeds maxOutputBytes")
+            }
+            val needed = size + additional
+            if (needed > data.size) {
+                val newCap = (data.size.toLong() * 2L).coerceAtMost(maxBytes.toLong()).toInt()
+                data = data.copyOf(maxOf(newCap, needed))
+            }
+        }
     }
 
     private fun decodeHuffmanBlock(
         reader: BitReader,
         litTree: HuffmanTree,
         distTree: HuffmanTree,
-        initialOutput: ByteArray,
-        initialOutputSize: Int,
-        maxOutputBytes: Int,
-    ): Pair<ByteArray, Int> {
-        var output = initialOutput
-        var outputSize = initialOutputSize
+        out: InflateOutput,
+    ) {
+        var output = out.data
+        var outputSize = out.size
+        val maxOutputBytes = out.maxBytes
+
+        val src = reader.data
+        val endOff = reader.endOffset
+        var byteOff = reader.byteOffset
+        var bitBuf = reader.bitBuffer
+        var bitsInBuf = reader.bitsInBuffer
+
+        val litLut = litTree.lut
+        val litMask = litTree.lutMask
+        val litHasLong = litTree.hasLongCodes
+        val distLut = distTree.lut
+        val distMask = distTree.lutMask
+        val distHasLong = distTree.hasLongCodes
+        val lenBase = LENGTH_BASE
+        val lenExtra = LENGTH_EXTRA_BITS
+        val distBase = DIST_BASE
+        val distExtra = DIST_EXTRA_BITS
 
         while (true) {
-            val sym = litTree.decode(reader)
+            if (bitsInBuf < 15) {
+                if (byteOff + 4 <= endOff) {
+                    val chunk = (src[byteOff].toLong() and 0xFFL) or
+                        ((src[byteOff + 1].toLong() and 0xFFL) shl 8) or
+                        ((src[byteOff + 2].toLong() and 0xFFL) shl 16) or
+                        ((src[byteOff + 3].toLong() and 0xFFL) shl 24)
+                    bitBuf = bitBuf or (chunk shl bitsInBuf)
+                    bitsInBuf += 32
+                    byteOff += 4
+                } else {
+                    while (bitsInBuf <= 56 && byteOff < endOff) {
+                        bitBuf = bitBuf or ((src[byteOff++].toLong() and 0xFFL) shl bitsInBuf)
+                        bitsInBuf += 8
+                    }
+                }
+            }
+
+            val litEntry = litLut[(bitBuf and litMask).toInt()]
+            val sym: Int
+            if (litEntry != 0) {
+                val codeLen = litEntry and 0xF
+                if (codeLen > bitsInBuf) {
+                    throw IllegalArgumentException("Unexpected end of compressed stream")
+                }
+                bitBuf = bitBuf ushr codeLen
+                bitsInBuf -= codeLen
+                sym = litEntry ushr 4
+            } else {
+                if (bitsInBuf == 0) {
+                    throw IllegalArgumentException("Unexpected end of compressed stream")
+                }
+                if (!litHasLong) {
+                    throw IllegalArgumentException("Invalid Huffman code in stream")
+                }
+                reader.bitBuffer = bitBuf
+                reader.bitsInBuffer = bitsInBuf
+                reader.byteOffset = byteOff
+                sym = litTree.decodeSlow(reader)
+                bitBuf = reader.bitBuffer
+                bitsInBuf = reader.bitsInBuffer
+                byteOff = reader.byteOffset
+            }
+
             if (sym < 256) {
                 if (outputSize >= maxOutputBytes) {
                     throw IllegalArgumentException("Decompressed payload exceeds maxOutputBytes")
                 }
                 if (outputSize == output.size) {
-                    val newCap = (output.size.toLong() * 2).coerceAtMost(maxOutputBytes.toLong()).toInt()
+                    val newCap = (output.size.toLong() * 2L).coerceAtMost(maxOutputBytes.toLong()).toInt()
                     output = output.copyOf(maxOf(newCap, outputSize + 1))
                 }
                 output[outputSize++] = sym.toByte()
             } else if (sym == 256) {
-                // End of block
                 break
             } else if (sym in 257..285) {
                 val lenIdx = sym - 257
-                val length = LENGTH_BASE[lenIdx] + reader.readBits(LENGTH_EXTRA_BITS[lenIdx])
-                val distSym = distTree.decode(reader)
+                val extraLenBits = lenExtra[lenIdx]
+                val length = if (extraLenBits == 0) {
+                    lenBase[lenIdx]
+                } else if (bitsInBuf >= extraLenBits) {
+                    val extraVal = (bitBuf and ((1L shl extraLenBits) - 1L)).toInt()
+                    bitBuf = bitBuf ushr extraLenBits
+                    bitsInBuf -= extraLenBits
+                    lenBase[lenIdx] + extraVal
+                } else {
+                    reader.bitBuffer = bitBuf
+                    reader.bitsInBuffer = bitsInBuf
+                    reader.byteOffset = byteOff
+                    val extraVal = reader.readBits(extraLenBits)
+                    bitBuf = reader.bitBuffer
+                    bitsInBuf = reader.bitsInBuffer
+                    byteOff = reader.byteOffset
+                    lenBase[lenIdx] + extraVal
+                }
+
+                if (bitsInBuf < 24) {
+                    if (byteOff + 4 <= endOff) {
+                        val chunk = (src[byteOff].toLong() and 0xFFL) or
+                            ((src[byteOff + 1].toLong() and 0xFFL) shl 8) or
+                            ((src[byteOff + 2].toLong() and 0xFFL) shl 16) or
+                            ((src[byteOff + 3].toLong() and 0xFFL) shl 24)
+                        bitBuf = bitBuf or (chunk shl bitsInBuf)
+                        bitsInBuf += 32
+                        byteOff += 4
+                    } else {
+                        while (bitsInBuf <= 56 && byteOff < endOff) {
+                            bitBuf = bitBuf or ((src[byteOff++].toLong() and 0xFFL) shl bitsInBuf)
+                            bitsInBuf += 8
+                        }
+                    }
+                }
+
+                val distEntry = distLut[(bitBuf and distMask).toInt()]
+                val distSym: Int
+                if (distEntry != 0) {
+                    val codeLen = distEntry and 0xF
+                    if (codeLen > bitsInBuf) {
+                        throw IllegalArgumentException("Unexpected end of compressed stream")
+                    }
+                    bitBuf = bitBuf ushr codeLen
+                    bitsInBuf -= codeLen
+                    distSym = distEntry ushr 4
+                } else {
+                    if (bitsInBuf == 0) {
+                        throw IllegalArgumentException("Unexpected end of compressed stream")
+                    }
+                    if (!distHasLong) {
+                        throw IllegalArgumentException("Invalid Huffman code in stream")
+                    }
+                    reader.bitBuffer = bitBuf
+                    reader.bitsInBuffer = bitsInBuf
+                    reader.byteOffset = byteOff
+                    distSym = distTree.decodeSlow(reader)
+                    bitBuf = reader.bitBuffer
+                    bitsInBuf = reader.bitsInBuffer
+                    byteOff = reader.byteOffset
+                }
+
                 require(distSym in 0..29) { "Invalid distance symbol: $distSym" }
-                val distance = DIST_BASE[distSym] + reader.readBits(DIST_EXTRA_BITS[distSym])
+                val extraDistBits = distExtra[distSym]
+                val distance = if (extraDistBits == 0) {
+                    distBase[distSym]
+                } else if (bitsInBuf >= extraDistBits) {
+                    val extraVal = (bitBuf and ((1L shl extraDistBits) - 1L)).toInt()
+                    bitBuf = bitBuf ushr extraDistBits
+                    bitsInBuf -= extraDistBits
+                    distBase[distSym] + extraVal
+                } else {
+                    reader.bitBuffer = bitBuf
+                    reader.bitsInBuffer = bitsInBuf
+                    reader.byteOffset = byteOff
+                    val extraVal = reader.readBits(extraDistBits)
+                    bitBuf = reader.bitBuffer
+                    bitsInBuf = reader.bitsInBuffer
+                    byteOff = reader.byteOffset
+                    distBase[distSym] + extraVal
+                }
+
                 require(distance in 1..outputSize) {
                     "Invalid backward distance: $distance with current size $outputSize"
                 }
-                if (outputSize + length > maxOutputBytes) {
+                if (length > maxOutputBytes - outputSize) {
                     throw IllegalArgumentException("Decompressed payload exceeds maxOutputBytes")
                 }
-                while (output.size < outputSize + length) {
-                    val newCap = (output.size.toLong() * 2).coerceAtMost(maxOutputBytes.toLong()).toInt()
-                    output = output.copyOf(maxOf(newCap, outputSize + length))
+                val needed = outputSize + length
+                if (needed > output.size) {
+                    val newCap = (output.size.toLong() * 2L).coerceAtMost(maxOutputBytes.toLong()).toInt()
+                    output = output.copyOf(maxOf(newCap, needed))
                 }
-                for (k in 0 until length) {
-                    output[outputSize] = output[outputSize - distance]
-                    outputSize++
+                val srcPos = outputSize - distance
+                if (distance >= length) {
+                    output.copyInto(output, outputSize, srcPos, srcPos + length)
+                    outputSize += length
+                } else if (distance == 1) {
+                    output.fill(output[srcPos], outputSize, needed)
+                    outputSize = needed
+                } else if (length <= 16) {
+                    for (k in 0 until length) {
+                        output[outputSize] = output[outputSize - distance]
+                        outputSize++
+                    }
+                } else {
+                    val dstStart = outputSize
+                    output.copyInto(output, dstStart, srcPos, dstStart)
+                    var copied = distance
+                    var rem = length - distance
+                    outputSize += distance
+                    while (rem > 0) {
+                        val span = if (copied < rem) copied else rem
+                        output.copyInto(output, outputSize, dstStart, dstStart + span)
+                        outputSize += span
+                        copied += span
+                        rem -= span
+                    }
                 }
             } else {
                 throw IllegalArgumentException("Invalid literal/length symbol: $sym")
             }
         }
-        return Pair(output, outputSize)
+        reader.bitBuffer = bitBuf
+        reader.bitsInBuffer = bitsInBuf
+        reader.byteOffset = byteOff
+        out.data = output
+        out.size = outputSize
     }
 
     private fun computeAdler32(data: ByteArray, length: Int): Int {
         var s1 = 1L
         var s2 = 0L
-        for (i in 0 until length) {
-            s1 = (s1 + (data[i].toInt() and 0xFF)) % 65521L
-            s2 = (s2 + s1) % 65521L
+        var index = 0
+        while (index < length) {
+            val chunkEnd = minOf(index + ADLER_NMAX, length)
+            while (index < chunkEnd) {
+                s1 += (data[index++].toInt() and 0xFF)
+                s2 += s1
+            }
+            s1 %= ADLER_MOD
+            s2 %= ADLER_MOD
         }
         return ((s2 shl 16) or s1).toInt()
     }
 
     private class BitReader(
-        private val data: ByteArray,
-        private var byteOffset: Int,
-        private val endOffset: Int,
+        internal val data: ByteArray,
+        internal var byteOffset: Int,
+        internal val endOffset: Int,
     ) {
-        private var bitBuffer = 0
-        private var bitsInBuffer = 0
+        var bitBuffer: Long = 0L
+        var bitsInBuffer: Int = 0
+
+        fun fillBits() {
+            while (bitsInBuffer <= 32 && byteOffset + 4 <= endOffset) {
+                val chunk = (data[byteOffset].toLong() and 0xFFL) or
+                    ((data[byteOffset + 1].toLong() and 0xFFL) shl 8) or
+                    ((data[byteOffset + 2].toLong() and 0xFFL) shl 16) or
+                    ((data[byteOffset + 3].toLong() and 0xFFL) shl 24)
+                bitBuffer = bitBuffer or (chunk shl bitsInBuffer)
+                bitsInBuffer += 32
+                byteOffset += 4
+            }
+            while (bitsInBuffer <= 56 && byteOffset < endOffset) {
+                bitBuffer = bitBuffer or ((data[byteOffset++].toLong() and 0xFFL) shl bitsInBuffer)
+                bitsInBuffer += 8
+            }
+        }
+
+        fun consumeBits(n: Int) {
+            bitBuffer = bitBuffer ushr n
+            bitsInBuffer -= n
+        }
 
         fun readBits(n: Int): Int {
             if (n == 0) return 0
-            while (bitsInBuffer < n) {
-                if (byteOffset >= endOffset) {
+            if (bitsInBuffer < n) {
+                fillBits()
+                if (bitsInBuffer < n) {
                     throw IllegalArgumentException("Unexpected end of compressed stream")
                 }
-                bitBuffer = bitBuffer or ((data[byteOffset++].toInt() and 0xFF) shl bitsInBuffer)
-                bitsInBuffer += 8
             }
-            val result = bitBuffer and ((1 shl n) - 1)
-            bitBuffer = bitBuffer ushr n
-            bitsInBuffer -= n
+            val result = (bitBuffer and ((1L shl n) - 1L)).toInt()
+            consumeBits(n)
             return result
         }
 
         fun alignToByte() {
-            val unusedBytes = bitsInBuffer / 8
-            byteOffset -= unusedBytes
-            bitBuffer = 0
+            byteOffset -= (bitsInBuffer ushr 3)
+            bitBuffer = 0L
             bitsInBuffer = 0
         }
 
@@ -382,7 +586,7 @@ object ZlibInflater {
 
         fun readBytes(out: ByteArray, outOffset: Int, count: Int) {
             alignToByte()
-            if (byteOffset + count > endOffset) {
+            if (count > endOffset - byteOffset) {
                 throw IllegalArgumentException("Unexpected end of compressed stream")
             }
             data.copyInto(out, outOffset, byteOffset, byteOffset + count)
@@ -391,64 +595,145 @@ object ZlibInflater {
     }
 
     private class HuffmanTree(
-        codeLengths: IntArray
+        codeLengths: IntArray,
+        start: Int = 0,
+        count: Int = codeLengths.size,
     ) {
-        private val maxNodes = maxOf(64, codeLengths.size * 3)
-        private val left = IntArray(maxNodes) { -1 }
-        private val right = IntArray(maxNodes) { -1 }
-        private val symbol = IntArray(maxNodes) { -1 }
-        private var nodeCount = 1
+        private val maxLen: Int
+        private val lutBits: Int
+        val lut: IntArray
+        val lutMask: Long
+        val hasLongCodes: Boolean
+        private val blCount: IntArray?
+        private val firstCode: IntArray?
+        private val firstSymOffset: IntArray?
+        private val sortedSymbols: IntArray?
 
         init {
-            val maxLen = codeLengths.maxOrNull() ?: 0
-            if (maxLen > 0) {
-                val blCount = IntArray(maxLen + 1)
-                for (len in codeLengths) {
-                    if (len > 0) blCount[len]++
+            val end = start + count
+            var foundMaxLen = 0
+            var totalUsed = 0
+            for (i in start until end) {
+                val len = codeLengths[i]
+                if (len > 0) {
+                    totalUsed++
+                    if (len > foundMaxLen) foundMaxLen = len
                 }
-                val nextCode = IntArray(maxLen + 1)
+            }
+
+            maxLen = foundMaxLen
+            lutBits = if (foundMaxLen == 0) 1 else minOf(foundMaxLen, MAX_LUT_BITS)
+            val lutSize = 1 shl lutBits
+            lut = IntArray(lutSize)
+            lutMask = (lutSize - 1).toLong()
+            hasLongCodes = foundMaxLen > lutBits
+
+            if (foundMaxLen > 0) {
+                val counts = IntArray(foundMaxLen + 1)
+                for (i in start until end) {
+                    val len = codeLengths[i]
+                    if (len > 0) counts[len]++
+                }
+                val nextCode = IntArray(foundMaxLen + 1)
+                val firstCodes = if (hasLongCodes) IntArray(foundMaxLen + 1) else null
+                val offsets = if (hasLongCodes) IntArray(foundMaxLen + 1) else null
                 var code = 0
-                for (bits in 1..maxLen) {
-                    code = (code + blCount[bits - 1]) shl 1
+                var symOffset = 0
+                for (bits in 1..foundMaxLen) {
+                    code = (code + counts[bits - 1]) shl 1
                     nextCode[bits] = code
-                }
-                for (sym in codeLengths.indices) {
-                    val len = codeLengths[sym]
-                    if (len > 0) {
-                        val c = nextCode[len]++
-                        var curr = 0
-                        for (b in (len - 1) downTo 0) {
-                            val bit = (c ushr b) and 1
-                            if (bit == 0) {
-                                if (left[curr] == -1) {
-                                    require(nodeCount < maxNodes) { "Huffman tree node capacity exceeded" }
-                                    left[curr] = nodeCount++
-                                }
-                                curr = left[curr]
-                            } else {
-                                if (right[curr] == -1) {
-                                    require(nodeCount < maxNodes) { "Huffman tree node capacity exceeded" }
-                                    right[curr] = nodeCount++
-                                }
-                                curr = right[curr]
-                            }
-                        }
-                        symbol[curr] = sym
+                    if (hasLongCodes) {
+                        firstCodes!![bits] = code
+                        offsets!![bits] = symOffset
+                        symOffset += counts[bits]
                     }
                 }
+                val syms = if (hasLongCodes) IntArray(totalUsed) else null
+                val writePos = if (hasLongCodes) offsets!!.copyOf() else null
+                for (sym in 0 until count) {
+                    val len = codeLengths[start + sym]
+                    if (len > 0) {
+                        val c = nextCode[len]++
+                        if (len <= lutBits) {
+                            val rev = reverseBits(c, len)
+                            val entry = (sym shl 4) or len
+                            val step = 1 shl len
+                            var idx = rev
+                            while (idx < lutSize) {
+                                lut[idx] = entry
+                                idx += step
+                            }
+                        }
+                        if (hasLongCodes) {
+                            syms!![writePos!![len]++] = sym
+                        }
+                    }
+                }
+                blCount = if (hasLongCodes) counts else null
+                firstCode = firstCodes
+                firstSymOffset = offsets
+                sortedSymbols = syms
+            } else {
+                blCount = null
+                firstCode = null
+                firstSymOffset = null
+                sortedSymbols = null
             }
         }
 
         fun decode(reader: BitReader): Int {
-            var curr = 0
-            while (symbol[curr] == -1) {
-                val bit = reader.readBits(1)
-                curr = if (bit == 0) left[curr] else right[curr]
-                if (curr == -1) {
-                    throw IllegalArgumentException("Invalid Huffman code in stream")
+            if (reader.bitsInBuffer < lutBits) {
+                reader.fillBits()
+            }
+            if (reader.bitsInBuffer == 0) {
+                throw IllegalArgumentException("Unexpected end of compressed stream")
+            }
+            val entry = lut[(reader.bitBuffer and lutMask).toInt()]
+            if (entry != 0) {
+                val len = entry and 0xF
+                if (len > reader.bitsInBuffer) {
+                    throw IllegalArgumentException("Unexpected end of compressed stream")
+                }
+                reader.consumeBits(len)
+                return entry ushr 4
+            }
+            if (!hasLongCodes) {
+                throw IllegalArgumentException("Invalid Huffman code in stream")
+            }
+            return decodeSlow(reader)
+        }
+
+        fun decodeSlow(reader: BitReader): Int {
+            val counts = blCount!!
+            val fCodes = firstCode!!
+            val fOffsets = firstSymOffset!!
+            val syms = sortedSymbols!!
+            var code = 0
+            for (len in 1..maxLen) {
+                code = (code shl 1) or reader.readBits(1)
+                val countAtLen = counts[len]
+                if (countAtLen > 0) {
+                    val diff = code - fCodes[len]
+                    if (diff >= 0 && diff < countAtLen) {
+                        return syms[fOffsets[len] + diff]
+                    }
                 }
             }
-            return symbol[curr]
+            throw IllegalArgumentException("Invalid Huffman code in stream")
+        }
+
+        companion object {
+            private const val MAX_LUT_BITS = 10
+
+            private fun reverseBits(code: Int, len: Int): Int {
+                var c = code
+                var rev = 0
+                for (i in 0 until len) {
+                    rev = (rev shl 1) or (c and 1)
+                    c = c ushr 1
+                }
+                return rev
+            }
         }
     }
 }
