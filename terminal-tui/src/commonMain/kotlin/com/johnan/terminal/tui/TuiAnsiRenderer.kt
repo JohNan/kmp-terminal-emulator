@@ -17,7 +17,8 @@ class TuiAnsiRenderer {
     private var previousSurface: TuiSurface? = null
     private var previousCursorShape: CursorShape? = null
     private val transmittedImages = LinkedHashMap<Int, Long>()
-    private val transmittedVirtualPlacements = LinkedHashMap<Pair<Int, Int>, TerminalImagePlacement>()
+    private val transmittedVirtualPlacements = LinkedHashMap<Long, TerminalImagePlacement>()
+    private val activePlacementScratch = LinkedHashMap<Long, TerminalImagePlacement>()
     private val sb = StringBuilder(16384)
 
     /**
@@ -54,6 +55,27 @@ class TuiAnsiRenderer {
         appendKittyGraphicsUpdates(sb, surface)
 
         val prev = previousSurface!!
+        val rows = surface.rows
+        val cols = surface.cols
+        val curChars = surface.chars
+        val curCp = surface.codepoints
+        val curExtra = surface.extraClusterArray
+        val curFg = surface.fgRgbArray
+        val curBg = surface.bgRgbArray
+        val curStyle = surface.styleArray
+        val curUl = surface.underlineRgbArray
+        val curLink = surface.hyperlinkArray
+        val curKitty = surface.kittyPlaceholderInfoArray
+        val prevChars = prev.chars
+        val prevCp = prev.codepoints
+        val prevExtra = prev.extraClusterArray
+        val prevFg = prev.fgRgbArray
+        val prevBg = prev.bgRgbArray
+        val prevStyle = prev.styleArray
+        val prevUl = prev.underlineRgbArray
+        val prevLink = prev.hyperlinkArray
+        val prevKitty = prev.kittyPlaceholderInfoArray
+
         var currentFg = UNSET_COLOR
         var currentBg = UNSET_COLOR
         var currentStyle = -1
@@ -62,42 +84,55 @@ class TuiAnsiRenderer {
         var lastCursorRow = -1
         var lastCursorCol = -1
 
-        for (r in 0 until surface.rows) {
-            for (c in 0 until surface.cols) {
-                val char = surface.getChar(r, c)
-                val cp = surface.getCodepoint(r, c)
-                val extra = surface.getExtraCluster(r, c)
-                val fg = surface.getFgRgb(r, c)
-                val bg = surface.getBgRgb(r, c)
-                val style = surface.getStyle(r, c)
-                val ulRgb = surface.getUnderlineRgb(r, c)
-                val link = surface.getHyperlink(r, c)
-                val placeholderInfo = surface.getKittyPlaceholderInfo(r, c)
+        for (r in 0 until rows) {
+            var idx = r * cols
+            for (c in 0 until cols) {
+                val cellIdx = idx++
+                val char = curChars[cellIdx]
+                val cp = curCp[cellIdx]
+                val extra = curExtra[cellIdx]
+                val fg = curFg[cellIdx]
+                val bg = curBg[cellIdx]
+                val style = curStyle[cellIdx]
+                val ulRgb = curUl[cellIdx]
+                val link = curLink[cellIdx]
+                val placeholderInfo = curKitty[cellIdx]
 
                 val changed = isFull ||
-                    char != prev.getChar(r, c) ||
-                    cp != prev.getCodepoint(r, c) ||
-                    extra != prev.getExtraCluster(r, c) ||
-                    fg != prev.getFgRgb(r, c) ||
-                    bg != prev.getBgRgb(r, c) ||
-                    style != prev.getStyle(r, c) ||
-                    ulRgb != prev.getUnderlineRgb(r, c) ||
-                    link != prev.getHyperlink(r, c) ||
-                    placeholderInfo != prev.getKittyPlaceholderInfo(r, c)
+                    char != prevChars[cellIdx] ||
+                    cp != prevCp[cellIdx] ||
+                    (extra !== prevExtra[cellIdx] && extra != prevExtra[cellIdx]) ||
+                    fg != prevFg[cellIdx] ||
+                    bg != prevBg[cellIdx] ||
+                    style != prevStyle[cellIdx] ||
+                    ulRgb != prevUl[cellIdx] ||
+                    (link !== prevLink[cellIdx] && link != prevLink[cellIdx]) ||
+                    placeholderInfo != prevKitty[cellIdx]
 
                 if (changed) {
+                    if (!isFull) {
+                        prevChars[cellIdx] = char
+                        prevCp[cellIdx] = cp
+                        prevExtra[cellIdx] = extra
+                        prevFg[cellIdx] = fg
+                        prevBg[cellIdx] = bg
+                        prevStyle[cellIdx] = style
+                        prevUl[cellIdx] = ulRgb
+                        prevLink[cellIdx] = link
+                        prevKitty[cellIdx] = placeholderInfo
+                    }
                     if (cp == 0) continue
                     if (r != lastCursorRow || c != lastCursorCol) {
                         if (currentHyperlink != null) {
                             sb.append("\u001b]8;;\u001b\\")
                             currentHyperlink = null
                         }
-                        sb.append("\u001b[").append(r + 1).append(';').append(c + 1).append('H')
+                        appendCursorPos(sb, r + 1, c + 1)
                         lastCursorRow = r
                         lastCursorCol = c
                     }
 
-                    if (link != currentHyperlink) {
+                    if (link !== currentHyperlink && link != currentHyperlink) {
                         sb.append("\u001b]8;;").append(link ?: "").append("\u001b\\")
                         currentHyperlink = link
                     }
@@ -133,7 +168,7 @@ class TuiAnsiRenderer {
                     if (extra != null) {
                         sb.append(extra)
                     }
-                    val advance = if (c + 1 < surface.cols && surface.getCodepoint(r, c + 1) == 0) 2 else 1
+                    val advance = if (c + 1 < cols && curCp[cellIdx + 1] == 0) 2 else 1
                     lastCursorCol += advance
                 }
             }
@@ -148,7 +183,7 @@ class TuiAnsiRenderer {
         }
 
         // Position cursor (1-indexed)
-        sb.append("\u001b[").append(surface.cursorRow + 1).append(';').append(surface.cursorCol + 1).append('H')
+        appendCursorPos(sb, surface.cursorRow + 1, surface.cursorCol + 1)
 
         // Cursor shape (DECSCUSR)
         if (isFull || surface.cursorShape != previousCursorShape) {
@@ -169,7 +204,26 @@ class TuiAnsiRenderer {
 
         sb.append("\u001b[?2026l")
 
-        prev.copyFrom(surface)
+        if (isFull) {
+            prev.copyFrom(surface)
+        } else {
+            if (prev.kittyImages.isNotEmpty() || surface.kittyImages.isNotEmpty()) {
+                prev.kittyImages.clear()
+                if (surface.kittyImages.isNotEmpty()) {
+                    prev.kittyImages.putAll(surface.kittyImages)
+                }
+            }
+            if (prev.kittyVirtualPlacements.isNotEmpty() || surface.kittyVirtualPlacements.isNotEmpty()) {
+                prev.kittyVirtualPlacements.clear()
+                if (surface.kittyVirtualPlacements.isNotEmpty()) {
+                    prev.kittyVirtualPlacements.addAll(surface.kittyVirtualPlacements)
+                }
+            }
+            prev.cursorRow = surface.cursorRow
+            prev.cursorCol = surface.cursorCol
+            prev.cursorVisible = surface.cursorVisible
+            prev.cursorShape = surface.cursorShape
+        }
         return sb.toString()
     }
 
@@ -212,7 +266,7 @@ class TuiAnsiRenderer {
 
             if (ulRgb >= 0) {
                 sb.append(';')
-                appendTrueColorSgr(sb, 58, ulRgb)
+                appendTrueColorSgr(sb, "58;2;", ulRgb)
             }
             sb.append('m')
             return
@@ -247,7 +301,7 @@ class TuiAnsiRenderer {
         }
         if (ulRgb != prevUlRgb && ulRgb >= 0) {
             if (sb.length > paramStart) sb.append(';')
-            appendTrueColorSgr(sb, 58, ulRgb)
+            appendTrueColorSgr(sb, "58;2;", ulRgb)
         }
 
         if (sb.length > paramStart) {
@@ -281,27 +335,37 @@ class TuiAnsiRenderer {
         }
     }
 
+    private fun appendCursorPos(sb: StringBuilder, row1: Int, col1: Int) {
+        sb.append("\u001b[")
+        if (row1 in 0..255) sb.append(BYTE_STRINGS[row1]) else sb.append(row1)
+        sb.append(';')
+        if (col1 in 0..255) sb.append(BYTE_STRINGS[col1]) else sb.append(col1)
+        sb.append('H')
+    }
+
     private fun appendColorSgr(sb: StringBuilder, rgb: Int, isBackground: Boolean) {
         if (rgb < 0) {
             sb.append(if (isBackground) "49" else "39")
         } else {
-            appendTrueColorSgr(sb, if (isBackground) 48 else 38, rgb)
+            appendTrueColorSgr(sb, if (isBackground) "48;2;" else "38;2;", rgb)
         }
     }
 
-    private fun appendTrueColorSgr(sb: StringBuilder, sgrPrefix: Int, rgb: Int) {
-        sb.append(sgrPrefix)
-            .append(";2;")
-            .append((rgb shr 16) and 0xFF)
+    private fun appendTrueColorSgr(sb: StringBuilder, prefix: String, rgb: Int) {
+        sb.append(prefix)
+            .append(BYTE_STRINGS[(rgb shr 16) and 0xFF])
             .append(';')
-            .append((rgb shr 8) and 0xFF)
+            .append(BYTE_STRINGS[(rgb shr 8) and 0xFF])
             .append(';')
-            .append(rgb and 0xFF)
+            .append(BYTE_STRINGS[rgb and 0xFF])
     }
 
+    private fun packPlacementKey(imageId: Int, placementId: Int): Long =
+        (imageId.toLong() shl 32) or (placementId.toLong() and 0xFFFF_FFFFL)
+
     private fun appendKittyGraphicsUpdates(sb: StringBuilder, surface: TuiSurface) {
-        val activeImages = surface.getKittyImages()
-        val activePlacements = surface.getKittyVirtualPlacements()
+        val activeImages = surface.kittyImages
+        val activePlacements = surface.kittyVirtualPlacements
         if (activeImages.isEmpty() &&
             activePlacements.isEmpty() &&
             transmittedImages.isEmpty() &&
@@ -310,20 +374,21 @@ class TuiAnsiRenderer {
             return
         }
 
-        val activePlacementMap = if (activePlacements.isEmpty()) {
-            emptyMap()
+        val activePlacementMap: Map<Long, TerminalImagePlacement>
+        if (activePlacements.isEmpty()) {
+            activePlacementMap = emptyMap()
         } else {
-            LinkedHashMap<Pair<Int, Int>, TerminalImagePlacement>(activePlacements.size).apply {
-                for (i in 0 until activePlacements.size) {
-                    val p = activePlacements[i]
-                    this[p.imageId to p.placementId] = p
-                }
+            activePlacementScratch.clear()
+            for (i in 0 until activePlacements.size) {
+                val p = activePlacements[i]
+                activePlacementScratch[packPlacementKey(p.imageId, p.placementId)] = p
             }
+            activePlacementMap = activePlacementScratch
         }
 
         // a) Delete virtual placements no longer present on surface
         if (transmittedVirtualPlacements.isNotEmpty()) {
-            var deletedKeys: ArrayList<Pair<Int, Int>>? = null
+            var deletedKeys: ArrayList<Long>? = null
             for (key in transmittedVirtualPlacements.keys) {
                 if (key !in activePlacementMap) {
                     if (deletedKeys == null) deletedKeys = ArrayList()
@@ -334,13 +399,20 @@ class TuiAnsiRenderer {
                 for (i in 0 until deletedKeys.size) {
                     val key = deletedKeys[i]
                     if (transmittedVirtualPlacements.remove(key) == null) continue
-                    sb.append("\u001b_Ga=d,d=i,q=2,i=").append(key.first)
-                    if (key.second > 0) {
-                        sb.append(",p=").append(key.second)
+                    val imageId = (key ushr 32).toInt()
+                    val placementId = key.toInt()
+                    sb.append("\u001b_Ga=d,d=i,q=2,i=").append(imageId)
+                    if (placementId > 0) {
+                        sb.append(",p=").append(placementId)
                     }
                     sb.append("\u001b\\")
-                    if (key.second == 0) {
-                        transmittedVirtualPlacements.keys.removeAll { it.first == key.first }
+                    if (placementId == 0) {
+                        val iter = transmittedVirtualPlacements.keys.iterator()
+                        while (iter.hasNext()) {
+                            if ((iter.next() ushr 32).toInt() == imageId) {
+                                iter.remove()
+                            }
+                        }
                     }
                 }
             }
@@ -373,6 +445,10 @@ class TuiAnsiRenderer {
                 appendVirtualPlacement(sb, p)
                 transmittedVirtualPlacements[key] = p
             }
+        }
+
+        if (activePlacementScratch.isNotEmpty()) {
+            activePlacementScratch.clear()
         }
     }
 
@@ -447,5 +523,6 @@ class TuiAnsiRenderer {
         private const val STYLE_FLAGS_MASK = 0xFF
         private const val UNSET_COLOR = -2
         private const val KITTY_RAW_CHUNK_BYTES = 3072
+        private val BYTE_STRINGS = Array(256) { it.toString() }
     }
 }

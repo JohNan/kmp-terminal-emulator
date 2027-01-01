@@ -29,13 +29,19 @@ object TuiCellStyle {
     const val UNDERLINE_STYLE_SHIFT = 8
     const val UNDERLINE_STYLE_MASK = 0x7 shl 8
 
+    private val UNDERLINE_STYLES = UnderlineStyle.entries.toTypedArray()
+
     fun withUnderlineStyle(style: Int, underlineStyle: UnderlineStyle): Int =
         (style and UNDERLINE_STYLE_MASK.inv()) or ((underlineStyle.ordinal and 0x7) shl UNDERLINE_STYLE_SHIFT)
 
     fun getUnderlineStyle(style: Int): UnderlineStyle {
         val ord = (style and UNDERLINE_STYLE_MASK) ushr UNDERLINE_STYLE_SHIFT
-        val base = UnderlineStyle.entries.getOrElse(ord) {
-            if ((style and UNDERLINE) != 0) UnderlineStyle.SINGLE else UnderlineStyle.NONE
+        val base = if (ord in UNDERLINE_STYLES.indices) {
+            UNDERLINE_STYLES[ord]
+        } else if ((style and UNDERLINE) != 0) {
+            UnderlineStyle.SINGLE
+        } else {
+            UnderlineStyle.NONE
         }
         return if (base == UnderlineStyle.NONE && (style and UNDERLINE) != 0) {
             UnderlineStyle.SINGLE
@@ -43,6 +49,15 @@ object TuiCellStyle {
             base
         }
     }
+}
+
+private val PALETTE_256_RGB: IntArray = IntArray(256) { idx ->
+    TerminalColor.toRgbInt(
+        TerminalColor.buildPalette256(idx),
+        palette = null,
+        isDark = true,
+        isBackground = false,
+    )
 }
 
 /**
@@ -53,18 +68,19 @@ class TuiSurface(
     val rows: Int,
     val cols: Int,
 ) {
-    private val totalCells = rows * cols
-    private val chars = CharArray(totalCells)
-    private val codepoints = IntArray(totalCells)
-    private val fgRgbArray = IntArray(totalCells)
-    private val bgRgbArray = IntArray(totalCells)
-    private val styleArray = IntArray(totalCells)
-    private val underlineRgbArray = IntArray(totalCells) { -1 }
-    private val hyperlinkArray = arrayOfNulls<String>(totalCells)
-    private val extraClusterArray = arrayOfNulls<String>(totalCells)
-    private val kittyPlaceholderInfoArray = IntArray(totalCells)
-    private val kittyImages = LinkedHashMap<Int, TerminalImage>()
-    private val kittyVirtualPlacements = ArrayList<TerminalImagePlacement>()
+    internal val totalCells = rows * cols
+    internal val chars = CharArray(totalCells)
+    internal val codepoints = IntArray(totalCells)
+    internal val fgRgbArray = IntArray(totalCells)
+    internal val bgRgbArray = IntArray(totalCells)
+    internal val styleArray = IntArray(totalCells)
+    internal val underlineRgbArray = IntArray(totalCells) { -1 }
+    internal val hyperlinkArray = arrayOfNulls<String>(totalCells)
+    internal val extraClusterArray = arrayOfNulls<String>(totalCells)
+    internal val kittyPlaceholderInfoArray = IntArray(totalCells)
+    internal val kittyImages = LinkedHashMap<Int, TerminalImage>()
+    internal val kittyVirtualPlacements = ArrayList<TerminalImagePlacement>()
+    private val blitAnsiRgbScratch = IntArray(16)
 
     var cursorRow: Int = 0
     var cursorCol: Int = 0
@@ -200,12 +216,25 @@ class TuiSurface(
         bgRgb: Int,
         style: Int = TuiCellStyle.NONE,
     ) {
+        val startRow = maxOf(0, row)
         val endRow = minOf(rows, row + height)
+        val startCol = maxOf(0, col)
         val endCol = minOf(cols, col + width)
-        for (r in maxOf(0, row) until endRow) {
-            for (c in maxOf(0, col) until endCol) {
-                setCell(r, c, char, fgRgb, bgRgb, style)
-            }
+        if (startRow >= endRow || startCol >= endCol) return
+        val cp = char.code
+        val surfaceCols = cols
+        for (r in startRow until endRow) {
+            val rowStart = r * surfaceCols + startCol
+            val rowEnd = r * surfaceCols + endCol
+            chars.fill(char, rowStart, rowEnd)
+            codepoints.fill(cp, rowStart, rowEnd)
+            fgRgbArray.fill(fgRgb, rowStart, rowEnd)
+            bgRgbArray.fill(bgRgb, rowStart, rowEnd)
+            styleArray.fill(style, rowStart, rowEnd)
+            underlineRgbArray.fill(-1, rowStart, rowEnd)
+            hyperlinkArray.fill(null, rowStart, rowEnd)
+            extraClusterArray.fill(null, rowStart, rowEnd)
+            kittyPlaceholderInfoArray.fill(0, rowStart, rowEnd)
         }
     }
 
@@ -298,24 +327,89 @@ class TuiSurface(
         palette: TerminalPalette = TerminalPalette.DEFAULT,
         scrollOffset: Int = 0,
     ) {
-        val startLine = maxOf(0, state.scrollback.size - scrollOffset)
+        if (height <= 0 || width <= 0 || destRow >= rows || destCol >= cols) return
+        val rStart = if (destRow < 0) -destRow else 0
+        val cStart = if (destCol < 0) -destCol else 0
         val renderHeight = minOf(height, rows - destRow)
         val renderWidth = minOf(width, cols - destCol)
+        if (rStart >= renderHeight || cStart >= renderWidth) return
+
+        val sbList = state.scrollback
+        val sbSize = sbList.size
+        val visRows = state.rows
+        val visSize = visRows.size
+        val startLine = maxOf(0, sbSize - scrollOffset)
         var referencedKittyImageIds: HashSet<Int>? = null
 
-        for (r in 0 until renderHeight) {
+        val paletteBg = palette.background
+        val defaultFg = state.dynamicForegroundRgb ?: palette.foreground
+        val rawDefaultBg = state.dynamicBackgroundRgb ?: paletteBg
+        val defaultBg = if (rawDefaultBg == TerminalColor.TRANSPARENT_RGB) paletteBg else rawDefaultBg
+        val dynOverrides = state.dynamicPaletteOverrides
+        val hasDynOverrides = dynOverrides.isNotEmpty()
+        val ansiRgb = blitAnsiRgbScratch
+        for (i in 0 until 16) {
+            val overrideRgb = if (hasDynOverrides) dynOverrides[i] else null
+            ansiRgb[i] = overrideRgb ?: palette.getAnsiRgb(i)
+        }
+
+        val dstChars = chars
+        val dstCodepoints = codepoints
+        val dstFg = fgRgbArray
+        val dstBg = bgRgbArray
+        val dstStyle = styleArray
+        val dstUl = underlineRgbArray
+        val dstLink = hyperlinkArray
+        val dstExtra = extraClusterArray
+        val dstKitty = kittyPlaceholderInfoArray
+        val surfaceCols = cols
+
+        var lastFgColor: TerminalColor? = null
+        var lastBgColor: TerminalColor? = null
+        var lastReverse = false
+        var lastFgRgb = 0
+        var lastBgRgb = 0
+
+        for (r in rStart until renderHeight) {
             val lineIndex = startLine + r
             val terminalRow = when {
-                lineIndex < state.scrollback.size -> state.scrollback.getOrNull(lineIndex)
-                else -> state.rows.getOrNull(lineIndex - state.scrollback.size)
+                lineIndex < sbSize -> sbList[lineIndex]
+                else -> {
+                    val visIdx = lineIndex - sbSize
+                    if (visIdx < visSize) visRows[visIdx] else null
+                }
             }
+            val rowSize = terminalRow?.size ?: 0
+            var idx = (destRow + r) * surfaceCols + destCol + cStart
 
-            for (c in 0 until renderWidth) {
-                val cell = terminalRow?.getOrNull(c) ?: TerminalCell.EMPTY
-                val isPlaceholder = !cell.isWideSpacer && cell.codepoint == KITTY_PLACEHOLDER_CODEPOINT
-                val fg = if (isPlaceholder) {
+            for (c in cStart until renderWidth) {
+                val cell = if (terminalRow != null && c < rowSize) terminalRow[c] else TerminalCell.EMPTY
+                if (cell === TerminalCell.EMPTY) {
+                    dstChars[idx] = ' '
+                    dstCodepoints[idx] = ' '.code
+                    dstFg[idx] = defaultFg
+                    dstBg[idx] = defaultBg
+                    dstStyle[idx] = TuiCellStyle.NONE
+                    dstUl[idx] = -1
+                    dstLink[idx] = null
+                    dstExtra[idx] = null
+                    dstKitty[idx] = 0
+                    idx++
+                    continue
+                }
+
+                val isWideSpacer = cell.isWideSpacer
+                val rawCp = cell.codepoint
+                val isPlaceholder = !isWideSpacer && rawCp == KITTY_PLACEHOLDER_CODEPOINT
+                val rawFg = cell.foregroundColor
+                val rawBg = cell.backgroundColor
+                val rev = cell.reverse
+                val fg: Int
+                val bg: Int
+
+                if (isPlaceholder) {
                     val imageId = KittyUnicodePlaceholders.resolveImageId(
-                        cell.foregroundColor,
+                        rawFg,
                         cell.kittyPlaceholderInfo,
                     )
                     if (imageId > 0) {
@@ -323,64 +417,104 @@ class TuiSurface(
                             ?: HashSet<Int>().also { referencedKittyImageIds = it }
                         ids.add(imageId)
                     }
-                    imageId and 0x00FF_FFFF
-                } else {
-                    resolveBlitColor(
-                        cell.getEffectiveForegroundColor(),
-                        palette,
-                        state,
-                        isBackground = cell.reverse,
+                    fg = imageId and 0x00FF_FFFF
+                    bg = resolveBlitColorFast(
+                        color = if (rev) rawFg else rawBg,
+                        isBackground = !rev,
+                        defaultFg = defaultFg,
+                        defaultBg = defaultBg,
+                        palette = palette,
+                        paletteBg = paletteBg,
+                        ansiRgb = ansiRgb,
+                        dynOverrides = dynOverrides,
+                        hasDynOverrides = hasDynOverrides,
                     )
+                } else if (rawFg === lastFgColor && rawBg === lastBgColor && rev == lastReverse) {
+                    fg = lastFgRgb
+                    bg = lastBgRgb
+                } else {
+                    fg = resolveBlitColorFast(
+                        color = if (rev) rawBg else rawFg,
+                        isBackground = rev,
+                        defaultFg = defaultFg,
+                        defaultBg = defaultBg,
+                        palette = palette,
+                        paletteBg = paletteBg,
+                        ansiRgb = ansiRgb,
+                        dynOverrides = dynOverrides,
+                        hasDynOverrides = hasDynOverrides,
+                    )
+                    bg = resolveBlitColorFast(
+                        color = if (rev) rawFg else rawBg,
+                        isBackground = !rev,
+                        defaultFg = defaultFg,
+                        defaultBg = defaultBg,
+                        palette = palette,
+                        paletteBg = paletteBg,
+                        ansiRgb = ansiRgb,
+                        dynOverrides = dynOverrides,
+                        hasDynOverrides = hasDynOverrides,
+                    )
+                    lastFgColor = rawFg
+                    lastBgColor = rawBg
+                    lastReverse = rev
+                    lastFgRgb = fg
+                    lastBgRgb = bg
                 }
-                val bg = resolveBlitColor(
-                    cell.getEffectiveBackgroundColor(),
-                    palette,
-                    state,
-                    isBackground = !cell.reverse,
-                )
 
                 var style = TuiCellStyle.NONE
                 if (cell.bold) style = style or TuiCellStyle.BOLD
                 if (cell.dim) style = style or TuiCellStyle.DIM
                 if (cell.italic) style = style or TuiCellStyle.ITALIC
-                if (cell.underline) style = style or TuiCellStyle.UNDERLINE
+                if (cell.underline) {
+                    style = style or TuiCellStyle.UNDERLINE
+                    val ulStyle = cell.underlineStyle
+                    if (ulStyle != UnderlineStyle.NONE) {
+                        style = TuiCellStyle.withUnderlineStyle(style, ulStyle)
+                    }
+                }
                 if (cell.blink) style = style or TuiCellStyle.BLINK
                 if (cell.strikethrough) style = style or TuiCellStyle.STRIKETHROUGH
                 if (cell.overline) style = style or TuiCellStyle.OVERLINE
-                if (cell.underline && cell.underlineStyle != UnderlineStyle.NONE) {
-                    style = TuiCellStyle.withUnderlineStyle(style, cell.underlineStyle)
-                }
 
+                val ulColor = cell.underlineColor
                 val ulRgb = if (isPlaceholder) {
-                    val placementId = KittyUnicodePlaceholders.resolvePlacementId(cell.underlineColor)
+                    val placementId = KittyUnicodePlaceholders.resolvePlacementId(ulColor)
                     if (placementId > 0) (placementId and 0x00FF_FFFF) else -1
-                } else if (cell.underlineColor === TerminalColor.Default) {
+                } else if (ulColor === TerminalColor.Default) {
                     -1
                 } else {
-                    resolveBlitColor(cell.underlineColor, palette, state, isBackground = false)
+                    resolveBlitColorFast(
+                        color = ulColor,
+                        isBackground = false,
+                        defaultFg = defaultFg,
+                        defaultBg = defaultBg,
+                        palette = palette,
+                        paletteBg = paletteBg,
+                        ansiRgb = ansiRgb,
+                        dynOverrides = dynOverrides,
+                        hasDynOverrides = hasDynOverrides,
+                    )
                 }
 
-                val cp = if (cell.isWideSpacer) {
+                val cp = if (isWideSpacer) {
                     0
-                } else if (cell.codepoint <= 0) {
+                } else if (rawCp <= 0) {
                     ' '.code
                 } else {
-                    cell.codepoint
+                    rawCp
                 }
                 val ch = if (cp in 1..0xFFFF) cp.toChar() else ' '
-                setCell(
-                    destRow + r,
-                    destCol + c,
-                    ch,
-                    fg,
-                    bg,
-                    style,
-                    cp,
-                    underlineRgb = ulRgb,
-                    hyperlinkUrl = cell.hyperlinkUrl,
-                    extraCluster = if (cell.isWideSpacer) null else cell.extraCluster,
-                    kittyPlaceholderInfo = if (isPlaceholder) cell.kittyPlaceholderInfo else 0,
-                )
+                dstChars[idx] = ch
+                dstCodepoints[idx] = cp
+                dstFg[idx] = fg
+                dstBg[idx] = bg
+                dstStyle[idx] = style
+                dstUl[idx] = ulRgb
+                dstLink[idx] = cell.hyperlinkUrl
+                dstExtra[idx] = if (isWideSpacer) null else cell.extraCluster
+                dstKitty[idx] = if (isPlaceholder) cell.kittyPlaceholderInfo else 0
+                idx++
             }
         }
 
@@ -407,37 +541,42 @@ class TuiSurface(
         }
     }
 
-    private fun resolveBlitColor(
+    private fun resolveBlitColorFast(
         color: TerminalColor,
-        palette: TerminalPalette,
-        state: TerminalScreenState,
         isBackground: Boolean,
+        defaultFg: Int,
+        defaultBg: Int,
+        palette: TerminalPalette,
+        paletteBg: Int,
+        ansiRgb: IntArray,
+        dynOverrides: Map<Int, Int>,
+        hasDynOverrides: Boolean,
     ): Int {
-        val rgb = when (color) {
-            is TerminalColor.Default -> if (isBackground) {
-                state.dynamicBackgroundRgb ?: palette.background
-            } else {
-                state.dynamicForegroundRgb ?: palette.foreground
-            }
+        val rawRgb = when (color) {
+            is TerminalColor.Default -> if (isBackground) defaultBg else defaultFg
             is TerminalColor.Standard -> {
-                state.dynamicPaletteOverrides[color.code] ?: palette.getAnsiRgb(color.code)
+                val code = color.code
+                if (code in 0..15) {
+                    ansiRgb[code]
+                } else if (hasDynOverrides) {
+                    dynOverrides[code] ?: palette.getAnsiRgb(code)
+                } else {
+                    palette.getAnsiRgb(code)
+                }
             }
             is TerminalColor.Palette256 -> {
-                state.dynamicPaletteOverrides[color.code] ?: TerminalColor.toRgbInt(
-                    color,
-                    palette,
-                    isDark = true,
-                    isBackground = isBackground,
-                )
+                val code = color.code
+                if (hasDynOverrides) {
+                    dynOverrides[code] ?: if (code in 0..255) PALETTE_256_RGB[code] else 0xE0E0E0
+                } else if (code in 0..255) {
+                    PALETTE_256_RGB[code]
+                } else {
+                    0xE0E0E0
+                }
             }
-            is TerminalColor.Rgb -> TerminalColor.toRgbInt(
-                color,
-                palette,
-                isDark = true,
-                isBackground = isBackground,
-            )
+            is TerminalColor.Rgb -> ((color.r and 0xFF) shl 16) or ((color.g and 0xFF) shl 8) or (color.b and 0xFF)
         }
-        return if (isBackground && rgb == TerminalColor.TRANSPARENT_RGB) palette.background else rgb
+        return if (isBackground && rawRgb == TerminalColor.TRANSPARENT_RGB) paletteBg else rawRgb
     }
 
     /**
@@ -486,10 +625,10 @@ class TuiSurface(
         other.hyperlinkArray.copyInto(hyperlinkArray, 0, 0, count)
         other.extraClusterArray.copyInto(extraClusterArray, 0, 0, count)
         other.kittyPlaceholderInfoArray.copyInto(kittyPlaceholderInfoArray, 0, 0, count)
-        kittyImages.clear()
-        kittyImages.putAll(other.kittyImages)
-        kittyVirtualPlacements.clear()
-        kittyVirtualPlacements.addAll(other.kittyVirtualPlacements)
+        if (kittyImages.isNotEmpty()) kittyImages.clear()
+        if (other.kittyImages.isNotEmpty()) kittyImages.putAll(other.kittyImages)
+        if (kittyVirtualPlacements.isNotEmpty()) kittyVirtualPlacements.clear()
+        if (other.kittyVirtualPlacements.isNotEmpty()) kittyVirtualPlacements.addAll(other.kittyVirtualPlacements)
         cursorRow = other.cursorRow
         cursorCol = other.cursorCol
         cursorVisible = other.cursorVisible
