@@ -63,6 +63,14 @@ object SixelDecoder {
         0xCCCCCC, // 15: gray 80%
     )
 
+    private val DEFAULT_PALETTE_TEMPLATE: IntArray = IntArray(MAX_COLOR_REGISTERS) { i ->
+        if (i < VT340_DEFAULT_PALETTE.size) {
+            VT340_DEFAULT_PALETTE[i]
+        } else {
+            TerminalColor.get256Rgb(i and 0xFF)
+        }
+    }
+
     /**
      * Decodes a Sixel data stream (the payload after `q` up to `ST`).
      *
@@ -104,6 +112,7 @@ object SixelDecoder {
         }
 
         val palette = createDefaultPalette()
+        val paramBuf = IntArray(8)
         var activeColorReg = 0
         var curX = 0
         var curY = 0
@@ -127,16 +136,17 @@ object SixelDecoder {
                 }
                 '#' -> {
                     i++
-                    val (nextIdx, params) = parseParams(data, i)
-                    i = nextIdx
-                    if (params.isNotEmpty()) {
-                        val reg = params[0].coerceIn(0, MAX_COLOR_REGISTERS - 1)
+                    val packed = parseParamsInto(data, i, paramBuf)
+                    i = (packed ushr 32).toInt()
+                    val paramCount = packed.toInt()
+                    if (paramCount > 0) {
+                        val reg = paramBuf[0].coerceIn(0, MAX_COLOR_REGISTERS - 1)
                         activeColorReg = reg
-                        if (params.size >= 5) {
-                            val space = params[1]
-                            val px = params[2]
-                            val py = params[3]
-                            val pz = params[4]
+                        if (paramCount >= 5) {
+                            val space = paramBuf[1]
+                            val px = paramBuf[2]
+                            val py = paramBuf[3]
+                            val pz = paramBuf[4]
                             when (space) {
                                 1 -> palette[reg] = decHlsToRgb(px, py, pz)
                                 2 -> {
@@ -192,6 +202,7 @@ object SixelDecoder {
     )
 
     private fun measureBounds(data: String, maxBudgetBytes: Long): Bounds? {
+        val paramBuf = IntArray(8)
         var curX = 0L
         var curY = 0L
         var maxX = 0L
@@ -215,13 +226,14 @@ object SixelDecoder {
                 }
                 '"' -> {
                     i++
-                    val (nextIdx, params) = parseParams(data, i)
-                    i = nextIdx
-                    if (params.size >= 3 && params[2] > 0) {
-                        rasterW = maxOf(rasterW, params[2].toLong())
+                    val packed = parseParamsInto(data, i, paramBuf)
+                    i = (packed ushr 32).toInt()
+                    val paramCount = packed.toInt()
+                    if (paramCount >= 3 && paramBuf[2] > 0) {
+                        rasterW = maxOf(rasterW, paramBuf[2].toLong())
                     }
-                    if (params.size >= 4 && params[3] > 0) {
-                        rasterH = maxOf(rasterH, params[3].toLong())
+                    if (paramCount >= 4 && paramBuf[3] > 0) {
+                        rasterH = maxOf(rasterH, paramBuf[3].toLong())
                     }
                 }
                 '#' -> {
@@ -300,12 +312,12 @@ object SixelDecoder {
         }
     }
 
-    private fun parseParams(data: String, startIndex: Int): Pair<Int, List<Int>> {
-        val params = ArrayList<Int>(5)
+    private fun parseParamsInto(data: String, startIndex: Int, outParams: IntArray): Long {
         var i = startIndex
         val len = data.length
         var current = 0
         var hasDigit = false
+        var paramCount = 0
         while (i < len) {
             val ch = data[i]
             when {
@@ -315,7 +327,10 @@ object SixelDecoder {
                     i++
                 }
                 ch == ';' -> {
-                    params.add(if (hasDigit) current else 0)
+                    if (paramCount < outParams.size) {
+                        outParams[paramCount] = if (hasDigit) current else 0
+                    }
+                    paramCount++
                     current = 0
                     hasDigit = false
                     i++
@@ -323,10 +338,13 @@ object SixelDecoder {
                 else -> break
             }
         }
-        if (hasDigit || params.isNotEmpty()) {
-            params.add(if (hasDigit) current else 0)
+        if (hasDigit || paramCount > 0) {
+            if (paramCount < outParams.size) {
+                outParams[paramCount] = if (hasDigit) current else 0
+            }
+            paramCount++
         }
-        return i to params
+        return (i.toLong() shl 32) or (paramCount.toLong() and 0xFFFF_FFFFL)
     }
 
     private fun skipParams(data: String, startIndex: Int): Int {
@@ -343,16 +361,7 @@ object SixelDecoder {
         return i
     }
 
-    private fun createDefaultPalette(): IntArray {
-        val palette = IntArray(MAX_COLOR_REGISTERS)
-        for (i in VT340_DEFAULT_PALETTE.indices) {
-            palette[i] = VT340_DEFAULT_PALETTE[i]
-        }
-        for (i in VT340_DEFAULT_PALETTE.size until MAX_COLOR_REGISTERS) {
-            palette[i] = TerminalColor.get256Rgb(i and 0xFF)
-        }
-        return palette
-    }
+    private fun createDefaultPalette(): IntArray = DEFAULT_PALETTE_TEMPLATE.copyOf()
 
     /**
      * Converts DEC Sixel HLS (`hue` 0..360 where 0°=Blue, 120°=Red, 240°=Green;
@@ -371,13 +380,33 @@ object SixelDecoder {
         val hPrime = stdHue / 60.0
         val x = c * (1.0 - abs((hPrime % 2.0) - 1.0))
         val m = l - c / 2.0
-        val (r1, g1, b1) = when {
-            hPrime < 1.0 -> Triple(c, x, 0.0)
-            hPrime < 2.0 -> Triple(x, c, 0.0)
-            hPrime < 3.0 -> Triple(0.0, c, x)
-            hPrime < 4.0 -> Triple(0.0, x, c)
-            hPrime < 5.0 -> Triple(x, 0.0, c)
-            else -> Triple(c, 0.0, x)
+        val r1: Double
+        val g1: Double
+        val b1: Double
+        if (hPrime < 1.0) {
+            r1 = c
+            g1 = x
+            b1 = 0.0
+        } else if (hPrime < 2.0) {
+            r1 = x
+            g1 = c
+            b1 = 0.0
+        } else if (hPrime < 3.0) {
+            r1 = 0.0
+            g1 = c
+            b1 = x
+        } else if (hPrime < 4.0) {
+            r1 = 0.0
+            g1 = x
+            b1 = c
+        } else if (hPrime < 5.0) {
+            r1 = x
+            g1 = 0.0
+            b1 = c
+        } else {
+            r1 = c
+            g1 = 0.0
+            b1 = x
         }
         val r = ((r1 + m) * 255.0).roundToInt().coerceIn(0, 255)
         val g = ((g1 + m) * 255.0).roundToInt().coerceIn(0, 255)
