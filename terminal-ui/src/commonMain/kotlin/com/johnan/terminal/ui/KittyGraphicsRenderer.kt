@@ -11,6 +11,17 @@ import com.johnan.terminal.core.TerminalImage
 import com.johnan.terminal.core.TerminalImagePlacement
 import kotlin.math.roundToInt
 
+internal class TerminalBitmapCacheEntry(
+    var imageVersion: Long,
+    var pixelVersion: Long,
+    val pixelBuffer: ByteArray,
+    val widthPx: Int,
+    val heightPx: Int,
+    var imageBitmap: ImageBitmap,
+)
+
+private const val MAX_DIRTY_SAMPLE_ATTEMPTS = 8
+
 internal fun kittyFrameCacheKey(
     imageId: Int,
     frameIndex: Int,
@@ -83,7 +94,7 @@ internal fun DrawScope.drawKittyPlacement(
 internal fun DrawScope.drawKittyPlacementsPass(
     placements: List<TerminalImagePlacement>,
     images: Map<Int, TerminalImage>,
-    imageBitmapCache: Map<Long, Pair<Long, ImageBitmap>>,
+    imageBitmapCache: Map<Long, TerminalBitmapCacheEntry>,
     visibleFirst: Int,
     visibleLast: Int,
     cellWidth: Float,
@@ -103,8 +114,8 @@ internal fun DrawScope.drawKittyPlacementsPass(
         if (!matchesPass) continue
         if (p.anchorLine + p.rows - 1 < visibleFirst || p.anchorLine > visibleLast) continue
         val frameIdx = activeAnimationFrames?.get(p.imageId) ?: images[p.imageId]?.currentFrameIndex ?: 0
-        val bitmap = imageBitmapCache[kittyFrameCacheKey(p.imageId, frameIdx)]?.second
-            ?: imageBitmapCache[kittyFrameCacheKey(p.imageId, 0)]?.second
+        val bitmap = imageBitmapCache[kittyFrameCacheKey(p.imageId, frameIdx)]?.imageBitmap
+            ?: imageBitmapCache[kittyFrameCacheKey(p.imageId, 0)]?.imageBitmap
             ?: continue
         drawKittyPlacement(p, bitmap, cellWidth, cellHeight)
     }
@@ -117,7 +128,7 @@ internal fun DrawScope.drawKittyUnicodePlaceholdersRow(
     cellHeight: Float,
     images: Map<Int, TerminalImage>,
     placements: List<TerminalImagePlacement>,
-    imageBitmapCache: Map<Long, Pair<Long, ImageBitmap>>,
+    imageBitmapCache: Map<Long, TerminalBitmapCacheEntry>,
     activeAnimationFrames: Map<Int, Int>? = null,
 ) {
     if (images.isEmpty()) return
@@ -175,8 +186,8 @@ internal fun DrawScope.drawKittyUnicodePlaceholdersRow(
 
         val image = images[imageId] ?: continue
         val frameIdx = activeAnimationFrames?.get(imageId) ?: image.currentFrameIndex
-        val bitmap = imageBitmapCache[kittyFrameCacheKey(imageId, frameIdx)]?.second
-            ?: imageBitmapCache[kittyFrameCacheKey(imageId, 0)]?.second
+        val bitmap = imageBitmapCache[kittyFrameCacheKey(imageId, frameIdx)]?.imageBitmap
+            ?: imageBitmapCache[kittyFrameCacheKey(imageId, 0)]?.imageBitmap
             ?: continue
 
         // Look up matching virtual placement
@@ -249,40 +260,132 @@ internal fun DrawScope.drawKittyUnicodePlaceholdersRow(
 }
 
 internal fun syncImageBitmapCache(
-    imageBitmapCache: LinkedHashMap<Long, Pair<Long, ImageBitmap>>,
+    imageBitmapCache: LinkedHashMap<Long, TerminalBitmapCacheEntry>,
     images: Map<Int, TerminalImage>,
     activeAnimationFrames: Map<Int, Int>? = null,
     maxEntries: Int = 128,
+    scratch: TerminalBitmapScratch = TerminalBitmapScratch(),
+    createBitmap: (
+        image: TerminalImage,
+        frameIndex: Int,
+        scratch: TerminalBitmapScratch,
+    ) -> ImageBitmap? = ::createTerminalImageBitmap,
+    updateBitmap: (
+        existing: ImageBitmap,
+        image: TerminalImage,
+        frameIndex: Int,
+        dirtyX: Int,
+        dirtyY: Int,
+        dirtyW: Int,
+        dirtyH: Int,
+        scratch: TerminalBitmapScratch,
+    ) -> ImageBitmap? = ::updateTerminalImageBitmap,
 ) {
     for ((id, img) in images) {
         val maxFrameIdx = (img.totalFrameCount - 1).coerceAtLeast(0)
         val frameIdx = (activeAnimationFrames?.get(id) ?: img.currentFrameIndex).coerceIn(0, maxFrameIdx)
         val key = kittyFrameCacheKey(id, frameIdx)
+        val frameBytes = img.getFrameRgbaBytes(frameIdx)
+        val tracker = img.getFrameDirtyTracker(frameIdx)
         val cached = imageBitmapCache[key]
-        if (cached == null || cached.first != img.version) {
-            val decodeImage = if (frameIdx > 0 && frameIdx < img.totalFrameCount) {
-                TerminalImage(
-                    id = img.id,
+        if (cached != null &&
+            cached.pixelBuffer === frameBytes &&
+            cached.widthPx == img.widthPx &&
+            cached.heightPx == img.heightPx
+        ) {
+            if (cached.imageVersion == img.version && cached.pixelVersion == tracker.pixelVersion) {
+                continue
+            }
+            var observedPv = tracker.pixelVersion
+            var dirtyStatus = -1
+            var attempt = 0
+            while (attempt < MAX_DIRTY_SAMPLE_ATTEMPTS) {
+                val seq = tracker.beginRead()
+                if (seq >= 0L) {
+                    observedPv = tracker.pixelVersion
+                    dirtyStatus = tracker.computeDirtyBoundsInto(
+                        sincePixelVersion = cached.pixelVersion,
+                        targetPixelVersion = observedPv,
+                        outRect = scratch.dirtyRect,
+                    )
+                    if (tracker.endRead(seq)) {
+                        break
+                    }
+                }
+                dirtyStatus = -1
+                observedPv = tracker.pixelVersion
+                attempt++
+            }
+            when (dirtyStatus) {
+                0 -> {
+                    cached.imageVersion = img.version
+                }
+                1 -> {
+                    val updated = updateBitmap(
+                        cached.imageBitmap,
+                        img,
+                        frameIdx,
+                        scratch.dirtyRect[0],
+                        scratch.dirtyRect[1],
+                        scratch.dirtyRect[2],
+                        scratch.dirtyRect[3],
+                        scratch,
+                    )
+                    if (updated != null) {
+                        cached.imageBitmap = updated
+                        cached.imageVersion = img.version
+                        cached.pixelVersion = observedPv
+                    }
+                }
+                else -> {
+                    val updated = updateBitmap(
+                        cached.imageBitmap,
+                        img,
+                        frameIdx,
+                        0,
+                        0,
+                        img.widthPx,
+                        img.heightPx,
+                        scratch,
+                    )
+                    if (updated != null) {
+                        cached.imageBitmap = updated
+                        cached.imageVersion = img.version
+                        cached.pixelVersion = observedPv
+                    }
+                }
+            }
+        } else {
+            var observedPv = tracker.pixelVersion
+            val seq = tracker.beginRead()
+            if (seq >= 0L) {
+                observedPv = tracker.pixelVersion
+                tracker.endRead(seq)
+            }
+            val bmp = createBitmap(img, frameIdx, scratch)
+            if (bmp != null) {
+                imageBitmapCache[key] = TerminalBitmapCacheEntry(
+                    imageVersion = img.version,
+                    pixelVersion = observedPv,
+                    pixelBuffer = frameBytes,
                     widthPx = img.widthPx,
                     heightPx = img.heightPx,
-                    rgbaBytes = img.getFrameRgbaBytes(frameIdx),
-                    version = img.version,
+                    imageBitmap = bmp,
                 )
-            } else {
-                img
-            }
-            val bmp = createTerminalImageBitmap(decodeImage)
-            if (bmp != null) {
-                imageBitmapCache[key] = Pair(img.version, bmp)
             }
         }
     }
     val cacheIterator = imageBitmapCache.entries.iterator()
     while (cacheIterator.hasNext()) {
         val entry = cacheIterator.next()
+        val entryFrameIdx = (entry.key and 0xFFFF_FFFFL).toInt()
         val entryImageId = (entry.key ushr 32).toInt()
         val img = images[entryImageId]
-        if (img == null || entry.value.first != img.version) {
+        if (img == null ||
+            entryFrameIdx < 0 ||
+            entryFrameIdx >= img.totalFrameCount ||
+            entry.value.pixelBuffer !== img.getFrameRgbaBytes(entryFrameIdx)
+        ) {
             cacheIterator.remove()
         }
     }

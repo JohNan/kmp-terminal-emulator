@@ -1,5 +1,145 @@
 package com.johnan.terminal.core
 
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+
+/**
+ * Tracks in-place pixel mutations on a [TerminalImage] or [TerminalImageFrame] pixel buffer using
+ * a lock-free seqlock and a 16-entry power-of-2 dirty-rect ring buffer.
+ */
+@OptIn(ExperimentalAtomicApi::class)
+class TerminalImageDirtyTracker {
+    private val seqlock = AtomicLong(0L)
+    private val _pixelVersion = AtomicLong(0L)
+    private val sharedFlag = AtomicInt(0)
+
+    private val ringFrom = LongArray(RING_CAPACITY)
+    private val ringTo = LongArray(RING_CAPACITY)
+    private val ringX = IntArray(RING_CAPACITY)
+    private val ringY = IntArray(RING_CAPACITY)
+    private val ringW = IntArray(RING_CAPACITY)
+    private val ringH = IntArray(RING_CAPACITY)
+    private var ringWriteCount = 0L
+
+    val pixelVersion: Long
+        get() = _pixelVersion.load()
+
+    internal val isShared: Boolean
+        get() = sharedFlag.load() != 0
+
+    internal fun markShared() {
+        sharedFlag.store(1)
+    }
+
+    internal inline fun mutatePixels(
+        dirtyX: Int,
+        dirtyY: Int,
+        dirtyW: Int,
+        dirtyH: Int,
+        block: () -> Unit,
+    ): Long {
+        val prevSeq = seqlock.load()
+        seqlock.store(prevSeq + 1L)
+        try {
+            block()
+            val prevVersion = _pixelVersion.load()
+            val nextVersion = prevVersion + 1L
+            val slot = (ringWriteCount and RING_MASK.toLong()).toInt()
+            ringFrom[slot] = prevVersion
+            ringTo[slot] = nextVersion
+            ringX[slot] = dirtyX
+            ringY[slot] = dirtyY
+            ringW[slot] = dirtyW
+            ringH[slot] = dirtyH
+            ringWriteCount++
+            _pixelVersion.store(nextVersion)
+            return nextVersion
+        } finally {
+            seqlock.store(prevSeq + 2L)
+        }
+    }
+
+    /**
+     * Begins a lock-free seqlock read. Returns an even sequence number (>= 0) or `-1L` if the
+     * spin limit was exhausted while a writer held the lock.
+     */
+    fun beginRead(): Long {
+        var spins = 0
+        while (spins < MAX_READ_SPINS) {
+            val seq = seqlock.load()
+            if ((seq and 1L) == 0L) return seq
+            spins++
+        }
+        return -1L
+    }
+
+    /**
+     * Validates that no writer mutated the buffer since [startSeq] returned by [beginRead].
+     */
+    fun endRead(startSeq: Long): Boolean = startSeq >= 0L && seqlock.load() == startSeq
+
+    /**
+     * Computes the coalesced bounding dirty rectangle covering transitions from
+     * [sincePixelVersion] to [targetPixelVersion] into [outRect] (`[x, y, w, h]`).
+     *
+     * Callers must invoke this inside a [beginRead]/[endRead] epoch using the [targetPixelVersion]
+     * sampled inside the same epoch.
+     *
+     * @return `0` if unchanged, `1` if a contiguous dirty union was written to [outRect], or `-1`
+     *   if the ring buffer overflowed or is non-contiguous (caller must upload the full frame).
+     */
+    fun computeDirtyBoundsInto(
+        sincePixelVersion: Long,
+        targetPixelVersion: Long,
+        outRect: IntArray,
+    ): Int {
+        if (sincePixelVersion == targetPixelVersion) return 0
+        if (outRect.size < 4 || sincePixelVersion < 0L || targetPixelVersion < sincePixelVersion) return -1
+        val delta = targetPixelVersion - sincePixelVersion
+        val available = minOf(ringWriteCount, RING_CAPACITY.toLong())
+        if (delta <= 0L || delta > available) return -1
+
+        var minX = Int.MAX_VALUE
+        var minY = Int.MAX_VALUE
+        var maxX = Int.MIN_VALUE
+        var maxY = Int.MIN_VALUE
+        var expectedTo = targetPixelVersion
+        var hasNonEmpty = false
+
+        val count = delta.toInt()
+        for (i in 0 until count) {
+            val slot = ((ringWriteCount - 1L - i.toLong()) and RING_MASK.toLong()).toInt()
+            if (ringTo[slot] != expectedTo) return -1
+            expectedTo = ringFrom[slot]
+            val rw = ringW[slot]
+            val rh = ringH[slot]
+            if (rw > 0 && rh > 0) {
+                val rx = ringX[slot]
+                val ry = ringY[slot]
+                if (rx < minX) minX = rx
+                if (ry < minY) minY = ry
+                if (rx + rw > maxX) maxX = rx + rw
+                if (ry + rh > maxY) maxY = ry + rh
+                hasNonEmpty = true
+            }
+        }
+        if (expectedTo != sincePixelVersion) return -1
+        if (!hasNonEmpty) return 0
+        outRect[0] = minX
+        outRect[1] = minY
+        outRect[2] = maxX - minX
+        outRect[3] = maxY - minY
+        return 1
+    }
+
+    companion object {
+        internal const val RING_CAPACITY = 16
+        private const val RING_MASK = RING_CAPACITY - 1
+        private const val MAX_READ_SPINS = 64
+    }
+}
+
 /**
  * Image format codes defined in the Kitty Graphics Protocol.
  */
@@ -34,13 +174,29 @@ enum class KittyAnimationState {
  * @property rgbaBytes Raw decoded 32-bit RGBA pixel byte array.
  * @property gapMs Display duration for this frame in milliseconds before advancing.
  */
-class TerminalImageFrame(
+class TerminalImageFrame internal constructor(
     val frameNumber: Int,
     val widthPx: Int,
     val heightPx: Int,
     val rgbaBytes: ByteArray,
-    val gapMs: Int = 40,
+    val gapMs: Int,
+    val dirtyTracker: TerminalImageDirtyTracker,
 ) {
+    constructor(
+        frameNumber: Int,
+        widthPx: Int,
+        heightPx: Int,
+        rgbaBytes: ByteArray,
+        gapMs: Int = 40,
+    ) : this(
+        frameNumber = frameNumber,
+        widthPx = widthPx,
+        heightPx = heightPx,
+        rgbaBytes = rgbaBytes,
+        gapMs = gapMs,
+        dirtyTracker = TerminalImageDirtyTracker(),
+    )
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is TerminalImageFrame) return false
@@ -78,21 +234,53 @@ class TerminalImageFrame(
  * @property loopCount Kitty `v=` loop policy (`0` = default, `1` = infinite, `N > 1` = `N - 1` loops).
  * @property isTransient Kitty `N=1` transient usage hint for eviction priority under memory pressure.
  */
-class TerminalImage(
+class TerminalImage internal constructor(
     val id: Int,
-    val imageNumber: Int = 0,
+    val imageNumber: Int,
     val widthPx: Int,
     val heightPx: Int,
     val rgbaBytes: ByteArray,
-    val encodedPngBytes: ByteArray? = null,
-    val version: Long = 0L,
-    val frames: List<TerminalImageFrame> = emptyList(),
-    val rootGapMs: Int = 40,
-    val currentFrameIndex: Int = 0,
-    val animationState: KittyAnimationState = KittyAnimationState.STOPPED,
-    val loopCount: Int = 0,
-    val isTransient: Boolean = false,
+    val encodedPngBytes: ByteArray?,
+    val version: Long,
+    val frames: List<TerminalImageFrame>,
+    val rootGapMs: Int,
+    val currentFrameIndex: Int,
+    val animationState: KittyAnimationState,
+    val loopCount: Int,
+    val isTransient: Boolean,
+    private val rootDirtyTracker: TerminalImageDirtyTracker,
 ) {
+    constructor(
+        id: Int,
+        imageNumber: Int = 0,
+        widthPx: Int,
+        heightPx: Int,
+        rgbaBytes: ByteArray,
+        encodedPngBytes: ByteArray? = null,
+        version: Long = 0L,
+        frames: List<TerminalImageFrame> = emptyList(),
+        rootGapMs: Int = 40,
+        currentFrameIndex: Int = 0,
+        animationState: KittyAnimationState = KittyAnimationState.STOPPED,
+        loopCount: Int = 0,
+        isTransient: Boolean = false,
+    ) : this(
+        id = id,
+        imageNumber = imageNumber,
+        widthPx = widthPx,
+        heightPx = heightPx,
+        rgbaBytes = rgbaBytes,
+        encodedPngBytes = encodedPngBytes,
+        version = version,
+        frames = frames,
+        rootGapMs = rootGapMs,
+        currentFrameIndex = currentFrameIndex,
+        animationState = animationState,
+        loopCount = loopCount,
+        isTransient = isTransient,
+        rootDirtyTracker = TerminalImageDirtyTracker(),
+    )
+
     val totalFrameCount: Int get() = 1 + frames.size
 
     val byteSize: Int
@@ -111,12 +299,54 @@ class TerminalImage(
             frames[frameIndex - 1].rgbaBytes
         }
 
+    fun getFrameDirtyTracker(frameIndex: Int): TerminalImageDirtyTracker =
+        if (frameIndex <= 0 || frameIndex > frames.size) {
+            rootDirtyTracker
+        } else {
+            frames[frameIndex - 1].dirtyTracker
+        }
+
     fun getFrameGapMs(frameIndex: Int): Int =
         if (frameIndex <= 0 || frameIndex > frames.size) {
             rootGapMs
         } else {
             frames[frameIndex - 1].gapMs
         }
+
+    internal fun markPixelBuffersShared() {
+        rootDirtyTracker.markShared()
+        for (i in 0 until frames.size) {
+            frames[i].dirtyTracker.markShared()
+        }
+    }
+
+    internal fun copyWithInPlaceEdit(
+        rgbaBytes: ByteArray = this.rgbaBytes,
+        rootDirtyTracker: TerminalImageDirtyTracker = this.rootDirtyTracker,
+        frames: List<TerminalImageFrame> = this.frames,
+        rootGapMs: Int = this.rootGapMs,
+        currentFrameIndex: Int = this.currentFrameIndex,
+        animationState: KittyAnimationState = this.animationState,
+        loopCount: Int = this.loopCount,
+        version: Long = this.version,
+        isTransient: Boolean = this.isTransient,
+        clearEncodedPng: Boolean = false,
+    ): TerminalImage = TerminalImage(
+        id = id,
+        imageNumber = imageNumber,
+        widthPx = widthPx,
+        heightPx = heightPx,
+        rgbaBytes = rgbaBytes,
+        encodedPngBytes = if (clearEncodedPng || rgbaBytes !== this.rgbaBytes) null else encodedPngBytes,
+        version = version,
+        frames = frames,
+        rootGapMs = rootGapMs,
+        currentFrameIndex = currentFrameIndex,
+        animationState = animationState,
+        loopCount = loopCount,
+        isTransient = isTransient,
+        rootDirtyTracker = rootDirtyTracker,
+    )
 
     fun copyWithAnimation(
         rgbaBytes: ByteArray = this.rgbaBytes,
@@ -141,6 +371,7 @@ class TerminalImage(
         animationState = animationState,
         loopCount = loopCount,
         isTransient = isTransient,
+        rootDirtyTracker = if (rgbaBytes === this.rgbaBytes) rootDirtyTracker else TerminalImageDirtyTracker(),
     )
 
     override fun equals(other: Any?): Boolean {

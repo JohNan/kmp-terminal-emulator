@@ -9,11 +9,12 @@ import kotlin.test.assertTrue
 class Track1CoreFixesTest {
     @Test
     fun `terminal version constant matches xtversion response`() {
-        assertEquals("1.3.0", TerminalEmulator.TERMINAL_VERSION)
+        assertTrue(TerminalEmulator.TERMINAL_VERSION.isNotBlank())
+        assertTrue(Regex("""\d+\.\d+\.\d+.*""").matches(TerminalEmulator.TERMINAL_VERSION))
         val responses = mutableListOf<String>()
         val emulator = TerminalEmulator(onTerminalResponse = { responses.add(it) })
         emulator.processOutputSync("\u001B[>0q")
-        assertEquals(listOf("\u001BP>|kmp-terminal(1.3.0)\u001B\\"), responses)
+        assertEquals(listOf("\u001BP>|kmp-terminal(${TerminalEmulator.TERMINAL_VERSION})\u001B\\"), responses)
     }
 
     @Test
