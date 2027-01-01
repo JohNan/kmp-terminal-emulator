@@ -1,10 +1,20 @@
 package com.johnan.terminal.core.bench
 
+import com.johnan.terminal.core.Base64Codec
+import com.johnan.terminal.core.PngDecoder
+import com.johnan.terminal.core.ScreenBuffer
+import com.johnan.terminal.core.TerminalCell
 import com.johnan.terminal.core.TerminalEmulator
 import com.johnan.terminal.core.TerminalPalette
+import com.johnan.terminal.core.TerminalSelection
 import com.johnan.terminal.core.terminalConfig
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.lang.ref.Reference
 import java.util.Locale
+import java.util.zip.CRC32
+import java.util.zip.Deflater
+import kotlin.math.abs
 
 /**
  * Result of a single `terminal-core` microbenchmark workload.
@@ -32,6 +42,9 @@ object CoreBenchmarks {
         benchResizeReflow(quick),
         benchPackGrid(quick),
         benchScrollbackMemory(quick),
+        benchKittyPngDecode(quick),
+        benchSelectionExtract(quick),
+        benchUrlScan(quick),
     )
 
     private fun benchAsciiDense(quick: Boolean): CoreBenchResult {
@@ -393,6 +406,258 @@ object CoreBenchmarks {
             summary = summary,
             blackhole = sink or 1L,
         )
+    }
+
+    private fun benchKittyPngDecode(quick: Boolean): CoreBenchResult {
+        val size = if (quick) 64 else 256
+        val pngBytes = buildSyntheticRgbaPng(size)
+        val b64 = Base64Codec.encode(pngBytes)
+        val warmup = if (quick) 2 else 5
+        val measured = if (quick) 5 else 15
+        var sink = 0L
+
+        val samplesMs = measureRuns(warmup, measured) {
+            val raw = Base64Codec.decode(b64)
+            val decoded = PngDecoder.decode(raw)
+            sink = sink xor (
+                decoded.width.toLong() * 31L +
+                    decoded.height.toLong() * 17L +
+                    decoded.rgbaBytes[0].toLong() +
+                    decoded.rgbaBytes[decoded.rgbaBytes.size - 1].toLong()
+            )
+        }
+
+        val medianMs = percentile(samplesMs, 0.50)
+        val p95Ms = percentile(samplesMs, 0.95)
+        val summary = String.format(
+            Locale.US,
+            "%.2f ms/img (p95=%.2f ms, %dx%d RGBA)",
+            medianMs,
+            p95Ms,
+            size,
+            size,
+        )
+        return CoreBenchResult("core/kitty-png-decode", medianMs, p95Ms, summary, sink or 1L)
+    }
+
+    private fun benchSelectionExtract(quick: Boolean): CoreBenchResult {
+        val targetRows = if (quick) 1_000 else 10_000
+        val visibleRows = 24
+        val cols = 80
+        val totalLines = targetRows + visibleRows
+        val payload = StringBuilder(totalLines * 60)
+        for (i in 0 until totalLines) {
+            payload.append("Line-")
+            payload.append(i.toString().padStart(5, '0'))
+            payload.append(" benchmark scrollback extraction payload line")
+            if (i + 1 < totalLines) {
+                payload.append("\r\n")
+            }
+        }
+
+        val emulator = TerminalEmulator(
+            terminalConfig {
+                initialRows = visibleRows
+                initialCols = cols
+                maxScrollback = targetRows
+            },
+        ).apply { headlessMode = true }
+        emulator.processOutputSync(payload.toString())
+
+        val sb = emulator.getScreenBuffer()
+        val selection = TerminalSelection(
+            startRow = sb.scrollbackSize - 10,
+            startCol = 4,
+            endRow = sb.scrollbackSize - 6,
+            endCol = 60,
+        )
+        val warmup = if (quick) 2 else 10
+        val measured = if (quick) 5 else 30
+        var sink = 0L
+
+        val samplesMs = measureRuns(warmup, measured) {
+            val text = selection.extractText(sb)
+            sink = sink xor (
+                text.length.toLong() +
+                    (if (text.isNotEmpty()) text[0].code.toLong() else 0L)
+            )
+        }
+
+        val medianMs = percentile(samplesMs, 0.50)
+        val p95Ms = percentile(samplesMs, 0.95)
+        val summary = String.format(
+            Locale.US,
+            "%.1f us/extract (p95=%.1f us, %d scrollback rows)",
+            medianMs * 1000.0,
+            p95Ms * 1000.0,
+            sb.scrollbackSize,
+        )
+        return CoreBenchResult("core/selection-extract-10k", medianMs, p95Ms, summary, sink or 1L)
+    }
+
+    private fun benchUrlScan(quick: Boolean): CoreBenchResult {
+        val frameCount = 24
+        val rows = 48
+        val cols = 160
+        val frames = Array(frameCount) { f ->
+            Array(rows) { r ->
+                val line = if (r % 6 == 0) {
+                    "See https://github.com/JohNan/kmp-terminal-emulator/pull/132 for details " +
+                        "on frame $f row $r (ref=${f * rows + r})"
+                } else {
+                    "fun process(index: Int): Int { return index * 2 + 1 } // frame $f row $r"
+                }
+                Array(cols) { c ->
+                    TerminalCell.create(char = if (c < line.length) line[c] else ' ')
+                }
+            }
+        }
+
+        val warmup = if (quick) 5 else 30
+        val measured = if (quick) 10 else 100
+        var frameIdx = 0
+        var sink = 0L
+
+        val samplesMs = measureRuns(warmup, measured) {
+            val frame = frames[frameIdx]
+            frameIdx = (frameIdx + 1) % frameCount
+            var totalRanges = 0
+            for (r in 0 until rows) {
+                totalRanges += ScreenBuffer.getUrlRanges(frame[r]).size
+            }
+            sink = sink xor (totalRanges.toLong() + frameIdx.toLong())
+        }
+
+        val medianMs = percentile(samplesMs, 0.50)
+        val p95Ms = percentile(samplesMs, 0.95)
+        val summary = String.format(
+            Locale.US,
+            "%.1f us/frame (p95=%.1f us, 48x160 uncached)",
+            medianMs * 1000.0,
+            p95Ms * 1000.0,
+        )
+        return CoreBenchResult("core/url-scan-48x160", medianMs, p95Ms, summary, sink or 1L)
+    }
+
+    private fun buildSyntheticRgbaPng(size: Int): ByteArray {
+        val rowBytes = size * 4
+        val pixels = ByteArray(size * rowBytes)
+        for (y in 0 until size) {
+            val blockY = (y / 16) and 1
+            for (x in 0 until size) {
+                val blockX = (x / 16) and 1
+                val offset = y * rowBytes + x * 4
+                if ((blockX xor blockY) == 0) {
+                    pixels[offset] = ((x * 255) / size).toByte()
+                    pixels[offset + 1] = ((y * 255) / size).toByte()
+                    pixels[offset + 2] = (((x + y) * 127) / size).toByte()
+                    pixels[offset + 3] = 0xFF.toByte()
+                } else {
+                    val lx = x and 15
+                    val ly = y and 15
+                    pixels[offset] = (lx * 17).toByte()
+                    pixels[offset + 1] = (ly * 17).toByte()
+                    pixels[offset + 2] = ((lx xor ly) * 17).toByte()
+                    pixels[offset + 3] = (0xC0 + ((lx + ly) and 0x3F)).toByte()
+                }
+            }
+        }
+
+        val filtered = ByteArray(size * (1 + rowBytes))
+        var dst = 0
+        for (y in 0 until size) {
+            val filterType = y % 5
+            filtered[dst++] = filterType.toByte()
+            val rowStart = y * rowBytes
+            val prevRowStart = (y - 1) * rowBytes
+            for (x in 0 until rowBytes) {
+                val raw = pixels[rowStart + x].toInt() and 0xFF
+                val a = if (x >= 4) pixels[rowStart + x - 4].toInt() and 0xFF else 0
+                val b = if (y > 0) pixels[prevRowStart + x].toInt() and 0xFF else 0
+                val c = if (x >= 4 && y > 0) pixels[prevRowStart + x - 4].toInt() and 0xFF else 0
+                val filt = when (filterType) {
+                    0 -> raw
+                    1 -> raw - a
+                    2 -> raw - b
+                    3 -> raw - ((a + b) / 2)
+                    else -> raw - paeth(a, b, c)
+                } and 0xFF
+                filtered[dst++] = filt.toByte()
+            }
+        }
+
+        val deflater = Deflater(Deflater.DEFAULT_COMPRESSION)
+        val idat = try {
+            deflater.setInput(filtered)
+            deflater.finish()
+            val compressedOut = ByteArrayOutputStream(filtered.size / 2 + 64)
+            val buf = ByteArray(8192)
+            while (!deflater.finished()) {
+                val n = deflater.deflate(buf)
+                if (n > 0) {
+                    compressedOut.write(buf, 0, n)
+                }
+            }
+            compressedOut.toByteArray()
+        } finally {
+            deflater.end()
+        }
+
+        val ihdr = ByteArrayOutputStream(13).let { baos ->
+            DataOutputStream(baos).use { dos ->
+                dos.writeInt(size)
+                dos.writeInt(size)
+                dos.writeByte(8) // bit depth
+                dos.writeByte(6) // color type: RGBA
+                dos.writeByte(0) // compression
+                dos.writeByte(0) // filter
+                dos.writeByte(0) // interlace
+            }
+            baos.toByteArray()
+        }
+
+        val pngOut = ByteArrayOutputStream(idat.size + 128)
+        DataOutputStream(pngOut).use { dos ->
+            dos.write(
+                byteArrayOf(
+                    0x89.toByte(),
+                    0x50.toByte(),
+                    0x4E.toByte(),
+                    0x47.toByte(),
+                    0x0D.toByte(),
+                    0x0A.toByte(),
+                    0x1A.toByte(),
+                    0x0A.toByte(),
+                ),
+            )
+            writePngChunk(dos, "IHDR", ihdr)
+            writePngChunk(dos, "IDAT", idat)
+            writePngChunk(dos, "IEND", ByteArray(0))
+        }
+        return pngOut.toByteArray()
+    }
+
+    private fun writePngChunk(out: DataOutputStream, type: String, data: ByteArray) {
+        val typeBytes = type.toByteArray(Charsets.US_ASCII)
+        out.writeInt(data.size)
+        out.write(typeBytes)
+        out.write(data)
+        val crc = CRC32()
+        crc.update(typeBytes)
+        crc.update(data)
+        out.writeInt(crc.value.toInt())
+    }
+
+    private fun paeth(a: Int, b: Int, c: Int): Int {
+        val p = a + b - c
+        val pa = abs(p - a)
+        val pb = abs(p - b)
+        val pc = abs(p - c)
+        return when {
+            pa <= pb && pa <= pc -> a
+            pb <= pc -> b
+            else -> c
+        }
     }
 
     private fun buildColoredScrollbackPayload(totalLines: Int, cols: Int): ByteArray {

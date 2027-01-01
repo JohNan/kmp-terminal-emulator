@@ -90,3 +90,16 @@ publishing {
 tasks.withType<AbstractPublishToMaven>().configureEach {
     dependsOn(tasks.withType<Sign>())
 }
+
+tasks.register<JavaExec>("bench") {
+    group = "verification"
+    description =
+        "Run terminal-tui microbenchmarks (blitScreenState, full & 5%-dirty ANSI diff render)"
+    val jvmTestCompilation = kotlin.jvm().compilations.getByName("test")
+    classpath(
+        jvmTestCompilation.output.allOutputs,
+        jvmTestCompilation.runtimeDependencyFiles,
+    )
+    mainClass.set("com.johnan.terminal.tui.bench.TuiBenchmarkRunnerKt")
+    outputs.upToDateWhen { false }
+}

@@ -41,8 +41,8 @@ description = "Build native shared library and run the Rust CLI terminal demo"
 run = "./gradlew :terminal-core:linkReleaseSharedLinuxX64 && cargo run --manifest-path demo-rust/Cargo.toml"
 
 [tasks.bench]
-description = "Run terminal-core and terminal-ui JVM microbenchmarks"
-run = "./gradlew :terminal-core:bench :terminal-ui:bench --console=plain"
+description = "Run terminal-core, terminal-ui, and terminal-tui JVM microbenchmarks sequentially"
+run = "./gradlew :terminal-core:bench :terminal-ui:bench :terminal-tui:bench --no-parallel --console=plain"
 
 [tasks.typecheck-web]
 description = "Type-check and build the Vite + TypeScript web demo"
