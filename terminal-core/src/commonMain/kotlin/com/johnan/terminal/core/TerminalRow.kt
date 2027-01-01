@@ -7,9 +7,9 @@ package com.johnan.terminal.core
 internal class TerminalRow(
     val cols: Int
 ) {
-    internal val codepoints: IntArray = IntArray(cols) { ' '.code }
-    internal val fgRaw: IntArray = IntArray(cols) { TerminalColor.RAW_COLOR_DEFAULT }
-    internal val bgRaw: IntArray = IntArray(cols) { TerminalColor.RAW_COLOR_DEFAULT }
+    internal val codepoints: IntArray = IntArray(cols).apply { fill(' '.code) }
+    internal val fgRaw: IntArray = IntArray(cols).apply { fill(TerminalColor.RAW_COLOR_DEFAULT) }
+    internal val bgRaw: IntArray = IntArray(cols).apply { fill(TerminalColor.RAW_COLOR_DEFAULT) }
     internal val attrs: IntArray = IntArray(cols)
 
     internal var underlineColors: MutableMap<Int, Int>? = null
@@ -100,20 +100,32 @@ internal class TerminalRow(
     }
 
     internal fun appendExtraCodepoint(index: Int, codepoint: Int): Boolean {
-        val existing = extraClusters?.get(index) ?: ""
+        val existingMap = extraClusters
+        val existing = existingMap?.get(index)
+        val existingLen = existing?.length ?: 0
         val needed = if (codepoint <= 0xFFFF) 1 else 2
-        if (existing.length + needed > UnicodeWidth.MAX_EXTRA_CLUSTER_CHARS) {
+        if (existingLen + needed > UnicodeWidth.MAX_EXTRA_CLUSTER_CHARS) {
             return false
         }
-        val sb = StringBuilder(existing.length + needed)
-        sb.append(existing)
-        UnicodeWidth.appendCodepoint(sb, codepoint)
-        val oldIsDefault = isCellDefault(index)
-        val map = extraClusters ?: HashMap<Int, String>(4).also { extraClusters = it }
-        map[index] = sb.toString()
-        val newIsDefault = isCellDefault(index)
-        if (oldIsDefault != newIsDefault) {
-            if (newIsDefault) nonDefaultCells-- else nonDefaultCells++
+        val updated = if (existing == null && codepoint <= 0xFFFF) {
+            codepoint.toChar().toString()
+        } else {
+            val sb = StringBuilder(existingLen + needed)
+            if (existing != null) {
+                sb.append(existing)
+            }
+            UnicodeWidth.appendCodepoint(sb, codepoint)
+            sb.toString()
+        }
+        if (existing == null) {
+            val oldIsDefault = isCellDefault(index)
+            val map = existingMap ?: HashMap<Int, String>(4).also { extraClusters = it }
+            map[index] = updated
+            if (oldIsDefault) {
+                nonDefaultCells++
+            }
+        } else {
+            existingMap[index] = updated
         }
         return true
     }
@@ -219,8 +231,47 @@ internal class TerminalRow(
         if (startIndex == 0 && endIndex >= cols) {
             isWrapped = false
             wrappedForWideChar = false
+            if (nonDefaultCells == 0) return false
+            codepoints.fill(' '.code)
+            fgRaw.fill(TerminalColor.RAW_COLOR_DEFAULT)
+            bgRaw.fill(TerminalColor.RAW_COLOR_DEFAULT)
+            attrs.fill(0)
+            underlineColors = null
+            kittyPlaceholderInfos = null
+            hyperlinks = null
+            extraClusters = null
+            nonDefaultCells = 0
+            return true
         }
         if (nonDefaultCells == 0) return false
+
+        val ucMap = underlineColors
+        val kittyMap = kittyPlaceholderInfos
+        val hlMap = hyperlinks
+        val extraMap = extraClusters
+
+        if (ucMap == null && kittyMap == null && hlMap == null && extraMap == null) {
+            var changed = false
+            var nonDef = nonDefaultCells
+            val spaceCode = ' '.code
+            val defaultColor = TerminalColor.RAW_COLOR_DEFAULT
+            for (i in startIndex until endIndex) {
+                if (codepoints[i] != spaceCode ||
+                    fgRaw[i] != defaultColor ||
+                    bgRaw[i] != defaultColor ||
+                    attrs[i] != 0
+                ) {
+                    codepoints[i] = spaceCode
+                    fgRaw[i] = defaultColor
+                    bgRaw[i] = defaultColor
+                    attrs[i] = 0
+                    nonDef--
+                    changed = true
+                }
+            }
+            nonDefaultCells = nonDef
+            return changed
+        }
 
         var changed = false
         for (i in startIndex until endIndex) {
@@ -229,10 +280,10 @@ internal class TerminalRow(
                 fgRaw[i] = TerminalColor.RAW_COLOR_DEFAULT
                 bgRaw[i] = TerminalColor.RAW_COLOR_DEFAULT
                 attrs[i] = 0
-                underlineColors?.remove(i)
-                kittyPlaceholderInfos?.remove(i)
-                hyperlinks?.remove(i)
-                extraClusters?.remove(i)
+                ucMap?.remove(i)
+                kittyMap?.remove(i)
+                hlMap?.remove(i)
+                extraMap?.remove(i)
                 nonDefaultCells--
                 changed = true
             }
@@ -257,16 +308,61 @@ internal class TerminalRow(
         hyperlinkUrl: String? = null,
         extraCluster: String? = null,
     ): Boolean {
-        val normalizedExtra = extraCluster?.takeIf { it.isNotEmpty() }
-        val oldUc = underlineColors?.get(index) ?: TerminalColor.RAW_COLOR_DEFAULT
-        val oldKitty = kittyPlaceholderInfos?.get(index) ?: 0
-        val oldHl = hyperlinks?.get(index)
-        val oldExtra = extraClusters?.get(index)
+        val normalizedExtra = if (extraCluster != null && extraCluster.isNotEmpty()) extraCluster else null
+        val ucMap = underlineColors
+        val kittyMap = kittyPlaceholderInfos
+        val hlMap = hyperlinks
+        val extraMap = extraClusters
+        val defaultColor = TerminalColor.RAW_COLOR_DEFAULT
+        val spaceCode = ' '.code
 
-        if (codepoints[index] == codepoint &&
-            fgRaw[index] == fgRawColor &&
-            bgRaw[index] == bgRawColor &&
-            attrs[index] == packedAttrs &&
+        if (ucMap == null &&
+            kittyMap == null &&
+            hlMap == null &&
+            extraMap == null &&
+            underlineColorRaw == defaultColor &&
+            kittyInfo == 0 &&
+            hyperlinkUrl == null &&
+            normalizedExtra == null
+        ) {
+            val oldCp = codepoints[index]
+            val oldFg = fgRaw[index]
+            val oldBg = bgRaw[index]
+            val oldAttrs = attrs[index]
+            if (oldCp == codepoint &&
+                oldFg == fgRawColor &&
+                oldBg == bgRawColor &&
+                oldAttrs == packedAttrs
+            ) {
+                return false
+            }
+            val oldIsDefault =
+                oldCp == spaceCode && oldFg == defaultColor && oldBg == defaultColor && oldAttrs == 0
+            val newIsDefault =
+                codepoint == spaceCode && fgRawColor == defaultColor && bgRawColor == defaultColor && packedAttrs == 0
+            codepoints[index] = codepoint
+            fgRaw[index] = fgRawColor
+            bgRaw[index] = bgRawColor
+            attrs[index] = packedAttrs
+            if (oldIsDefault != newIsDefault) {
+                if (newIsDefault) nonDefaultCells-- else nonDefaultCells++
+            }
+            return true
+        }
+
+        val oldCp = codepoints[index]
+        val oldFg = fgRaw[index]
+        val oldBg = bgRaw[index]
+        val oldAttrs = attrs[index]
+        val oldUc = ucMap?.get(index) ?: defaultColor
+        val oldKitty = kittyMap?.get(index) ?: 0
+        val oldHl = hlMap?.get(index)
+        val oldExtra = extraMap?.get(index)
+
+        if (oldCp == codepoint &&
+            oldFg == fgRawColor &&
+            oldBg == bgRawColor &&
+            oldAttrs == packedAttrs &&
             oldUc == underlineColorRaw &&
             oldKitty == kittyInfo &&
             oldHl == hyperlinkUrl &&
@@ -275,57 +371,368 @@ internal class TerminalRow(
             return false
         }
 
-        val oldIsDefault = isCellDefault(index)
+        val oldIsDefault =
+            oldCp == spaceCode &&
+                oldFg == defaultColor &&
+                oldBg == defaultColor &&
+                oldAttrs == 0 &&
+                oldUc == defaultColor &&
+                oldKitty == 0 &&
+                oldHl == null &&
+                oldExtra == null
+
         codepoints[index] = codepoint
         fgRaw[index] = fgRawColor
         bgRaw[index] = bgRawColor
         attrs[index] = packedAttrs
 
-        if (underlineColorRaw == TerminalColor.RAW_COLOR_DEFAULT) {
-            underlineColors?.let { map ->
+        if (underlineColorRaw == defaultColor) {
+            ucMap?.let { map ->
                 map.remove(index)
                 if (map.isEmpty()) underlineColors = null
             }
         } else {
-            val map = underlineColors ?: HashMap<Int, Int>(4).also { underlineColors = it }
+            val map = ucMap ?: HashMap<Int, Int>(4).also { underlineColors = it }
             map[index] = underlineColorRaw
         }
 
         if (kittyInfo == 0) {
-            kittyPlaceholderInfos?.let { map ->
+            kittyMap?.let { map ->
                 map.remove(index)
                 if (map.isEmpty()) kittyPlaceholderInfos = null
             }
         } else {
-            val map = kittyPlaceholderInfos ?: HashMap<Int, Int>(4).also { kittyPlaceholderInfos = it }
+            val map = kittyMap ?: HashMap<Int, Int>(4).also { kittyPlaceholderInfos = it }
             map[index] = kittyInfo
         }
 
         if (hyperlinkUrl == null) {
-            hyperlinks?.let { map ->
+            hlMap?.let { map ->
                 map.remove(index)
                 if (map.isEmpty()) hyperlinks = null
             }
         } else {
-            val map = hyperlinks ?: HashMap<Int, String>(4).also { hyperlinks = it }
+            val map = hlMap ?: HashMap<Int, String>(4).also { hyperlinks = it }
             map[index] = hyperlinkUrl
         }
 
         if (normalizedExtra == null) {
-            extraClusters?.let { map ->
+            extraMap?.let { map ->
                 map.remove(index)
                 if (map.isEmpty()) extraClusters = null
             }
         } else {
-            val map = extraClusters ?: HashMap<Int, String>(4).also { extraClusters = it }
+            val map = extraMap ?: HashMap<Int, String>(4).also { extraClusters = it }
             map[index] = normalizedExtra
         }
 
-        val newIsDefault = isCellDefault(index)
+        val newIsDefault =
+            codepoint == spaceCode &&
+                fgRawColor == defaultColor &&
+                bgRawColor == defaultColor &&
+                packedAttrs == 0 &&
+                underlineColorRaw == defaultColor &&
+                kittyInfo == 0 &&
+                hyperlinkUrl == null &&
+                normalizedExtra == null
         if (oldIsDefault != newIsDefault) {
             if (newIsDefault) nonDefaultCells-- else nonDefaultCells++
         }
         return true
+    }
+
+    /**
+     * Writes a contiguous span of printable ASCII bytes (`0x20..0x7E`) directly into this row.
+     *
+     * @return true if any cell values changed.
+     */
+    internal fun writeAsciiBytes(
+        destCol: Int,
+        bytes: ByteArray,
+        srcStart: Int,
+        count: Int,
+        fgRawColor: Int,
+        bgRawColor: Int,
+        packedAttrs: Int,
+        underlineColorRaw: Int,
+        hyperlinkUrl: String?,
+    ): Boolean {
+        if (count <= 0) return false
+        val defaultColor = TerminalColor.RAW_COLOR_DEFAULT
+        val spaceCode = ' '.code
+        val cpArr = codepoints
+        val fgArr = fgRaw
+        val bgArr = bgRaw
+        val attrArr = attrs
+        val isStyleDefault = fgRawColor == defaultColor && bgRawColor == defaultColor && packedAttrs == 0
+
+        if (underlineColorRaw == defaultColor && hyperlinkUrl == null) {
+            if (nonDefaultCells == 0) {
+                val endCol = destCol + count
+                if (!isStyleDefault) {
+                    fgArr.fill(fgRawColor, destCol, endCol)
+                    bgArr.fill(bgRawColor, destCol, endCol)
+                    attrArr.fill(packedAttrs, destCol, endCol)
+                    for (k in 0 until count) {
+                        cpArr[destCol + k] = bytes[srcStart + k].toInt() and 0xFF
+                    }
+                    nonDefaultCells = count
+                    return true
+                }
+                var nonDef = 0
+                for (k in 0 until count) {
+                    val cp = bytes[srcStart + k].toInt() and 0xFF
+                    if (cp != spaceCode) {
+                        cpArr[destCol + k] = cp
+                        nonDef++
+                    }
+                }
+                if (nonDef > 0) {
+                    nonDefaultCells = nonDef
+                    return true
+                }
+                return false
+            }
+
+            if (underlineColors == null &&
+                kittyPlaceholderInfos == null &&
+                hyperlinks == null &&
+                extraClusters == null
+            ) {
+                var changed = false
+                var nonDef = nonDefaultCells
+                for (k in 0 until count) {
+                    val col = destCol + k
+                    val newCp = bytes[srcStart + k].toInt() and 0xFF
+                    val oldCp = cpArr[col]
+                    val oldFg = fgArr[col]
+                    val oldBg = bgArr[col]
+                    val oldAttr = attrArr[col]
+                    if (oldCp == newCp &&
+                        oldFg == fgRawColor &&
+                        oldBg == bgRawColor &&
+                        oldAttr == packedAttrs
+                    ) {
+                        continue
+                    }
+                    if ((oldAttr and ATTR_WIDE_MASK) != 0) {
+                        if ((oldAttr and ATTR_WIDE_SPACER) != 0 && col > 0) {
+                            val left = col - 1
+                            if (cpArr[left] != spaceCode ||
+                                fgArr[left] != defaultColor ||
+                                bgArr[left] != defaultColor ||
+                                attrArr[left] != 0
+                            ) {
+                                cpArr[left] = spaceCode
+                                fgArr[left] = defaultColor
+                                bgArr[left] = defaultColor
+                                attrArr[left] = 0
+                                nonDef--
+                            }
+                        }
+                        if ((oldAttr and ATTR_WIDE_CHAR) != 0 && col + 1 < cols) {
+                            val right = col + 1
+                            if (cpArr[right] != spaceCode ||
+                                fgArr[right] != defaultColor ||
+                                bgArr[right] != defaultColor ||
+                                attrArr[right] != 0
+                            ) {
+                                cpArr[right] = spaceCode
+                                fgArr[right] = defaultColor
+                                bgArr[right] = defaultColor
+                                attrArr[right] = 0
+                                nonDef--
+                            }
+                        }
+                    }
+                    val oldIsDefault =
+                        oldCp == spaceCode && oldFg == defaultColor && oldBg == defaultColor && oldAttr == 0
+                    val newIsDefault = isStyleDefault && newCp == spaceCode
+                    cpArr[col] = newCp
+                    fgArr[col] = fgRawColor
+                    bgArr[col] = bgRawColor
+                    attrArr[col] = packedAttrs
+                    if (oldIsDefault != newIsDefault) {
+                        if (newIsDefault) nonDef-- else nonDef++
+                    }
+                    changed = true
+                }
+                nonDefaultCells = nonDef
+                return changed
+            }
+        }
+
+        var changed = false
+        for (k in 0 until count) {
+            val col = destCol + k
+            val oldAttr = attrArr[col]
+            if ((oldAttr and ATTR_WIDE_SPACER) != 0 && col > 0) {
+                clearCells(col - 1, col)
+            }
+            if ((oldAttr and ATTR_WIDE_CHAR) != 0 && col + 1 < cols) {
+                clearCells(col + 1, col + 2)
+            }
+            if (setPrimitiveCell(
+                    index = col,
+                    codepoint = bytes[srcStart + k].toInt() and 0xFF,
+                    fgRawColor = fgRawColor,
+                    bgRawColor = bgRawColor,
+                    packedAttrs = packedAttrs,
+                    underlineColorRaw = underlineColorRaw,
+                    hyperlinkUrl = hyperlinkUrl,
+                )
+            ) {
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    /**
+     * Writes a contiguous span of printable ASCII characters (`0x20..0x7E`) directly into this row.
+     *
+     * @return true if any cell values changed.
+     */
+    internal fun writeAsciiChars(
+        destCol: Int,
+        text: CharSequence,
+        srcStart: Int,
+        count: Int,
+        fgRawColor: Int,
+        bgRawColor: Int,
+        packedAttrs: Int,
+        underlineColorRaw: Int,
+        hyperlinkUrl: String?,
+    ): Boolean {
+        if (count <= 0) return false
+        val defaultColor = TerminalColor.RAW_COLOR_DEFAULT
+        val spaceCode = ' '.code
+        val cpArr = codepoints
+        val fgArr = fgRaw
+        val bgArr = bgRaw
+        val attrArr = attrs
+        val isStyleDefault = fgRawColor == defaultColor && bgRawColor == defaultColor && packedAttrs == 0
+
+        if (underlineColorRaw == defaultColor && hyperlinkUrl == null) {
+            if (nonDefaultCells == 0) {
+                val endCol = destCol + count
+                if (!isStyleDefault) {
+                    fgArr.fill(fgRawColor, destCol, endCol)
+                    bgArr.fill(bgRawColor, destCol, endCol)
+                    attrArr.fill(packedAttrs, destCol, endCol)
+                    for (k in 0 until count) {
+                        cpArr[destCol + k] = text[srcStart + k].code
+                    }
+                    nonDefaultCells = count
+                    return true
+                }
+                var nonDef = 0
+                for (k in 0 until count) {
+                    val cp = text[srcStart + k].code
+                    if (cp != spaceCode) {
+                        cpArr[destCol + k] = cp
+                        nonDef++
+                    }
+                }
+                if (nonDef > 0) {
+                    nonDefaultCells = nonDef
+                    return true
+                }
+                return false
+            }
+
+            if (underlineColors == null &&
+                kittyPlaceholderInfos == null &&
+                hyperlinks == null &&
+                extraClusters == null
+            ) {
+                var changed = false
+                var nonDef = nonDefaultCells
+                for (k in 0 until count) {
+                    val col = destCol + k
+                    val newCp = text[srcStart + k].code
+                    val oldCp = cpArr[col]
+                    val oldFg = fgArr[col]
+                    val oldBg = bgArr[col]
+                    val oldAttr = attrArr[col]
+                    if (oldCp == newCp &&
+                        oldFg == fgRawColor &&
+                        oldBg == bgRawColor &&
+                        oldAttr == packedAttrs
+                    ) {
+                        continue
+                    }
+                    if ((oldAttr and ATTR_WIDE_MASK) != 0) {
+                        if ((oldAttr and ATTR_WIDE_SPACER) != 0 && col > 0) {
+                            val left = col - 1
+                            if (cpArr[left] != spaceCode ||
+                                fgArr[left] != defaultColor ||
+                                bgArr[left] != defaultColor ||
+                                attrArr[left] != 0
+                            ) {
+                                cpArr[left] = spaceCode
+                                fgArr[left] = defaultColor
+                                bgArr[left] = defaultColor
+                                attrArr[left] = 0
+                                nonDef--
+                            }
+                        }
+                        if ((oldAttr and ATTR_WIDE_CHAR) != 0 && col + 1 < cols) {
+                            val right = col + 1
+                            if (cpArr[right] != spaceCode ||
+                                fgArr[right] != defaultColor ||
+                                bgArr[right] != defaultColor ||
+                                attrArr[right] != 0
+                            ) {
+                                cpArr[right] = spaceCode
+                                fgArr[right] = defaultColor
+                                bgArr[right] = defaultColor
+                                attrArr[right] = 0
+                                nonDef--
+                            }
+                        }
+                    }
+                    val oldIsDefault =
+                        oldCp == spaceCode && oldFg == defaultColor && oldBg == defaultColor && oldAttr == 0
+                    val newIsDefault = isStyleDefault && newCp == spaceCode
+                    cpArr[col] = newCp
+                    fgArr[col] = fgRawColor
+                    bgArr[col] = bgRawColor
+                    attrArr[col] = packedAttrs
+                    if (oldIsDefault != newIsDefault) {
+                        if (newIsDefault) nonDef-- else nonDef++
+                    }
+                    changed = true
+                }
+                nonDefaultCells = nonDef
+                return changed
+            }
+        }
+
+        var changed = false
+        for (k in 0 until count) {
+            val col = destCol + k
+            val oldAttr = attrArr[col]
+            if ((oldAttr and ATTR_WIDE_SPACER) != 0 && col > 0) {
+                clearCells(col - 1, col)
+            }
+            if ((oldAttr and ATTR_WIDE_CHAR) != 0 && col + 1 < cols) {
+                clearCells(col + 1, col + 2)
+            }
+            if (setPrimitiveCell(
+                    index = col,
+                    codepoint = text[srcStart + k].code,
+                    fgRawColor = fgRawColor,
+                    bgRawColor = bgRawColor,
+                    packedAttrs = packedAttrs,
+                    underlineColorRaw = underlineColorRaw,
+                    hyperlinkUrl = hyperlinkUrl,
+                )
+            ) {
+                changed = true
+            }
+        }
+        return changed
     }
 
     /**
@@ -480,7 +887,95 @@ internal class TerminalRow(
         }
     }
 
-    fun copyOf(): Array<TerminalCell> = Array(cols) { i -> get(i) }
+    fun copyOf(): Array<TerminalCell> {
+        val cpArr = codepoints
+        val fgArr = fgRaw
+        val bgArr = bgRaw
+        val attrArr = attrs
+        val ucMap = underlineColors
+        val kittyMap = kittyPlaceholderInfos
+        val hlMap = hyperlinks
+        val extraMap = extraClusters
+        val defaultColor = TerminalColor.RAW_COLOR_DEFAULT
+        val spaceCode = ' '.code
+
+        var lastFgRaw = defaultColor
+        var lastFgColor: TerminalColor = TerminalColor.Default
+        var lastBgRaw = defaultColor
+        var lastBgColor: TerminalColor = TerminalColor.Default
+        var lastUcRaw = defaultColor
+        var lastUcColor: TerminalColor = TerminalColor.Default
+
+        return Array(cols) { i ->
+            val cp = cpArr[i]
+            val fg = fgArr[i]
+            val bg = bgArr[i]
+            val a = attrArr[i]
+            val uc = if (ucMap != null) ucMap[i] ?: defaultColor else defaultColor
+            val kitty = if (kittyMap != null) kittyMap[i] ?: 0 else 0
+            val hl = hlMap?.get(i)
+            val extra = extraMap?.get(i)
+
+            if (a == 0 &&
+                fg == defaultColor &&
+                bg == defaultColor &&
+                uc == defaultColor &&
+                kitty == 0 &&
+                hl == null &&
+                extra == null
+            ) {
+                if (cp == spaceCode) return@Array TerminalCell.EMPTY
+                if (cp in 0..127) return@Array TerminalCell.getCachedAscii(cp)
+            }
+
+            if (fg != lastFgRaw) {
+                lastFgRaw = fg
+                lastFgColor = TerminalColor.fromRawColorInt(fg)
+            }
+            if (bg != lastBgRaw) {
+                lastBgRaw = bg
+                lastBgColor = TerminalColor.fromRawColorInt(bg)
+            }
+            if (uc != lastUcRaw) {
+                lastUcRaw = uc
+                lastUcColor = TerminalColor.fromRawColorInt(uc)
+            }
+
+            val ch = if (cp in 0..0xFFFF) cp.toChar() else ' '
+            val isSpacer = (a and ATTR_WIDE_SPACER) != 0
+            val isWide = (a and ATTR_WIDE_CHAR) != 0
+            val styleOrd = (a and ATTR_UNDERLINE_STYLE_MASK) ushr ATTR_UNDERLINE_STYLE_SHIFT
+            val uStyle = UNDERLINE_STYLES.getOrElse(styleOrd) { UnderlineStyle.NONE }
+            val underline = (a and ATTR_UNDERLINE) != 0 || uStyle != UnderlineStyle.NONE
+
+            TerminalCell(
+                char = ch,
+                foregroundColor = lastFgColor,
+                backgroundColor = lastBgColor,
+                bold = (a and ATTR_BOLD) != 0,
+                italic = (a and ATTR_ITALIC) != 0,
+                underline = underline,
+                reverse = (a and ATTR_REVERSE) != 0,
+                dim = (a and ATTR_DIM) != 0,
+                blink = (a and ATTR_BLINK) != 0,
+                strikethrough = (a and ATTR_STRIKETHROUGH) != 0,
+                overline = (a and ATTR_OVERLINE) != 0,
+                conceal = (a and ATTR_CONCEAL) != 0,
+                codepoint = cp,
+                width = when {
+                    isSpacer -> 0
+                    isWide -> 2
+                    else -> 1
+                },
+                isWideSpacer = isSpacer,
+                underlineColor = lastUcColor,
+                kittyPlaceholderInfo = kitty,
+                underlineStyle = uStyle,
+                hyperlinkUrl = hl,
+                extraCluster = extra,
+            )
+        }
+    }
 
     fun copy(): TerminalRow {
         val copy = TerminalRow(cols)
@@ -527,6 +1022,7 @@ internal class TerminalRow(
         internal const val ATTR_CONCEAL: Int = TerminalEmulator.ATTR_CONCEAL
         internal const val ATTR_WIDE_CHAR: Int = TerminalEmulator.ATTR_WIDE_CHAR
         internal const val ATTR_WIDE_SPACER: Int = TerminalEmulator.ATTR_WIDE_SPACER
+        internal const val ATTR_WIDE_MASK: Int = ATTR_WIDE_CHAR or ATTR_WIDE_SPACER
         internal const val ATTR_UNDERLINE_STYLE_SHIFT: Int = TerminalEmulator.ATTR_UNDERLINE_STYLE_SHIFT
         internal const val ATTR_UNDERLINE_STYLE_MASK: Int = TerminalEmulator.ATTR_UNDERLINE_STYLE_MASK
 

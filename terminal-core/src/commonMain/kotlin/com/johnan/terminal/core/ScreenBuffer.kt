@@ -80,19 +80,12 @@ class ScreenBuffer(
         lastClusterCanAcceptSkinTone = false
     }
 
-    private var currentForeground: TerminalColor = TerminalColor.Default
-    private var currentBackground: TerminalColor = TerminalColor.Default
-    private var currentBold: Boolean = false
-    private var currentItalic: Boolean = false
-    private var currentUnderline: Boolean = false
-    private var currentUnderlineStyle: UnderlineStyle = UnderlineStyle.NONE
-    private var currentReverse: Boolean = false
-    private var currentDim: Boolean = false
-    private var currentBlink: Boolean = false
-    private var currentStrikethrough: Boolean = false
-    private var currentOverline: Boolean = false
-    private var currentConceal: Boolean = false
-    private var currentUnderlineColor: TerminalColor = TerminalColor.Default
+    private var currentFgRaw: Int = TerminalColor.RAW_COLOR_DEFAULT
+    private var currentBgRaw: Int = TerminalColor.RAW_COLOR_DEFAULT
+    private var currentUnderlineColorRaw: Int = TerminalColor.RAW_COLOR_DEFAULT
+    private var currentPackedAttrs: Int = 0
+
+    private var exposedScrollbackCount: Int = 0
 
     var currentHyperlinkUrl: String? = null
         private set
@@ -136,7 +129,9 @@ class ScreenBuffer(
         clone.buffer = if (isAlternateScreen) clone.alternateBuffer else clone.primaryBuffer
         clone.scrollTop = scrollTop
         clone.scrollBottom = scrollBottom
+        exposedScrollbackCount = scrollback.size
         clone.scrollback.addAll(scrollback)
+        clone.exposedScrollbackCount = scrollback.size
         clone.scrollbackVersion = scrollbackVersion
         clone.promptMarksVersion = promptMarksVersion
         clone.graphicsVersion = graphicsVersion
@@ -152,19 +147,10 @@ class ScreenBuffer(
         clone.lastClusterState = lastClusterState
         clone.lastClusterCanAcceptSkinTone = lastClusterCanAcceptSkinTone
         clone.tabStops = tabStops.copyOf()
-        clone.currentForeground = currentForeground
-        clone.currentBackground = currentBackground
-        clone.currentBold = currentBold
-        clone.currentItalic = currentItalic
-        clone.currentUnderline = currentUnderline
-        clone.currentUnderlineStyle = currentUnderlineStyle
-        clone.currentReverse = currentReverse
-        clone.currentDim = currentDim
-        clone.currentBlink = currentBlink
-        clone.currentStrikethrough = currentStrikethrough
-        clone.currentOverline = currentOverline
-        clone.currentConceal = currentConceal
-        clone.currentUnderlineColor = currentUnderlineColor
+        clone.currentFgRaw = currentFgRaw
+        clone.currentBgRaw = currentBgRaw
+        clone.currentUnderlineColorRaw = currentUnderlineColorRaw
+        clone.currentPackedAttrs = currentPackedAttrs
         clone.savedCursorRow = savedCursorRow
         clone.savedCursorCol = savedCursorCol
         clone.images.putAll(images)
@@ -251,6 +237,7 @@ class ScreenBuffer(
      */
     fun getScrollback(): List<Array<TerminalCell>> {
         if (scrollback.isEmpty()) return emptyList()
+        exposedScrollbackCount = scrollback.size
         val snapshotRows = ArrayList<TerminalRow>(scrollback.size)
         snapshotRows.addAll(scrollback)
         return LazyScrollbackList(snapshotRows)
@@ -571,6 +558,56 @@ class ScreenBuffer(
      * supporting fullwidth/CJK/emoji characters and handling DECAWM auto-wrap.
      */
     fun writeCodepoint(codepoint: Int) {
+        if (codepoint in 0x20..0x7E) {
+            if (pendingWrap) {
+                buffer[cursorRow].isWrapped = true
+                cursorCol = 0
+                cursorRow++
+                if (cursorRow > scrollBottom) {
+                    scrollUp()
+                    cursorRow = scrollBottom
+                } else if (cursorRow >= rows) {
+                    cursorRow = rows - 1
+                }
+                pendingWrap = false
+            }
+
+            if (cursorRow in 0 until rows && cursorCol in 0 until cols) {
+                val writtenCol = cursorCol
+                val row = buffer[cursorRow]
+                val oldAttr = row.attrs[writtenCol]
+                if ((oldAttr and TerminalRow.ATTR_WIDE_MASK) != 0) {
+                    cleanPairedHalf(row, writtenCol)
+                }
+                if (row.setPrimitiveCell(
+                        index = writtenCol,
+                        codepoint = codepoint,
+                        fgRawColor = currentFgRaw,
+                        bgRawColor = currentBgRaw,
+                        packedAttrs = currentPackedAttrs,
+                        underlineColorRaw = currentUnderlineColorRaw,
+                        hyperlinkUrl = currentHyperlinkUrl,
+                    )
+                ) {
+                    row.incrementVersion()
+                }
+                lastClusterRow = cursorRow
+                lastClusterCol = writtenCol
+                lastSignificantCodepoint = codepoint
+                lastClusterCanAcceptSkinTone = false
+                lastClusterState = CLUSTER_NORMAL
+            }
+
+            cursorCol++
+            if (cursorCol >= cols) {
+                if (autoWrapMode) {
+                    pendingWrap = true
+                }
+                cursorCol = cols - 1
+            }
+            return
+        }
+
         val w = UnicodeWidth.wcwidth(codepoint)
         if (w <= 0) {
             val diagIdx = KittyUnicodePlaceholders.diacriticToIndex(codepoint)
@@ -732,23 +769,11 @@ class ScreenBuffer(
                 cleanPairedHalf(row, writtenCol + 1)
             }
 
-            val fgRawColor = TerminalColor.toRawColorInt(currentForeground)
-            val bgRawColor = TerminalColor.toRawColorInt(currentBackground)
-            val ucRawColor = TerminalColor.toRawColorInt(currentUnderlineColor)
-            val primaryAttrs = TerminalRow.packAttrs(
-                bold = currentBold,
-                italic = currentItalic,
-                underline = currentUnderline,
-                reverse = currentReverse,
-                dim = currentDim,
-                blink = currentBlink,
-                strikethrough = currentStrikethrough,
-                overline = currentOverline,
-                conceal = currentConceal,
-                width = w,
-                isWideSpacer = false,
-                underlineStyle = currentUnderlineStyle,
-            )
+            val fgRawColor = currentFgRaw
+            val bgRawColor = currentBgRaw
+            val ucRawColor = currentUnderlineColorRaw
+            val baseAttrs = currentPackedAttrs
+            val primaryAttrs = if (w == 2) baseAttrs or TerminalRow.ATTR_WIDE_CHAR else baseAttrs
             var changed = row.setPrimitiveCell(
                 index = writtenCol,
                 codepoint = codepoint,
@@ -760,20 +785,7 @@ class ScreenBuffer(
             )
 
             if (w == 2 && writtenCol + 1 < cols) {
-                val spacerAttrs = TerminalRow.packAttrs(
-                    bold = currentBold,
-                    italic = currentItalic,
-                    underline = currentUnderline,
-                    reverse = currentReverse,
-                    dim = currentDim,
-                    blink = currentBlink,
-                    strikethrough = currentStrikethrough,
-                    overline = currentOverline,
-                    conceal = currentConceal,
-                    width = 0,
-                    isWideSpacer = true,
-                    underlineStyle = currentUnderlineStyle,
-                )
+                val spacerAttrs = baseAttrs or TerminalRow.ATTR_WIDE_SPACER
                 if (row.setPrimitiveCell(
                         index = writtenCol + 1,
                         codepoint = ' '.code,
@@ -950,6 +962,86 @@ class ScreenBuffer(
     }
 
     /**
+     * Writes a contiguous span of printable ASCII bytes (`0x20..0x7E`) directly into the screen buffer
+     * without decoding to a UTF-16 [String].
+     */
+    internal fun writeAsciiBytes(bytes: ByteArray, start: Int, end: Int) {
+        if (end <= start) return
+        var lastWrittenRow = -1
+        var lastWrittenCol = -1
+        var i = start
+        val fgRawColor = currentFgRaw
+        val bgRawColor = currentBgRaw
+        val ucRawColor = currentUnderlineColorRaw
+        val packedAttrs = currentPackedAttrs
+        val hl = currentHyperlinkUrl
+
+        while (i < end) {
+            if (pendingWrap) {
+                buffer[cursorRow].isWrapped = true
+                cursorCol = 0
+                cursorRow++
+                if (cursorRow > scrollBottom) {
+                    scrollUp()
+                    cursorRow = scrollBottom
+                } else if (cursorRow >= rows) {
+                    cursorRow = rows - 1
+                }
+                pendingWrap = false
+            }
+
+            if (cursorRow < 0 || cursorRow >= rows) {
+                cursorRow = cursorRow.coerceIn(0, rows - 1)
+            }
+            if (cursorCol >= cols) cursorCol = cols - 1
+            if (cursorCol < 0) cursorCol = 0
+
+            val space = cols - cursorCol
+            val remaining = end - i
+            val count = minOf(space, remaining)
+
+            val currentRow = buffer[cursorRow]
+            if (currentRow.writeAsciiBytes(
+                    destCol = cursorCol,
+                    bytes = bytes,
+                    srcStart = i,
+                    count = count,
+                    fgRawColor = fgRawColor,
+                    bgRawColor = bgRawColor,
+                    packedAttrs = packedAttrs,
+                    underlineColorRaw = ucRawColor,
+                    hyperlinkUrl = hl,
+                )
+            ) {
+                currentRow.incrementVersion()
+            }
+
+            if (count > 0) {
+                lastWrittenRow = cursorRow
+                lastWrittenCol = cursorCol + count - 1
+            }
+
+            cursorCol += count
+            i += count
+
+            if (cursorCol >= cols) {
+                if (autoWrapMode) {
+                    pendingWrap = true
+                }
+                cursorCol = cols - 1
+            }
+        }
+
+        if (lastWrittenRow in 0 until rows && lastWrittenCol in 0 until cols) {
+            lastClusterRow = lastWrittenRow
+            lastClusterCol = lastWrittenCol
+            lastSignificantCodepoint = bytes[end - 1].toInt() and 0xFF
+            lastClusterState = CLUSTER_NORMAL
+            lastClusterCanAcceptSkinTone = false
+        }
+    }
+
+    /**
      * Writes a batch of characters sequentially starting at cursor position with active attributes.
      */
     fun writeText(text: CharSequence) {
@@ -986,6 +1078,12 @@ class ScreenBuffer(
         var lastWrittenRow = -1
         var lastWrittenCol = -1
         var i = 0
+        val fgRawColor = currentFgRaw
+        val bgRawColor = currentBgRaw
+        val ucRawColor = currentUnderlineColorRaw
+        val packedAttrs = currentPackedAttrs
+        val hl = currentHyperlinkUrl
+
         while (i < len) {
             if (pendingWrap) {
                 buffer[cursorRow].isWrapped = true
@@ -1011,44 +1109,19 @@ class ScreenBuffer(
             val remaining = len - i
             val count = minOf(space, remaining)
 
-            val fgRawColor = TerminalColor.toRawColorInt(currentForeground)
-            val bgRawColor = TerminalColor.toRawColorInt(currentBackground)
-            val ucRawColor = TerminalColor.toRawColorInt(currentUnderlineColor)
-            val hl = currentHyperlinkUrl
-            val packedAttrs = TerminalRow.packAttrs(
-                bold = currentBold,
-                italic = currentItalic,
-                underline = currentUnderline,
-                reverse = currentReverse,
-                dim = currentDim,
-                blink = currentBlink,
-                strikethrough = currentStrikethrough,
-                overline = currentOverline,
-                conceal = currentConceal,
-                width = 1,
-                isWideSpacer = false,
-                underlineStyle = currentUnderlineStyle,
-            )
-
             val currentRow = buffer[cursorRow]
-            var changed = false
-            for (k in 0 until count) {
-                val col = cursorCol + k
-                cleanPairedHalf(currentRow, col)
-                if (currentRow.setPrimitiveCell(
-                        index = col,
-                        codepoint = text[i + k].code,
-                        fgRawColor = fgRawColor,
-                        bgRawColor = bgRawColor,
-                        packedAttrs = packedAttrs,
-                        underlineColorRaw = ucRawColor,
-                        hyperlinkUrl = hl,
-                    )
-                ) {
-                    changed = true
-                }
-            }
-            if (changed) {
+            if (currentRow.writeAsciiChars(
+                    destCol = cursorCol,
+                    text = text,
+                    srcStart = i,
+                    count = count,
+                    fgRawColor = fgRawColor,
+                    bgRawColor = bgRawColor,
+                    packedAttrs = packedAttrs,
+                    underlineColorRaw = ucRawColor,
+                    hyperlinkUrl = hl,
+                )
+            ) {
                 currentRow.incrementVersion()
             }
 
@@ -1162,6 +1235,7 @@ class ScreenBuffer(
         if (scrollback.isEmpty()) return
         val removed = scrollback.size
         scrollback.clear()
+        exposedScrollbackCount = 0
         scrollbackVersion++
         if (primaryPlacements.isNotEmpty()) {
             val iter = primaryPlacements.listIterator()
@@ -1317,11 +1391,29 @@ class ScreenBuffer(
                     promptMarksVersion++
                 }
                 if (maxScrollback > 0) {
+                    var recycledRow: TerminalRow? = null
                     if (scrollback.size >= maxScrollback) {
-                        scrollback.removeFirst()
+                        val evicted = scrollback.removeFirst()
+                        if (exposedScrollbackCount > 0) {
+                            exposedScrollbackCount--
+                        } else if (evicted.cols == cols) {
+                            evicted.clearCells(0, cols)
+                            evicted.cachedSnapshot = null
+                            evicted.cachedSnapshotVersion = -1
+                            evicted.incrementVersion()
+                            recycledRow = evicted
+                        }
                     }
-                    scrollback.addLast(buffer[scrollTop].copy())
+                    val topRow = buffer[scrollTop]
+                    topRow.cachedSnapshot = null
+                    topRow.cachedSnapshotVersion = -1
+                    scrollback.addLast(topRow)
                     scrollbackVersion++
+                    for (row in scrollTop until scrollBottom) {
+                        buffer[row] = buffer[row + 1]
+                    }
+                    buffer[scrollBottom] = recycledRow ?: TerminalRow(cols)
+                    return
                 }
             }
         }
@@ -1355,6 +1447,130 @@ class ScreenBuffer(
         buffer[scrollTop] = bottomRow
     }
 
+    internal fun setForegroundRaw(raw: Int) {
+        currentFgRaw = raw
+    }
+
+    internal fun setBackgroundRaw(raw: Int) {
+        currentBgRaw = raw
+    }
+
+    internal fun setUnderlineColorRaw(raw: Int) {
+        currentUnderlineColorRaw = raw
+    }
+
+    internal fun setAttrBit(bit: Int) {
+        currentPackedAttrs = currentPackedAttrs or bit
+    }
+
+    internal fun clearAttrBit(bit: Int) {
+        currentPackedAttrs = currentPackedAttrs and bit.inv()
+    }
+
+    internal fun applySgrNoSubParams(values: IntArray, count: Int) {
+        if (count == 0) {
+            resetTextAttributes()
+            return
+        }
+        var fg = currentFgRaw
+        var bg = currentBgRaw
+        var ul = currentUnderlineColorRaw
+        var attrs = currentPackedAttrs
+        val ulClearMask = (TerminalRow.ATTR_UNDERLINE or TerminalRow.ATTR_UNDERLINE_STYLE_MASK).inv()
+        val singleUlBits =
+            TerminalRow.ATTR_UNDERLINE or (UnderlineStyle.SINGLE.ordinal shl TerminalRow.ATTR_UNDERLINE_STYLE_SHIFT)
+        val doubleUlBits =
+            TerminalRow.ATTR_UNDERLINE or (UnderlineStyle.DOUBLE.ordinal shl TerminalRow.ATTR_UNDERLINE_STYLE_SHIFT)
+        var i = 0
+        while (i < count) {
+            when (val code = values[i]) {
+                0 -> {
+                    fg = TerminalColor.RAW_COLOR_DEFAULT
+                    bg = TerminalColor.RAW_COLOR_DEFAULT
+                    ul = TerminalColor.RAW_COLOR_DEFAULT
+                    attrs = 0
+                }
+                1 -> attrs = attrs or TerminalRow.ATTR_BOLD
+                2 -> attrs = attrs or TerminalRow.ATTR_DIM
+                3 -> attrs = attrs or TerminalRow.ATTR_ITALIC
+                4 -> attrs = (attrs and ulClearMask) or singleUlBits
+                5, 6 -> attrs = attrs or TerminalRow.ATTR_BLINK
+                7 -> attrs = attrs or TerminalRow.ATTR_REVERSE
+                8 -> attrs = attrs or TerminalRow.ATTR_CONCEAL
+                9 -> attrs = attrs or TerminalRow.ATTR_STRIKETHROUGH
+                21 -> attrs = (attrs and ulClearMask) or doubleUlBits
+                22 -> attrs = attrs and (TerminalRow.ATTR_BOLD or TerminalRow.ATTR_DIM).inv()
+                23 -> attrs = attrs and TerminalRow.ATTR_ITALIC.inv()
+                24 -> attrs = attrs and ulClearMask
+                25 -> attrs = attrs and TerminalRow.ATTR_BLINK.inv()
+                27 -> attrs = attrs and TerminalRow.ATTR_REVERSE.inv()
+                28 -> attrs = attrs and TerminalRow.ATTR_CONCEAL.inv()
+                29 -> attrs = attrs and TerminalRow.ATTR_STRIKETHROUGH.inv()
+                53 -> attrs = attrs or TerminalRow.ATTR_OVERLINE
+                55 -> attrs = attrs and TerminalRow.ATTR_OVERLINE.inv()
+                in 30..37 -> fg = 0x0100_0000 or (code - 30)
+                in 90..97 -> fg = 0x0100_0000 or (code - 90 + 8)
+                39 -> fg = TerminalColor.RAW_COLOR_DEFAULT
+                in 40..47 -> bg = 0x0100_0000 or (code - 40)
+                in 100..107 -> bg = 0x0100_0000 or (code - 100 + 8)
+                49 -> bg = TerminalColor.RAW_COLOR_DEFAULT
+                38 -> {
+                    if (i + 2 < count && values[i + 1] == 5) {
+                        val c = values[i + 2]
+                        fg = if (c < 16) 0x0100_0000 or (c and 0xFF) else 0x0200_0000 or (c and 0xFF)
+                        i += 2
+                    } else if (i + 4 < count && values[i + 1] == 2) {
+                        fg = ((values[i + 2] and 0xFF) shl 16) or
+                            ((values[i + 3] and 0xFF) shl 8) or
+                            (values[i + 4] and 0xFF)
+                        i += 4
+                    }
+                }
+                48 -> {
+                    if (i + 2 < count && values[i + 1] == 5) {
+                        val c = values[i + 2]
+                        bg = if (c < 16) 0x0100_0000 or (c and 0xFF) else 0x0200_0000 or (c and 0xFF)
+                        i += 2
+                    } else if (i + 4 < count && values[i + 1] == 2) {
+                        bg = ((values[i + 2] and 0xFF) shl 16) or
+                            ((values[i + 3] and 0xFF) shl 8) or
+                            (values[i + 4] and 0xFF)
+                        i += 4
+                    }
+                }
+                58 -> {
+                    if (i + 2 < count && values[i + 1] == 5) {
+                        val c = values[i + 2]
+                        ul = if (c < 16) 0x0100_0000 or (c and 0xFF) else 0x0200_0000 or (c and 0xFF)
+                        i += 2
+                    } else if (i + 4 < count && values[i + 1] == 2) {
+                        ul = ((values[i + 2] and 0xFF) shl 16) or
+                            ((values[i + 3] and 0xFF) shl 8) or
+                            (values[i + 4] and 0xFF)
+                        i += 4
+                    }
+                }
+                59 -> ul = TerminalColor.RAW_COLOR_DEFAULT
+            }
+            i++
+        }
+        currentFgRaw = fg
+        currentBgRaw = bg
+        currentUnderlineColorRaw = ul
+        currentPackedAttrs = attrs
+    }
+
+    internal fun setUnderlineStyleFast(style: UnderlineStyle) {
+        val clearMask = (TerminalRow.ATTR_UNDERLINE or TerminalRow.ATTR_UNDERLINE_STYLE_MASK).inv()
+        currentPackedAttrs = if (style == UnderlineStyle.NONE) {
+            currentPackedAttrs and clearMask
+        } else {
+            (currentPackedAttrs and clearMask) or
+                TerminalRow.ATTR_UNDERLINE or
+                ((style.ordinal and 0x7) shl TerminalRow.ATTR_UNDERLINE_STYLE_SHIFT)
+        }
+    }
+
     fun setTextAttributes(
         foreground: TerminalColor? = null,
         background: TerminalColor? = null,
@@ -1370,67 +1586,111 @@ class ScreenBuffer(
         underlineColor: TerminalColor? = null,
         underlineStyle: UnderlineStyle? = null,
     ) {
-        foreground?.let { currentForeground = it }
-        background?.let { currentBackground = it }
-        bold?.let { currentBold = it }
-        italic?.let { currentItalic = it }
-        underline?.let {
-            currentUnderline = it
-            if (!it) {
-                currentUnderlineStyle = UnderlineStyle.NONE
-            } else if (underlineStyle == null && currentUnderlineStyle == UnderlineStyle.NONE) {
-                currentUnderlineStyle = UnderlineStyle.SINGLE
+        foreground?.let { currentFgRaw = TerminalColor.toRawColorInt(it) }
+        background?.let { currentBgRaw = TerminalColor.toRawColorInt(it) }
+        bold?.let {
+            currentPackedAttrs = if (it) {
+                currentPackedAttrs or TerminalRow.ATTR_BOLD
+            } else {
+                currentPackedAttrs and TerminalRow.ATTR_BOLD.inv()
             }
         }
-        underlineStyle?.let {
-            currentUnderlineStyle = it
-            currentUnderline = it != UnderlineStyle.NONE
+        italic?.let {
+            currentPackedAttrs = if (it) {
+                currentPackedAttrs or TerminalRow.ATTR_ITALIC
+            } else {
+                currentPackedAttrs and TerminalRow.ATTR_ITALIC.inv()
+            }
         }
-        reverse?.let { currentReverse = it }
-        dim?.let { currentDim = it }
-        blink?.let { currentBlink = it }
-        strikethrough?.let { currentStrikethrough = it }
-        overline?.let { currentOverline = it }
-        conceal?.let { currentConceal = it }
-        underlineColor?.let { currentUnderlineColor = it }
+        underline?.let {
+            if (!it) {
+                val mask = (TerminalRow.ATTR_UNDERLINE or TerminalRow.ATTR_UNDERLINE_STYLE_MASK).inv()
+                currentPackedAttrs = currentPackedAttrs and mask
+            } else {
+                currentPackedAttrs = currentPackedAttrs or TerminalRow.ATTR_UNDERLINE
+                if (underlineStyle == null &&
+                    (currentPackedAttrs and TerminalRow.ATTR_UNDERLINE_STYLE_MASK) == 0
+                ) {
+                    currentPackedAttrs = currentPackedAttrs or
+                        (UnderlineStyle.SINGLE.ordinal shl TerminalRow.ATTR_UNDERLINE_STYLE_SHIFT)
+                }
+            }
+        }
+        underlineStyle?.let { setUnderlineStyleFast(it) }
+        reverse?.let {
+            currentPackedAttrs = if (it) {
+                currentPackedAttrs or TerminalRow.ATTR_REVERSE
+            } else {
+                currentPackedAttrs and TerminalRow.ATTR_REVERSE.inv()
+            }
+        }
+        dim?.let {
+            currentPackedAttrs = if (it) {
+                currentPackedAttrs or TerminalRow.ATTR_DIM
+            } else {
+                currentPackedAttrs and TerminalRow.ATTR_DIM.inv()
+            }
+        }
+        blink?.let {
+            currentPackedAttrs = if (it) {
+                currentPackedAttrs or TerminalRow.ATTR_BLINK
+            } else {
+                currentPackedAttrs and TerminalRow.ATTR_BLINK.inv()
+            }
+        }
+        strikethrough?.let {
+            currentPackedAttrs = if (it) {
+                currentPackedAttrs or TerminalRow.ATTR_STRIKETHROUGH
+            } else {
+                currentPackedAttrs and TerminalRow.ATTR_STRIKETHROUGH.inv()
+            }
+        }
+        overline?.let {
+            currentPackedAttrs = if (it) {
+                currentPackedAttrs or TerminalRow.ATTR_OVERLINE
+            } else {
+                currentPackedAttrs and TerminalRow.ATTR_OVERLINE.inv()
+            }
+        }
+        conceal?.let {
+            currentPackedAttrs = if (it) {
+                currentPackedAttrs or TerminalRow.ATTR_CONCEAL
+            } else {
+                currentPackedAttrs and TerminalRow.ATTR_CONCEAL.inv()
+            }
+        }
+        underlineColor?.let { currentUnderlineColorRaw = TerminalColor.toRawColorInt(it) }
     }
 
     fun resetTextAttributes() {
-        currentForeground = TerminalColor.Default
-        currentBackground = TerminalColor.Default
-        currentBold = false
-        currentItalic = false
-        currentUnderline = false
-        currentUnderlineStyle = UnderlineStyle.NONE
-        currentReverse = false
-        currentDim = false
-        currentBlink = false
-        currentStrikethrough = false
-        currentOverline = false
-        currentConceal = false
-        currentUnderlineColor = TerminalColor.Default
+        currentFgRaw = TerminalColor.RAW_COLOR_DEFAULT
+        currentBgRaw = TerminalColor.RAW_COLOR_DEFAULT
+        currentUnderlineColorRaw = TerminalColor.RAW_COLOR_DEFAULT
+        currentPackedAttrs = 0
     }
 
     fun formatCurrentSgr(): String {
         val sb = StringBuilder("0")
-        if (currentBold) sb.append(";1")
-        if (currentDim) sb.append(";2")
-        if (currentItalic) sb.append(";3")
-        if (currentUnderline || currentUnderlineStyle != UnderlineStyle.NONE) {
-            if (currentUnderlineStyle == UnderlineStyle.SINGLE || currentUnderlineStyle == UnderlineStyle.NONE) {
+        val a = currentPackedAttrs
+        if ((a and TerminalRow.ATTR_BOLD) != 0) sb.append(";1")
+        if ((a and TerminalRow.ATTR_DIM) != 0) sb.append(";2")
+        if ((a and TerminalRow.ATTR_ITALIC) != 0) sb.append(";3")
+        val styleOrd = (a and TerminalRow.ATTR_UNDERLINE_STYLE_MASK) ushr TerminalRow.ATTR_UNDERLINE_STYLE_SHIFT
+        if ((a and TerminalRow.ATTR_UNDERLINE) != 0 || styleOrd != 0) {
+            if (styleOrd == 0 || styleOrd == UnderlineStyle.SINGLE.ordinal) {
                 sb.append(";4")
             } else {
-                sb.append(";4:").append(currentUnderlineStyle.ordinal)
+                sb.append(";4:").append(styleOrd)
             }
         }
-        if (currentBlink) sb.append(";5")
-        if (currentReverse) sb.append(";7")
-        if (currentConceal) sb.append(";8")
-        if (currentStrikethrough) sb.append(";9")
-        if (currentOverline) sb.append(";53")
-        appendSgrColor(sb, currentForeground, isBackground = false)
-        appendSgrColor(sb, currentBackground, isBackground = true)
-        when (val uc = currentUnderlineColor) {
+        if ((a and TerminalRow.ATTR_BLINK) != 0) sb.append(";5")
+        if ((a and TerminalRow.ATTR_REVERSE) != 0) sb.append(";7")
+        if ((a and TerminalRow.ATTR_CONCEAL) != 0) sb.append(";8")
+        if ((a and TerminalRow.ATTR_STRIKETHROUGH) != 0) sb.append(";9")
+        if ((a and TerminalRow.ATTR_OVERLINE) != 0) sb.append(";53")
+        appendSgrColor(sb, TerminalColor.fromRawColorInt(currentFgRaw), isBackground = false)
+        appendSgrColor(sb, TerminalColor.fromRawColorInt(currentBgRaw), isBackground = true)
+        when (val uc = TerminalColor.fromRawColorInt(currentUnderlineColorRaw)) {
             is TerminalColor.Default -> Unit
             is TerminalColor.Standard -> sb.append(";58;5;").append(uc.code)
             is TerminalColor.Palette256 -> sb.append(";58;5;").append(uc.code)
@@ -2497,6 +2757,9 @@ class ScreenBuffer(
             if (maxScrollback == 0) break
             if (scrollback.size >= maxScrollback) {
                 scrollback.removeFirst()
+                if (exposedScrollbackCount > 0) {
+                    exposedScrollbackCount--
+                }
             }
             scrollback.addLast(reflowedRows[i])
             scrollbackVersion++
