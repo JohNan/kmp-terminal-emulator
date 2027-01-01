@@ -34,7 +34,20 @@ class AnsiParser(
     private val subParamCounts = IntArray(64)
     private val subParamValues = IntArray(64 * 8)
     private var paramCount = 0
+    private var prevParamCount = 0
     private var paramsParsed = false
+
+    private var csiFirstChar: Char = '\u0000'
+    private var csiLastChar: Char = '\u0000'
+    private var csiRawLen: Int = 0
+    private var csiParamIdx: Int = 0
+    private var csiCurVal: Int = 0
+    private var csiHasDigit: Boolean = false
+    private var csiInSubParam: Boolean = false
+    private var csiSubIdx: Int = 0
+    private var csiStoppedParams: Boolean = false
+    private var csiHasAnyParamChar: Boolean = false
+    private var csiFinalized: Boolean = false
 
     private var g0Charset = 'B'
     private var g1Charset = 'B'
@@ -68,7 +81,19 @@ class AnsiParser(
         subParamCounts.copyInto(clone.subParamCounts)
         subParamValues.copyInto(clone.subParamValues)
         clone.paramCount = paramCount
+        clone.prevParamCount = prevParamCount
         clone.paramsParsed = paramsParsed
+        clone.csiFirstChar = csiFirstChar
+        clone.csiLastChar = csiLastChar
+        clone.csiRawLen = csiRawLen
+        clone.csiParamIdx = csiParamIdx
+        clone.csiCurVal = csiCurVal
+        clone.csiHasDigit = csiHasDigit
+        clone.csiInSubParam = csiInSubParam
+        clone.csiSubIdx = csiSubIdx
+        clone.csiStoppedParams = csiStoppedParams
+        clone.csiHasAnyParamChar = csiHasAnyParamChar
+        clone.csiFinalized = csiFinalized
         clone.g0Charset = g0Charset
         clone.g1Charset = g1Charset
         clone.activeCharset = activeCharset
@@ -85,6 +110,21 @@ class AnsiParser(
     companion object {
         const val MAX_OSC52_PAYLOAD_SIZE = 65536
         const val MAX_CONTROL_STRING_SIZE = 16 * 1024 * 1024
+
+        private val DEC_SPECIAL_CHARSET = IntArray(128) { it }.apply {
+            this['j'.code] = '┘'.code
+            this['k'.code] = '┐'.code
+            this['l'.code] = '┌'.code
+            this['m'.code] = '└'.code
+            this['n'.code] = '┼'.code
+            this['q'.code] = '─'.code
+            this['t'.code] = '├'.code
+            this['u'.code] = '┤'.code
+            this['v'.code] = '┴'.code
+            this['w'.code] = '┬'.code
+            this['x'.code] = '│'.code
+            this['a'.code] = '▒'.code
+        }
     }
 
     private inline fun log(
@@ -152,81 +192,364 @@ class AnsiParser(
 
         if (validLen == 0) return
 
-        val text = combinedBytes.decodeToString(startIndex = 0, endIndex = validLen)
-        var charIndex = 0
-        while (charIndex < text.length) {
-            if (state == State.NORMAL) {
-                var count = 0
-                val charset = currentCharset
-
-                while ((charIndex + count) < text.length) {
-                    val c = text[charIndex + count]
-                    if (isPrintable(c)) {
-                        count++
-                    } else {
-                        break
-                    }
-                }
-
-                if (count > 0 && text[charIndex + count - 1].isHighSurrogate()) {
-                    count--
-                }
-
-                if (count > 0) {
-                    val substring = text.substring(charIndex, charIndex + count)
-                    if (charset == '0') {
-                        val mapped = CharArray(substring.length)
-                        for (i in substring.indices) {
-                            mapped[i] = mapCharset(substring[i], charset)
+        var pos = 0
+        while (pos < validLen) {
+            val b0 = combinedBytes[pos].toInt() and 0xFF
+            when (state) {
+                State.NORMAL -> {
+                    if (b0 in 0x20..0x7E) {
+                        var runEnd = pos + 1
+                        while (runEnd < validLen) {
+                            val next = combinedBytes[runEnd].toInt() and 0xFF
+                            if (next in 0x20..0x7E) {
+                                runEnd++
+                            } else {
+                                break
+                            }
                         }
-                        val mappedString = mapped.concatToString()
-                        screenBuffer.writeText(mappedString)
-                        lastPrintableCodepoint = lastCodepoint(mappedString)
+                        pendingHighSurrogate = null
+                        if (currentCharset == '0') {
+                            for (k in pos until runEnd) {
+                                val mapped = DEC_SPECIAL_CHARSET[combinedBytes[k].toInt() and 0x7F]
+                                screenBuffer.writeCodepoint(mapped)
+                                lastPrintableCodepoint = mapped
+                            }
+                        } else {
+                            screenBuffer.writeAsciiBytes(combinedBytes, pos, runEnd)
+                            lastPrintableCodepoint = combinedBytes[runEnd - 1].toInt() and 0xFF
+                        }
+                        pos = runEnd
+                    } else if (b0 < 0x80) {
+                        pendingHighSurrogate = null
+                        when (b0) {
+                            0x1B -> {
+                                if (logCallback == null &&
+                                    pos + 1 < validLen &&
+                                    combinedBytes[pos + 1] == '['.code.toByte()
+                                ) {
+                                    var p = pos + 2
+                                    val limit = min(validLen, p + 256)
+                                    val pVals = paramValues
+                                    var pIdx = 0
+                                    var cur = 0
+                                    var hasDig = false
+                                    var handled = false
+                                    while (p < limit) {
+                                        val c = combinedBytes[p].toInt() and 0xFF
+                                        if (c in 0x30..0x39) {
+                                            cur = cur * 10 + (c - 0x30)
+                                            hasDig = true
+                                            p++
+                                        } else if (c == 0x3B) { // ';'
+                                            if (pIdx >= pVals.size) break
+                                            pVals[pIdx++] = if (hasDig) cur else 0
+                                            cur = 0
+                                            hasDig = false
+                                            p++
+                                        } else if (c == 0x6D) { // 'm'
+                                            if (hasDig || pIdx > 0) {
+                                                if (pIdx < pVals.size) {
+                                                    pVals[pIdx++] = if (hasDig) cur else 0
+                                                }
+                                                screenBuffer.applySgrNoSubParams(pVals, pIdx)
+                                            } else {
+                                                screenBuffer.resetTextAttributes()
+                                            }
+                                            pos = p + 1
+                                            handled = true
+                                            break
+                                        } else if (c == 0x48 || c == 0x66) { // 'H' or 'f'
+                                            if (hasDig || pIdx > 0) {
+                                                if (pIdx < pVals.size) {
+                                                    pVals[pIdx++] = if (hasDig) cur else 0
+                                                }
+                                            }
+                                            val row = (if (pIdx > 0) pVals[0] else 1) - 1
+                                            val col = (if (pIdx > 1) pVals[1] else 1) - 1
+                                            screenBuffer.setCursorPosition(
+                                                row,
+                                                col,
+                                                terminalEmulator.originModeEnabled,
+                                            )
+                                            pos = p + 1
+                                            handled = true
+                                            break
+                                        } else if (c == 0x4B) { // 'K'
+                                            val mode = if (pIdx > 0) {
+                                                pVals[0]
+                                            } else if (hasDig) {
+                                                cur
+                                            } else {
+                                                0
+                                            }
+                                            when (mode) {
+                                                0 -> screenBuffer.clearToEndOfLine()
+                                                1 -> screenBuffer.clearToStartOfLine()
+                                                2 -> screenBuffer.clearLine()
+                                            }
+                                            pos = p + 1
+                                            handled = true
+                                            break
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                    if (handled) {
+                                        continue
+                                    }
+                                    state = State.CSI
+                                    resetCsiState()
+                                    pos += 2
+                                    continue
+                                }
+                                state = State.ESC
+                                paramBuffer.setLength(0)
+                                paramsParsed = false
+                            }
+                            0x0D -> screenBuffer.carriageReturn()
+                            0x0A -> screenBuffer.lineFeed()
+                            0x08 -> screenBuffer.moveCursor(0, -1)
+                            0x09 -> screenBuffer.nextTabStop(1)
+                            0x0E -> activeCharset = 1
+                            0x0F -> activeCharset = 0
+                            0x07 -> terminalEmulator.triggerBell()
+                        }
+                        pos++
                     } else {
-                        screenBuffer.writeText(substring)
-                        lastPrintableCodepoint = lastCodepoint(substring)
+                        pos = processUtf8ByteSequence(combinedBytes, pos, validLen, b0)
                     }
-
-                    charIndex += count
-                    continue
+                }
+                State.CSI -> {
+                    if (b0 < 0x80) {
+                        processCsi(b0.toChar())
+                        pos++
+                    } else {
+                        pos = processUtf8ByteSequence(combinedBytes, pos, validLen, b0)
+                    }
+                }
+                State.OSC -> {
+                    if (b0 in 0x20..0x7E) {
+                        var runEnd = pos + 1
+                        while (runEnd < validLen) {
+                            val next = combinedBytes[runEnd].toInt() and 0xFF
+                            if (next in 0x20..0x7E) {
+                                runEnd++
+                            } else {
+                                break
+                            }
+                        }
+                        val remaining = MAX_CONTROL_STRING_SIZE - paramBuffer.length
+                        if (remaining > 0) {
+                            val appendEnd = minOf(runEnd, pos + remaining)
+                            for (k in pos until appendEnd) {
+                                paramBuffer.append((combinedBytes[k].toInt() and 0x7F).toChar())
+                            }
+                        }
+                        pos = runEnd
+                    } else if (b0 < 0x80) {
+                        processOsc(b0.toChar())
+                        pos++
+                    } else {
+                        pos = processUtf8ByteSequence(combinedBytes, pos, validLen, b0)
+                    }
+                }
+                State.APC, State.DCS, State.PM, State.SOS -> {
+                    if (b0 in 0x20..0x7E) {
+                        var runEnd = pos + 1
+                        while (runEnd < validLen) {
+                            val next = combinedBytes[runEnd].toInt() and 0xFF
+                            if (next in 0x20..0x7E) {
+                                runEnd++
+                            } else {
+                                break
+                            }
+                        }
+                        val remaining = MAX_CONTROL_STRING_SIZE - paramBuffer.length
+                        if (remaining > 0) {
+                            val appendEnd = minOf(runEnd, pos + remaining)
+                            for (k in pos until appendEnd) {
+                                paramBuffer.append((combinedBytes[k].toInt() and 0x7F).toChar())
+                            }
+                        }
+                        pos = runEnd
+                    } else if (b0 < 0x80) {
+                        processControlString(b0.toChar())
+                        pos++
+                    } else {
+                        pos = processUtf8ByteSequence(combinedBytes, pos, validLen, b0)
+                    }
+                }
+                State.ESC, State.CHARSET -> {
+                    if (b0 < 0x80) {
+                        processChar(b0.toChar())
+                        pos++
+                    } else {
+                        pos = processUtf8ByteSequence(combinedBytes, pos, validLen, b0)
+                    }
                 }
             }
-            processChar(text[charIndex])
-            charIndex++
         }
     }
 
-    private fun lastCodepoint(text: CharSequence): Int? {
-        if (text.isEmpty()) return null
-        val last = text.last()
-        if (last.isLowSurrogate() && text.length >= 2 && text[text.length - 2].isHighSurrogate()) {
-            val high = text[text.length - 2].code
-            val low = last.code
-            return ((high - 0xD800) shl 10) + (low - 0xDC00) + 0x10000
+    private fun processUtf8ByteSequence(
+        bytes: ByteArray,
+        pos: Int,
+        validLen: Int,
+        b0: Int,
+    ): Int {
+        val cp: Int
+        val seqLen: Int
+        when {
+            b0 in 0xC2..0xDF && pos + 1 < validLen -> {
+                val b1 = bytes[pos + 1].toInt() and 0xFF
+                if ((b1 and 0xC0) != 0x80) {
+                    return fallbackDecodeUtf8(bytes, pos, validLen)
+                }
+                cp = ((b0 and 0x1F) shl 6) or (b1 and 0x3F)
+                seqLen = 2
+            }
+            b0 in 0xE0..0xEF && pos + 2 < validLen -> {
+                val b1 = bytes[pos + 1].toInt() and 0xFF
+                val b2 = bytes[pos + 2].toInt() and 0xFF
+                if ((b1 and 0xC0) != 0x80 ||
+                    (b2 and 0xC0) != 0x80 ||
+                    (b0 == 0xE0 && b1 < 0xA0) ||
+                    (b0 == 0xED && b1 >= 0xA0)
+                ) {
+                    return fallbackDecodeUtf8(bytes, pos, validLen)
+                }
+                cp = ((b0 and 0x0F) shl 12) or ((b1 and 0x3F) shl 6) or (b2 and 0x3F)
+                seqLen = 3
+            }
+            b0 in 0xF0..0xF4 && pos + 3 < validLen -> {
+                val b1 = bytes[pos + 1].toInt() and 0xFF
+                val b2 = bytes[pos + 2].toInt() and 0xFF
+                val b3 = bytes[pos + 3].toInt() and 0xFF
+                if ((b1 and 0xC0) != 0x80 ||
+                    (b2 and 0xC0) != 0x80 ||
+                    (b3 and 0xC0) != 0x80 ||
+                    (b0 == 0xF0 && b1 < 0x90) ||
+                    (b0 == 0xF4 && b1 >= 0x90)
+                ) {
+                    return fallbackDecodeUtf8(bytes, pos, validLen)
+                }
+                cp = ((b0 and 0x07) shl 18) or ((b1 and 0x3F) shl 12) or ((b2 and 0x3F) shl 6) or (b3 and 0x3F)
+                seqLen = 4
+            }
+            else -> return fallbackDecodeUtf8(bytes, pos, validLen)
         }
-        return last.code
+
+        if (state == State.NORMAL) {
+            pendingHighSurrogate = null
+            if (cp >= 0xA0) {
+                lastPrintableCodepoint = cp
+                screenBuffer.writeCodepoint(cp)
+            }
+        } else if (cp <= 0xFFFF) {
+            processChar(cp.toChar())
+        } else {
+            val high = (((cp - 0x10000) shr 10) + 0xD800).toChar()
+            val low = (((cp - 0x10000) and 0x3FF) + 0xDC00).toChar()
+            processChar(high)
+            processChar(low)
+        }
+        return pos + seqLen
     }
 
-    private fun mapCharset(char: Char, charset: Char): Char {
-        if (charset != '0') return char
-        return when (char) {
-            'j' -> '┘'
-            'k' -> '┐'
-            'l' -> '┌'
-            'm' -> '└'
-            'n' -> '┼'
-            'q' -> '─'
-            't' -> '├'
-            'u' -> '┤'
-            'v' -> '┴'
-            'w' -> '┬'
-            'x' -> '│'
-            'a' -> '▒'
-            else -> char
+    private fun fallbackDecodeUtf8(
+        bytes: ByteArray,
+        pos: Int,
+        validLen: Int,
+    ): Int {
+        var end = pos + 1
+        while (end < validLen && (bytes[end].toInt() and 0x80) != 0) {
+            end++
+        }
+        val decoded = bytes.decodeToString(startIndex = pos, endIndex = end)
+        for (i in 0 until decoded.length) {
+            processChar(decoded[i])
+        }
+        return end
+    }
+
+    private fun resetCsiState() {
+        for (k in 0 until prevParamCount) {
+            subParamCounts[k] = 0
+        }
+        prevParamCount = 0
+        paramCount = 0
+        paramsParsed = false
+        csiFirstChar = '\u0000'
+        csiLastChar = '\u0000'
+        csiRawLen = 0
+        csiParamIdx = 0
+        csiCurVal = 0
+        csiHasDigit = false
+        csiInSubParam = false
+        csiSubIdx = 0
+        csiStoppedParams = false
+        csiHasAnyParamChar = false
+        csiFinalized = false
+        if (logCallback != null) {
+            paramBuffer.setLength(0)
         }
     }
 
-    private fun isPrintable(char: Char): Boolean = (char in '\u0020'..'\u007E') || (char in '\u00A0'..'\uFFFF')
+    private fun feedCsiParamChar(char: Char) {
+        if (csiRawLen >= 256) return
+        if (csiRawLen == 0) {
+            csiFirstChar = char
+        }
+        csiLastChar = char
+        csiRawLen++
+        if (logCallback != null) {
+            paramBuffer.append(char)
+        }
+        if (csiRawLen == 1 && (char == '?' || char == '>' || char == '<' || char == '=')) {
+            return
+        }
+        if (csiStoppedParams) return
+        if (char == ' ' || char == '$' || char == '!') {
+            csiStoppedParams = true
+            return
+        }
+        csiHasAnyParamChar = true
+        when (char) {
+            in '0'..'9' -> {
+                csiCurVal = csiCurVal * 10 + (char - '0')
+                csiHasDigit = true
+            }
+            ':' -> {
+                if (csiParamIdx < paramValues.size) {
+                    if (!csiInSubParam) {
+                        paramValues[csiParamIdx] = if (csiHasDigit) csiCurVal else 0
+                        csiInSubParam = true
+                    } else if (csiSubIdx < 8) {
+                        subParamValues[csiParamIdx * 8 + csiSubIdx] = if (csiHasDigit) csiCurVal else -1
+                        csiSubIdx++
+                    }
+                }
+                csiCurVal = 0
+                csiHasDigit = false
+            }
+            ';' -> {
+                if (csiParamIdx < paramValues.size) {
+                    if (!csiInSubParam) {
+                        paramValues[csiParamIdx] = if (csiHasDigit) csiCurVal else 0
+                    } else if (csiSubIdx < 8) {
+                        subParamValues[csiParamIdx * 8 + csiSubIdx] = if (csiHasDigit) csiCurVal else -1
+                        csiSubIdx++
+                    }
+                    subParamCounts[csiParamIdx] = csiSubIdx
+                    csiParamIdx++
+                }
+                csiCurVal = 0
+                csiHasDigit = false
+                csiInSubParam = false
+                csiSubIdx = 0
+            }
+        }
+    }
 
     private fun processChar(char: Char) {
         when (state) {
@@ -237,6 +560,11 @@ class AnsiParser(
             State.APC, State.DCS, State.PM, State.SOS -> processControlString(char)
             State.CHARSET -> processCharset(char)
         }
+    }
+
+    private fun mapCharset(char: Char, charset: Char): Char {
+        if (charset != '0' || char.code >= 128) return char
+        return DEC_SPECIAL_CHARSET[char.code].toChar()
     }
 
     private fun processNormal(char: Char) {
@@ -328,8 +656,7 @@ class AnsiParser(
         when (char) {
             '[' -> {
                 state = State.CSI
-                paramBuffer.clear()
-                paramsParsed = false
+                resetCsiState()
             }
             ']' -> {
                 state = State.OSC
@@ -449,19 +776,17 @@ class AnsiParser(
     private fun processCsi(char: Char) {
         when (char) {
             in '0'..'9', ';', ':', '?', '>', '<', '=', ' ', '$', '!' -> {
-                if (paramBuffer.length < 256) {
-                    paramBuffer.append(char)
-                }
+                feedCsiParamChar(char)
             }
             'd' -> {
                 val row = parseParam(0, 1) - 1
-                log("VPA", "row=${row + 1}")
+                log("VPA") { "row=${row + 1}" }
                 screenBuffer.setCursorPosition(row, screenBuffer.cursorCol, terminalEmulator.originModeEnabled)
                 state = State.NORMAL
             }
             'G' -> {
                 val col = parseParam(0, 1) - 1
-                log("CHA", "col=${col + 1}")
+                log("CHA") { "col=${col + 1}" }
                 screenBuffer.setCursorPosition(screenBuffer.cursorRow, col, terminalEmulator.originModeEnabled)
                 state = State.NORMAL
             }
@@ -591,7 +916,7 @@ class AnsiParser(
             }
             'c' -> {
                 val param = parseParam(0, 0)
-                val prefix = if (paramBuffer.isNotEmpty()) paramBuffer[0] else ' '
+                val prefix = if (csiRawLen > 0) csiFirstChar else ' '
                 log("DA") { "prefix=$prefix, param=$param" }
                 if (prefix == '>') {
                     if (param == 0) {
@@ -604,7 +929,7 @@ class AnsiParser(
             }
             'n' -> {
                 val param = parseParam(0, 0)
-                val isPrivate = paramBuffer.isNotEmpty() && paramBuffer[0] == '?'
+                val isPrivate = csiRawLen > 0 && csiFirstChar == '?'
                 log("DSR") { "isPrivate=$isPrivate, param=$param" }
                 if (isPrivate) {
                     when (param) {
@@ -669,25 +994,25 @@ class AnsiParser(
             }
             'u' -> {
                 when {
-                    paramBuffer.isEmpty() -> {
+                    csiRawLen == 0 -> {
                         log("SCORC", "Restore Cursor")
                         screenBuffer.restoreCursor()
                     }
-                    paramBuffer.startsWith("?") -> {
+                    csiFirstChar == '?' -> {
                         log("KITTY_KBD_QUERY") { "flags=${screenBuffer.kittyKeyboardFlags}" }
                         terminalEmulator.sendResponse("\u001B[?${screenBuffer.kittyKeyboardFlags}u")
                     }
-                    paramBuffer.startsWith(">") -> {
+                    csiFirstChar == '>' -> {
                         val flags = parseParam(0, 0)
                         log("KITTY_KBD_PUSH") { "flags=$flags" }
                         screenBuffer.pushKittyKeyboardFlags(flags)
                     }
-                    paramBuffer.startsWith("<") -> {
+                    csiFirstChar == '<' -> {
                         val count = parseParam(0, 1)
                         log("KITTY_KBD_POP") { "count=$count" }
                         screenBuffer.popKittyKeyboardFlags(count)
                     }
-                    paramBuffer.startsWith("=") -> {
+                    csiFirstChar == '=' -> {
                         parseParamsToBuffer()
                         val flags = if (paramCount > 0) paramValues[0] else 0
                         val mode = if (paramCount > 1 && paramValues[1] != 0) paramValues[1] else 1
@@ -744,13 +1069,13 @@ class AnsiParser(
             }
             'q' -> {
                 val param = parseParam(0, 0)
-                if (paramBuffer.startsWith(">")) {
+                if (csiRawLen > 0 && csiFirstChar == '>') {
                     if (param == 0) {
                         terminalEmulator.sendResponse(
                             "\u001BP>|kmp-terminal(${TerminalEmulator.TERMINAL_VERSION})\u001B\\",
                         )
                     }
-                } else if (paramBuffer.endsWith(" ")) {
+                } else if (csiRawLen > 0 && csiLastChar == ' ') {
                     when (param) {
                         0, 1 -> {
                             terminalEmulator.cursorShape = CursorShape.BLOCK
@@ -790,7 +1115,7 @@ class AnsiParser(
                 state = State.NORMAL
             }
             'p' -> {
-                if (paramBuffer.contentEquals("!")) {
+                if (csiRawLen == 1 && csiFirstChar == '!') {
                     log("DECSTR", "Soft Terminal Reset")
                     screenBuffer.resetTextAttributes()
                     terminalEmulator.originModeEnabled = false
@@ -810,7 +1135,7 @@ class AnsiParser(
                     terminalEmulator.sgrPixelsMouseModeEnabled = false
                     terminalEmulator.visibilityReportingEnabled = false
                     terminalEmulator.inBandResizeEnabled = false
-                } else if (paramBuffer.startsWith("?") && paramBuffer.endsWith("$")) {
+                } else if (csiRawLen > 0 && csiFirstChar == '?' && csiLastChar == '$') {
                     val mode = parseParam(0, 0)
                     log("DECRQM") { "mode=$mode" }
                     val status = when (mode) {
@@ -950,7 +1275,7 @@ class AnsiParser(
 
                 "0", "2" -> {
                     terminalEmulator.setWindowTitle(value)
-                    log("OSC", "Set window title: $value")
+                    log("OSC") { "Set window title: $value" }
                 }
 
                 "7" -> {
@@ -2150,101 +2475,26 @@ class AnsiParser(
     }
 
     private fun parseParamsToBuffer(): Int {
-        if (paramsParsed) return paramCount
+        if (csiFinalized) return paramCount
+        csiFinalized = true
         paramsParsed = true
-        paramCount = 0
-        subParamCounts.fill(0)
-        if (paramBuffer.isEmpty()) return 0
-
-        var start = 0
-        val len = paramBuffer.length
-        if (start < len) {
-            val first = paramBuffer[start]
-            if (first == '?' || first == '>' || first == '<' || first == '=') {
-                start++
-            }
-        }
-
-        var end = start
-        while (end < len) {
-            val c = paramBuffer[end]
-            if (c == ' ' || c == '$' || c == '!') {
-                break
-            }
-            end++
-        }
-
-        if (start >= end) {
+        if (!csiHasAnyParamChar) {
+            paramCount = 0
+            prevParamCount = 0
             return 0
         }
-
-        var paramStart = start
-        var paramIdx = 0
-
-        while (paramStart < end && paramIdx < paramValues.size) {
-            var nextSemicolon = end
-            for (j in paramStart until end) {
-                if (paramBuffer[j] == ';') {
-                    nextSemicolon = j
-                    break
-                }
+        if (csiParamIdx < paramValues.size) {
+            if (!csiInSubParam) {
+                paramValues[csiParamIdx] = if (csiHasDigit) csiCurVal else 0
+            } else if (csiSubIdx < 8) {
+                subParamValues[csiParamIdx * 8 + csiSubIdx] = if (csiHasDigit) csiCurVal else -1
+                csiSubIdx++
             }
-
-            var tokenStart = paramStart
-            var isPrimary = true
-            var subIdx = 0
-
-            while (tokenStart <= nextSemicolon) {
-                var nextColon = nextSemicolon
-                for (j in tokenStart until nextSemicolon) {
-                    if (paramBuffer[j] == ':') {
-                        nextColon = j
-                        break
-                    }
-                }
-
-                var hasDigit = false
-                var num = 0
-                for (j in tokenStart until nextColon) {
-                    val c = paramBuffer[j]
-                    if (c in '0'..'9') {
-                        num = num * 10 + (c - '0')
-                        hasDigit = true
-                    }
-                }
-
-                if (isPrimary) {
-                    paramValues[paramIdx] = if (hasDigit) num else 0
-                    isPrimary = false
-                } else {
-                    if (subIdx < 8) {
-                        subParamValues[paramIdx * 8 + subIdx] = if (hasDigit) num else -1
-                        subIdx++
-                    }
-                }
-
-                if (nextColon == nextSemicolon) {
-                    break
-                }
-                tokenStart = nextColon + 1
-            }
-
-            subParamCounts[paramIdx] = subIdx
-            paramIdx++
-
-            if (nextSemicolon == end) {
-                break
-            }
-            paramStart = nextSemicolon + 1
-            if (paramStart == end && paramIdx < paramValues.size) {
-                paramValues[paramIdx] = 0
-                subParamCounts[paramIdx] = 0
-                paramIdx++
-                break
-            }
+            subParamCounts[csiParamIdx] = csiSubIdx
+            csiParamIdx++
         }
-
-        paramCount = paramIdx
+        paramCount = csiParamIdx
+        prevParamCount = csiParamIdx
         return paramCount
     }
 
@@ -2262,136 +2512,130 @@ class AnsiParser(
             return
         }
 
+        val values = paramValues
+        val subCounts = subParamCounts
+        val subValues = subParamValues
         var i = 0
         while (i < count) {
-            when (val code = paramValues[i]) {
+            when (val code = values[i]) {
                 0 -> screenBuffer.resetTextAttributes()
-                1 -> screenBuffer.setTextAttributes(bold = true)
-                2 -> screenBuffer.setTextAttributes(dim = true)
-                3 -> screenBuffer.setTextAttributes(italic = true)
+                1 -> screenBuffer.setAttrBit(TerminalRow.ATTR_BOLD)
+                2 -> screenBuffer.setAttrBit(TerminalRow.ATTR_DIM)
+                3 -> screenBuffer.setAttrBit(TerminalRow.ATTR_ITALIC)
                 4 -> {
-                    if (subParamCounts[i] > 0) {
-                        val sub = subParamValues[i * 8].coerceAtLeast(0)
-                        val style = UnderlineStyle.fromSubParam(sub)
-                        screenBuffer.setTextAttributes(underline = style != UnderlineStyle.NONE, underlineStyle = style)
+                    if (subCounts[i] > 0) {
+                        val sub = subValues[i * 8].coerceAtLeast(0)
+                        screenBuffer.setUnderlineStyleFast(UnderlineStyle.fromSubParam(sub))
                     } else {
-                        screenBuffer.setTextAttributes(underline = true, underlineStyle = UnderlineStyle.SINGLE)
+                        screenBuffer.setUnderlineStyleFast(UnderlineStyle.SINGLE)
                     }
                 }
-                5, 6 -> screenBuffer.setTextAttributes(blink = true)
-                7 -> screenBuffer.setTextAttributes(reverse = true)
-                8 -> screenBuffer.setTextAttributes(conceal = true)
-                9 -> screenBuffer.setTextAttributes(strikethrough = true)
-                21 -> screenBuffer.setTextAttributes(underline = true, underlineStyle = UnderlineStyle.DOUBLE)
-                22 -> screenBuffer.setTextAttributes(bold = false, dim = false)
-                23 -> screenBuffer.setTextAttributes(italic = false)
-                24 -> screenBuffer.setTextAttributes(underline = false, underlineStyle = UnderlineStyle.NONE)
-                25 -> screenBuffer.setTextAttributes(blink = false)
-                27 -> screenBuffer.setTextAttributes(reverse = false)
-                28 -> screenBuffer.setTextAttributes(conceal = false)
-                29 -> screenBuffer.setTextAttributes(strikethrough = false)
-                53 -> screenBuffer.setTextAttributes(overline = true)
-                55 -> screenBuffer.setTextAttributes(overline = false)
+                5, 6 -> screenBuffer.setAttrBit(TerminalRow.ATTR_BLINK)
+                7 -> screenBuffer.setAttrBit(TerminalRow.ATTR_REVERSE)
+                8 -> screenBuffer.setAttrBit(TerminalRow.ATTR_CONCEAL)
+                9 -> screenBuffer.setAttrBit(TerminalRow.ATTR_STRIKETHROUGH)
+                21 -> screenBuffer.setUnderlineStyleFast(UnderlineStyle.DOUBLE)
+                22 -> screenBuffer.clearAttrBit(TerminalRow.ATTR_BOLD or TerminalRow.ATTR_DIM)
+                23 -> screenBuffer.clearAttrBit(TerminalRow.ATTR_ITALIC)
+                24 -> screenBuffer.setUnderlineStyleFast(UnderlineStyle.NONE)
+                25 -> screenBuffer.clearAttrBit(TerminalRow.ATTR_BLINK)
+                27 -> screenBuffer.clearAttrBit(TerminalRow.ATTR_REVERSE)
+                28 -> screenBuffer.clearAttrBit(TerminalRow.ATTR_CONCEAL)
+                29 -> screenBuffer.clearAttrBit(TerminalRow.ATTR_STRIKETHROUGH)
+                53 -> screenBuffer.setAttrBit(TerminalRow.ATTR_OVERLINE)
+                55 -> screenBuffer.clearAttrBit(TerminalRow.ATTR_OVERLINE)
 
-                in 30..37 ->
-                    screenBuffer.setTextAttributes(
-                        foreground = TerminalColor.buildStandard(code - 30),
-                    )
-                in 90..97 ->
-                    screenBuffer.setTextAttributes(
-                        foreground = TerminalColor.buildStandard(code - 90 + 8),
-                    )
-                39 -> screenBuffer.setTextAttributes(foreground = TerminalColor.Default)
+                in 30..37 -> screenBuffer.setForegroundRaw(0x0100_0000 or ((code - 30) and 0xFF))
+                in 90..97 -> screenBuffer.setForegroundRaw(0x0100_0000 or ((code - 90 + 8) and 0xFF))
+                39 -> screenBuffer.setForegroundRaw(TerminalColor.RAW_COLOR_DEFAULT)
 
-                in 40..47 ->
-                    screenBuffer.setTextAttributes(
-                        background = TerminalColor.buildStandard(code - 40),
-                    )
-                in 100..107 ->
-                    screenBuffer.setTextAttributes(
-                        background = TerminalColor.buildStandard(code - 100 + 8),
-                    )
-                49 -> screenBuffer.setTextAttributes(background = TerminalColor.Default)
+                in 40..47 -> screenBuffer.setBackgroundRaw(0x0100_0000 or ((code - 40) and 0xFF))
+                in 100..107 -> screenBuffer.setBackgroundRaw(0x0100_0000 or ((code - 100 + 8) and 0xFF))
+                49 -> screenBuffer.setBackgroundRaw(TerminalColor.RAW_COLOR_DEFAULT)
 
                 38 -> {
-                    val result = parseColor(i, count)
-                    if (result != null) {
-                        screenBuffer.setTextAttributes(foreground = result.first)
-                        i += result.second
+                    val packed = parseSgrRawColor(i, count)
+                    if (packed != -1L) {
+                        screenBuffer.setForegroundRaw(packed.toInt())
+                        i += (packed ushr 32).toInt()
                     }
                 }
                 48 -> {
-                    val result = parseColor(i, count)
-                    if (result != null) {
-                        screenBuffer.setTextAttributes(background = result.first)
-                        i += result.second
+                    val packed = parseSgrRawColor(i, count)
+                    if (packed != -1L) {
+                        screenBuffer.setBackgroundRaw(packed.toInt())
+                        i += (packed ushr 32).toInt()
                     }
                 }
                 58 -> {
-                    val result = parseColor(i, count)
-                    if (result != null) {
-                        screenBuffer.setTextAttributes(underlineColor = result.first)
-                        i += result.second
+                    val packed = parseSgrRawColor(i, count)
+                    if (packed != -1L) {
+                        screenBuffer.setUnderlineColorRaw(packed.toInt())
+                        i += (packed ushr 32).toInt()
                     }
                 }
-                59 -> screenBuffer.setTextAttributes(underlineColor = TerminalColor.Default)
+                59 -> screenBuffer.setUnderlineColorRaw(TerminalColor.RAW_COLOR_DEFAULT)
             }
             i++
         }
     }
 
-    private fun parseColor(
+    private fun parseSgrRawColor(
         i: Int,
         count: Int,
-    ): Pair<TerminalColor, Int>? {
-        if (subParamCounts[i] > 0) {
-            if (subParamValues[i * 8] == 5 && subParamCounts[i] >= 2) {
-                val colorCode = subParamValues[i * 8 + 1].coerceAtLeast(0)
-                return TerminalColor.buildPalette256(colorCode) to 0
+    ): Long {
+        val subCount = subParamCounts[i]
+        if (subCount > 0) {
+            val base = i * 8
+            val kind = subParamValues[base]
+            if (kind == 5 && subCount >= 2) {
+                val colorCode = subParamValues[base + 1].coerceAtLeast(0)
+                val raw = 0x0200_0000 or (colorCode and 0xFF)
+                return raw.toLong() and 0xFFFF_FFFFL
             }
-            if (subParamValues[i * 8] == 2) {
-                val (r, g, b) = when {
-                    subParamCounts[i] >= 5 -> Triple(
-                        subParamValues[i * 8 + 2],
-                        subParamValues[i * 8 + 3],
-                        subParamValues[i * 8 + 4],
-                    )
-                    subParamCounts[i] == 4 -> Triple(
-                        subParamValues[i * 8 + 1],
-                        subParamValues[i * 8 + 2],
-                        subParamValues[i * 8 + 3],
-                    )
-                    else -> return null
+            if (kind == 2) {
+                val r: Int
+                val g: Int
+                val b: Int
+                if (subCount >= 5) {
+                    r = subParamValues[base + 2]
+                    g = subParamValues[base + 3]
+                    b = subParamValues[base + 4]
+                } else if (subCount == 4) {
+                    r = subParamValues[base + 1]
+                    g = subParamValues[base + 2]
+                    b = subParamValues[base + 3]
+                } else {
+                    return -1L
                 }
-                return TerminalColor.Rgb(
-                    r.coerceIn(0, 255),
-                    g.coerceIn(0, 255),
-                    b.coerceIn(0, 255),
-                ) to 0
+                val raw = (r.coerceIn(0, 255) shl 16) or
+                    (g.coerceIn(0, 255) shl 8) or
+                    b.coerceIn(0, 255)
+                return raw.toLong() and 0xFFFF_FFFFL
             }
-            return null
+            return -1L
         }
         if (i + 2 < count && paramValues[i + 1] == 5) {
             val colorCode = paramValues[i + 2]
-            val color =
-                if (colorCode < 16) {
-                    TerminalColor.buildStandard(colorCode)
-                } else {
-                    TerminalColor.buildPalette256(colorCode)
-                }
-            return color to 2
+            val raw = if (colorCode < 16) {
+                0x0100_0000 or (colorCode and 0xFF)
+            } else {
+                0x0200_0000 or (colorCode and 0xFF)
+            }
+            return (2L shl 32) or (raw.toLong() and 0xFFFF_FFFFL)
         }
         if (i + 4 < count && paramValues[i + 1] == 2) {
-            val r = paramValues[i + 2]
-            val g = paramValues[i + 3]
-            val b = paramValues[i + 4]
-            return TerminalColor.Rgb(r, g, b) to 4
+            val r = paramValues[i + 2] and 0xFF
+            val g = paramValues[i + 3] and 0xFF
+            val b = paramValues[i + 4] and 0xFF
+            val raw = (r shl 16) or (g shl 8) or b
+            return (4L shl 32) or (raw.toLong() and 0xFFFF_FFFFL)
         }
-        return null
+        return -1L
     }
 
     private fun setMode(count: Int) {
-        val isPrivate = paramBuffer.isNotEmpty() && paramBuffer[0] == '?'
+        val isPrivate = csiRawLen > 0 && csiFirstChar == '?'
 
         if (isPrivate) {
             for (i in 0 until count) {
@@ -2505,7 +2749,7 @@ class AnsiParser(
     }
 
     private fun resetMode(count: Int) {
-        val isPrivate = paramBuffer.isNotEmpty() && paramBuffer[0] == '?'
+        val isPrivate = csiRawLen > 0 && csiFirstChar == '?'
 
         if (isPrivate) {
             for (i in 0 until count) {
