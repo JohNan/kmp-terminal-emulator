@@ -8,7 +8,7 @@ class UiBenchmarkSmokeTest {
     @Test
     fun quickUiBenchmarksCompleteWithValidMetrics() {
         val results = UiBenchmarks.runAll(quick = true)
-        assertEquals(4, results.size)
+        assertEquals(5, results.size)
         for (result in results) {
             assertTrue("${result.name}: medianUs must be > 0", result.medianUs > 0.0)
             assertTrue("${result.name}: p95Us must be >= medianUs", result.p95Us >= result.medianUs)

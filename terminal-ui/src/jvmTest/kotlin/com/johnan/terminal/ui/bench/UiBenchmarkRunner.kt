@@ -5,7 +5,9 @@ import androidx.compose.ui.unit.sp
 import com.johnan.terminal.core.TerminalCell
 import com.johnan.terminal.core.TerminalColor
 import com.johnan.terminal.core.TerminalColorScheme
+import com.johnan.terminal.core.TerminalEmulator
 import com.johnan.terminal.core.UnderlineStyle
+import com.johnan.terminal.core.terminalConfig
 import com.johnan.terminal.ui.GlyphStyleFlags
 import com.johnan.terminal.ui.RenderBatch
 import com.johnan.terminal.ui.TerminalGlyphCache
@@ -40,6 +42,7 @@ object UiBenchmarks {
         benchBatchingGrapheme(quick),
         benchGlyphCacheSteady(quick),
         benchGlyphCacheClusterStyle(quick),
+        benchBatchingTruecolor(quick),
     )
 
     private fun benchBatchingSyntax(quick: Boolean): UiBenchResult {
@@ -285,6 +288,94 @@ object UiBenchmarks {
             p95Us,
         )
         return UiBenchResult("ui/glyph-cache-cluster-style-48x160", medianUs, p95Us, summary, sink or 1L)
+    }
+
+    private fun benchBatchingTruecolor(quick: Boolean): UiBenchResult {
+        val scheme = TerminalColorScheme.DEFAULT
+        val ansiColors = calculateAnsiColors(scheme, isDark = true)
+        val baseStyle = TextStyle(color = scheme.foreground, fontSize = 14.sp)
+        val bgColor = scheme.background
+        val grid = buildTruecolorGrid()
+        val sb = StringBuilder(COLS + 16)
+        val batches = ArrayList<RenderBatch>(16)
+
+        val warmup = if (quick) 20 else 100
+        val measured = if (quick) 60 else 400
+        var lastBatchCount = 0L
+        var sink = 0L
+
+        val samplesUs = measureRunsUs(warmup, measured) {
+            var frameBatches = 0L
+            var fgSum = 0L
+            for (r in 0 until ROWS) {
+                batches.clear()
+                calculateBatches(grid[r], sb, batches)
+                frameBatches += batches.size
+                for (i in 0 until batches.size) {
+                    val batch = batches[i]
+                    resolveBatchColors(
+                        batch = batch,
+                        ansiColors = ansiColors,
+                        baseTextStyle = baseStyle,
+                        terminalBackgroundColor = bgColor,
+                        colorScheme = scheme,
+                        isDark = true,
+                    )
+                    fgSum += batch.resolvedFg.value.toLong()
+                }
+            }
+            lastBatchCount = frameBatches
+            sink = sink xor (fgSum + frameBatches + 1L)
+        }
+
+        val medianUs = percentile(samplesUs, 0.50)
+        val p95Us = percentile(samplesUs, 0.95)
+        val fps = 1_000_000.0 / medianUs.coerceAtLeast(1e-3)
+        val summary = String.format(
+            Locale.US,
+            "%.1f us/frame (p95=%.1f us, %d batches, %.0f FPS)",
+            medianUs,
+            p95Us,
+            lastBatchCount,
+            fps,
+        )
+        return UiBenchResult("ui/batching-truecolor-48x160", medianUs, p95Us, summary, sink or 1L)
+    }
+
+    private fun buildTruecolorGrid(): Array<Array<TerminalCell>> {
+        val emulator = TerminalEmulator(
+            config = terminalConfig {
+                initialRows = ROWS
+                initialCols = COLS
+                maxScrollback = 100
+            },
+        ).apply {
+            headlessMode = true
+        }
+        val payload = StringBuilder(ROWS * 8 * 56)
+        for (r in 0 until ROWS) {
+            payload.append("\u001B[").append(r + 1).append(";1H")
+            for (run in 0 until 8) {
+                val fgR = (40 + run * 28 + r * 3) % 256
+                val fgG = (220 - run * 22 + r * 5) % 256
+                val fgB = (80 + run * 19 + r * 7) % 256
+                val bgR = (10 + run * 11 + r * 2) % 64
+                val bgG = (16 + run * 7 + r * 3) % 64
+                val bgB = (24 + run * 13 + r) % 64
+                payload.append("\u001B[38;2;")
+                    .append(fgR).append(';').append(fgG).append(';').append(fgB)
+                    .append(";48;2;")
+                    .append(bgR).append(';').append(bgG).append(';').append(bgB)
+                    .append('m')
+                val baseCol = run * 20
+                for (i in 0 until 20) {
+                    payload.append(('a'.code + ((r + baseCol + i) % 26)).toChar())
+                }
+            }
+        }
+        emulator.processOutputSync(payload.toString())
+        val screenBuffer = emulator.getScreenBuffer()
+        return Array(ROWS) { r -> screenBuffer.getRow(r) }
     }
 
     private fun buildSyntaxGrid(): Array<Array<TerminalCell>> {
