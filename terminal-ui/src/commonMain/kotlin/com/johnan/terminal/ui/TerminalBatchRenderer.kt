@@ -56,21 +56,74 @@ data class RowRenderData(
 
 private val SPACES = " ".repeat(1024)
 
+private val ASCII_CHAR_STRINGS: Array<String> = Array(128) { i -> i.toChar().toString() }
+
+private class SingleEntryClusterMap(
+    private val entryKey: Int,
+    private val entryValue: String,
+) : AbstractMap<Int, String>() {
+    private var cachedEntries: Set<Map.Entry<Int, String>>? = null
+
+    override val size: Int = 1
+
+    override fun isEmpty(): Boolean = false
+
+    override fun containsKey(key: Int): Boolean = key == entryKey
+
+    override fun containsValue(value: String): Boolean = value == entryValue
+
+    override fun get(key: Int): String? = if (key == entryKey) entryValue else null
+
+    override val entries: Set<Map.Entry<Int, String>>
+        get() = cachedEntries ?: setOf(
+            object : Map.Entry<Int, String> {
+                override val key: Int = entryKey
+                override val value: String = entryValue
+
+                override fun equals(other: Any?): Boolean =
+                    other is Map.Entry<*, *> && other.key == key && other.value == value
+
+                override fun hashCode(): Int = key.hashCode() xor value.hashCode()
+
+                override fun toString(): String = "$key=$value"
+            },
+        ).also { cachedEntries = it }
+}
+
+private fun buildClusterMap(
+    singleKey: Int,
+    singleVal: String?,
+    multiMap: HashMap<Int, String>?,
+): Map<Int, String>? = when {
+    multiMap != null -> multiMap
+    singleVal != null -> SingleEntryClusterMap(singleKey, singleVal)
+    else -> null
+}
+
+private fun colorsDiffer(a: TerminalColor, b: TerminalColor): Boolean {
+    if (a === b) return false
+    if (a === TerminalColor.Default || b === TerminalColor.Default) return true
+    return a != b
+}
+
 internal fun calculateAnsiColors(
     colorScheme: TerminalColorScheme?,
     isDark: Boolean,
     dynamicPaletteOverrides: Map<Int, Int> = emptyMap(),
-): Array<Color> = Array(16) { code ->
-    val overrideRgb = dynamicPaletteOverrides[code]
-    if (overrideRgb != null) {
-        Color(0xFF000000 or overrideRgb.toLong())
-    } else {
-        TerminalColor.toComposeColor(
-            TerminalColor.Standard(code),
-            colorScheme,
-            isDark,
-            isBackground = false,
-        )
+): Array<Color> {
+    val hasOverrides = dynamicPaletteOverrides.isNotEmpty()
+    return Array(16) { code ->
+        val overrideRgb = if (hasOverrides) dynamicPaletteOverrides[code] else null
+        if (overrideRgb != null) {
+            Color(0xFF000000 or overrideRgb.toLong())
+        } else {
+            TerminalColor.toComposeColor(
+                TerminalColor.buildStandard(code),
+                colorScheme,
+                isDark,
+                isBackground = false,
+            )
+        }
     }
 }
 
@@ -92,27 +145,6 @@ private fun appendCellGlyph(
         sb.append(high.toChar()).append(low.toChar())
     }
 }
-
-private fun hasDifferentBatchAttributes(
-    first: TerminalCell,
-    next: TerminalCell,
-): Boolean =
-    next !== first &&
-        (
-            next.backgroundColor !== first.backgroundColor ||
-                next.foregroundColor !== first.foregroundColor ||
-                next.bold != first.bold ||
-                next.italic != first.italic ||
-                next.dim != first.dim ||
-                next.blink != first.blink ||
-                next.underline != first.underline ||
-                next.reverse != first.reverse ||
-                next.strikethrough != first.strikethrough ||
-                next.overline != first.overline ||
-                next.conceal != first.conceal ||
-                next.underlineStyle != first.underlineStyle ||
-                next.underlineColor !== first.underlineColor
-        )
 
 /**
  * Groups contiguous row cells with matching visual attributes into render batches.
@@ -143,36 +175,78 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
 
         if (!isBlankCell(cell)) {
             // Path A: Content Start - optimized loop for content-heavy batches
-            sb.setLength(0)
-            appendCellGlyph(sb, cell)
-            var clusterMap: HashMap<Int, String>? = null
+            var singleKey = -1
+            var singleVal: String? = null
+            var multiMap: HashMap<Int, String>? = null
             if (!cell.isWideSpacer && cell.codepoint != KITTY_PLACEHOLDER_CODEPOINT && cell.extraCluster != null) {
-                clusterMap = HashMap<Int, String>(4).apply {
-                    this[0] = cell.glyphString()
-                }
+                singleKey = 0
+                singleVal = cell.glyphString()
             }
 
+            var appendedFirst = false
             while (k < rowSize) {
                 val nextCell = row[k]
-                if (hasDifferentBatchAttributes(cell, nextCell)) {
+                if (nextCell !== cell &&
+                    (
+                        colorsDiffer(nextCell.backgroundColor, currentBg) ||
+                            colorsDiffer(nextCell.foregroundColor, currentFg) ||
+                            nextCell.bold != currentBold ||
+                            nextCell.italic != currentItalic ||
+                            nextCell.dim != currentDim ||
+                            nextCell.blink != currentBlink ||
+                            nextCell.underline != currentUnderline ||
+                            nextCell.reverse != currentReverse ||
+                            nextCell.strikethrough != currentStrikethrough ||
+                            nextCell.overline != currentOverline ||
+                            nextCell.conceal != currentConceal ||
+                            nextCell.underlineStyle != currentUnderlineStyle ||
+                            colorsDiffer(nextCell.underlineColor, currentUnderlineColor)
+                    )
+                ) {
                     break
+                }
+                if (!appendedFirst) {
+                    sb.setLength(0)
+                    appendCellGlyph(sb, cell)
+                    appendedFirst = true
                 }
                 appendCellGlyph(sb, nextCell)
                 if (!nextCell.isWideSpacer &&
                     nextCell.codepoint != KITTY_PLACEHOLDER_CODEPOINT &&
                     nextCell.extraCluster != null
                 ) {
-                    (clusterMap ?: HashMap<Int, String>(4).also { clusterMap = it })[k - startCol] =
-                        nextCell.glyphString()
+                    val glyph = nextCell.glyphString()
+                    if (multiMap != null) {
+                        multiMap[k - startCol] = glyph
+                    } else if (singleVal != null) {
+                        val map = HashMap<Int, String>(4)
+                        map[singleKey] = singleVal
+                        map[k - startCol] = glyph
+                        multiMap = map
+                        singleVal = null
+                    } else {
+                        singleKey = k - startCol
+                        singleVal = glyph
+                    }
                 }
                 k++
+            }
+
+            val batchText = if (!appendedFirst && cell.codepoint in 1..127 && !cell.isWideSpacer) {
+                ASCII_CHAR_STRINGS[cell.codepoint]
+            } else {
+                if (!appendedFirst) {
+                    sb.setLength(0)
+                    appendCellGlyph(sb, cell)
+                }
+                if (sb.length == 1 && sb[0].code < 128) ASCII_CHAR_STRINGS[sb[0].code] else sb.toString()
             }
 
             batches.add(
                 RenderBatch(
                     startCol = startCol,
                     length = k - startCol,
-                    text = sb.toString(),
+                    text = batchText,
                     fgColor = currentFg,
                     bgColor = currentBg,
                     bold = currentBold,
@@ -186,7 +260,7 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
                     italic = currentItalic,
                     dim = currentDim,
                     blink = currentBlink,
-                    clusterGlyphs = clusterMap,
+                    clusterGlyphs = buildClusterMap(singleKey, singleVal, multiMap),
                 )
             )
         } else {
@@ -195,7 +269,23 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
 
             while (k < rowSize) {
                 val nextCell = row[k]
-                if (hasDifferentBatchAttributes(cell, nextCell)) {
+                if (nextCell !== cell &&
+                    (
+                        colorsDiffer(nextCell.backgroundColor, currentBg) ||
+                            colorsDiffer(nextCell.foregroundColor, currentFg) ||
+                            nextCell.bold != currentBold ||
+                            nextCell.italic != currentItalic ||
+                            nextCell.dim != currentDim ||
+                            nextCell.blink != currentBlink ||
+                            nextCell.underline != currentUnderline ||
+                            nextCell.reverse != currentReverse ||
+                            nextCell.strikethrough != currentStrikethrough ||
+                            nextCell.overline != currentOverline ||
+                            nextCell.conceal != currentConceal ||
+                            nextCell.underlineStyle != currentUnderlineStyle ||
+                            colorsDiffer(nextCell.underlineColor, currentUnderlineColor)
+                    )
+                ) {
                     break
                 }
 
@@ -219,11 +309,29 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
                     remaining -= chunk
                 }
 
-                var clusterMap: HashMap<Int, String>? = null
+                var singleKey = -1
+                var singleVal: String? = null
+                var multiMap: HashMap<Int, String>? = null
                 // Continue building from k
                 while (k < rowSize) {
                     val nextCell = row[k]
-                    if (hasDifferentBatchAttributes(cell, nextCell)) {
+                    if (nextCell !== cell &&
+                        (
+                            colorsDiffer(nextCell.backgroundColor, currentBg) ||
+                                colorsDiffer(nextCell.foregroundColor, currentFg) ||
+                                nextCell.bold != currentBold ||
+                                nextCell.italic != currentItalic ||
+                                nextCell.dim != currentDim ||
+                                nextCell.blink != currentBlink ||
+                                nextCell.underline != currentUnderline ||
+                                nextCell.reverse != currentReverse ||
+                                nextCell.strikethrough != currentStrikethrough ||
+                                nextCell.overline != currentOverline ||
+                                nextCell.conceal != currentConceal ||
+                                nextCell.underlineStyle != currentUnderlineStyle ||
+                                colorsDiffer(nextCell.underlineColor, currentUnderlineColor)
+                        )
+                    ) {
                         break
                     }
                     appendCellGlyph(sb, nextCell)
@@ -231,8 +339,19 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
                         nextCell.codepoint != KITTY_PLACEHOLDER_CODEPOINT &&
                         nextCell.extraCluster != null
                     ) {
-                        (clusterMap ?: HashMap<Int, String>(4).also { clusterMap = it })[k - startCol] =
-                            nextCell.glyphString()
+                        val glyph = nextCell.glyphString()
+                        if (multiMap != null) {
+                            multiMap[k - startCol] = glyph
+                        } else if (singleVal != null) {
+                            val map = HashMap<Int, String>(4)
+                            map[singleKey] = singleVal
+                            map[k - startCol] = glyph
+                            multiMap = map
+                            singleVal = null
+                        } else {
+                            singleKey = k - startCol
+                            singleVal = glyph
+                        }
                     }
                     k++
                 }
@@ -255,7 +374,7 @@ fun calculateBatches(row: Array<TerminalCell>, sb: StringBuilder, batches: Array
                         italic = currentItalic,
                         dim = currentDim,
                         blink = currentBlink,
-                        clusterGlyphs = clusterMap,
+                        clusterGlyphs = buildClusterMap(singleKey, singleVal, multiMap),
                     )
                 )
             } else {
@@ -307,7 +426,11 @@ private fun resolveNonDefaultColor(
 ): Color = when (color) {
     is TerminalColor.Standard -> ansiColors[color.code]
     is TerminalColor.Palette256 -> {
-        val overrideRgb = dynamicPaletteOverrides[color.code]
+        val overrideRgb = if (dynamicPaletteOverrides.isNotEmpty()) {
+            dynamicPaletteOverrides[color.code]
+        } else {
+            null
+        }
         if (overrideRgb != null) {
             Color(0xFF000000 or overrideRgb.toLong())
         } else {
@@ -319,6 +442,12 @@ private fun resolveNonDefaultColor(
             )
         }
     }
+    is TerminalColor.Rgb -> Color(
+        (0xFF shl 24) or
+            ((color.r and 0xFF) shl 16) or
+            ((color.g and 0xFF) shl 8) or
+            (color.b and 0xFF),
+    )
     else -> TerminalColor.toComposeColor(
         color,
         colorScheme,
@@ -614,7 +743,9 @@ internal fun DrawScope.drawBatchGlyphs(
                         colorArgb = colorArgb,
                         styleFlags = styleFlags,
                     ) {
-                        val glyphText = if (hasLow) {
+                        val glyphText = if (!hasLow && c.code < 128) {
+                            ASCII_CHAR_STRINGS[c.code]
+                        } else if (hasLow) {
                             batch.text.substring(charIdx, charIdx + 2)
                         } else {
                             c.toString()

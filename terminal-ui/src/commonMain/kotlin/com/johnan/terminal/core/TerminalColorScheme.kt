@@ -218,6 +218,24 @@ private fun colorToRgbInt(color: Color): Int {
     return (r shl 16) or (g shl 8) or b
 }
 
+private val DEFAULT_FG_DARK = Color(0xFFE0E0E0)
+private val DEFAULT_FG_LIGHT = Color(0xFF000000)
+
+private val PALETTE_256_COMPOSE_COLORS: Array<Color> = Array(256) { idx ->
+    val rgb = TerminalColor.toRgbInt(TerminalColor.buildPalette256(idx), null, true, false)
+    Color(0xFF000000.toInt() or (rgb and 0xFFFFFF))
+}
+
+private val STANDARD_DARK_COLORS: Array<Color> = Array(16) { code ->
+    val rgb = TerminalColor.toRgbInt(TerminalColor.buildStandard(code), null, true, false)
+    Color(0xFF000000.toInt() or (rgb and 0xFFFFFF))
+}
+
+private val STANDARD_LIGHT_COLORS: Array<Color> = Array(16) { code ->
+    val rgb = TerminalColor.toRgbInt(TerminalColor.buildStandard(code), null, false, false)
+    Color(0xFF000000.toInt() or (rgb and 0xFFFFFF))
+}
+
 /**
  * Converts a [TerminalColor] to a Compose [Color] using the optional [TerminalColorScheme].
  */
@@ -231,17 +249,35 @@ fun TerminalColor.Companion.toComposeColor(
         if (isBackground) {
             scheme?.background ?: Color.Transparent
         } else {
-            scheme?.foreground ?: (if (isDark) Color(0xFFE0E0E0) else Color(0xFF000000))
+            scheme?.foreground ?: (if (isDark) DEFAULT_FG_DARK else DEFAULT_FG_LIGHT)
         }
     }
     is TerminalColor.Standard -> {
-        scheme?.getAnsiColor(terminalColor.code) ?: run {
+        val code = terminalColor.code
+        scheme?.getAnsiColor(code) ?: (
+            if (code in 0..15) {
+                if (isDark) STANDARD_DARK_COLORS[code] else STANDARD_LIGHT_COLORS[code]
+            } else {
+                val rgb = TerminalColor.toRgbInt(terminalColor, null, isDark, isBackground)
+                Color(0xFF000000.toInt() or (rgb and 0xFFFFFF))
+            }
+        )
+    }
+    is TerminalColor.Palette256 -> {
+        val code = terminalColor.code
+        if (code in 0..255) {
+            PALETTE_256_COMPOSE_COLORS[code]
+        } else {
             val rgb = TerminalColor.toRgbInt(terminalColor, null, isDark, isBackground)
-            Color(TerminalColor.red(rgb), TerminalColor.green(rgb), TerminalColor.blue(rgb))
+            Color(0xFF000000.toInt() or (rgb and 0xFFFFFF))
         }
     }
-    is TerminalColor.Palette256, is TerminalColor.Rgb -> {
-        val rgb = TerminalColor.toRgbInt(terminalColor, null, isDark, isBackground)
-        Color(TerminalColor.red(rgb), TerminalColor.green(rgb), TerminalColor.blue(rgb))
+    is TerminalColor.Rgb -> {
+        Color(
+            (0xFF shl 24) or
+                ((terminalColor.r and 0xFF) shl 16) or
+                ((terminalColor.g and 0xFF) shl 8) or
+                (terminalColor.b and 0xFF),
+        )
     }
 }
