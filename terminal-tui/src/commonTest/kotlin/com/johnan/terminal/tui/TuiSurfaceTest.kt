@@ -512,4 +512,146 @@ class TuiSurfaceTest {
         assertNull(surface.getExtraCluster(0, 4))
         assertEquals('╮', surface.getChar(0, 6))
     }
+
+    @Test
+    fun testBlitScreenStateNegativeClippingAndEmptyFastPath() {
+        val buffer = ScreenBuffer(initialRows = 4, initialCols = 6)
+        buffer.writeText("012345")
+        buffer.carriageReturn()
+        buffer.lineFeed()
+        buffer.writeText("ABCDEF")
+        buffer.carriageReturn()
+        buffer.lineFeed()
+        buffer.writeText("   XYZ")
+
+        val state = TerminalScreenState.from(buffer)
+        val surface = TuiSurface(rows = 2, cols = 4)
+        surface.clear(fgRgb = 0x010203, bgRgb = 0x040506)
+
+        // Negative destRow/destCol clips top row and left column cleanly
+        surface.blitScreenState(
+            state = state,
+            destRow = -1,
+            destCol = -2,
+            height = 4,
+            width = 6,
+            palette = TerminalPalette.DEFAULT,
+        )
+
+        assertEquals('C', surface.getChar(0, 0))
+        assertEquals('D', surface.getChar(0, 1))
+        assertEquals('E', surface.getChar(0, 2))
+        assertEquals('F', surface.getChar(0, 3))
+        assertEquals(' ', surface.getChar(1, 0))
+        assertEquals(TerminalPalette.DEFAULT.foreground, surface.getFgRgb(1, 0))
+        assertEquals(TerminalPalette.DEFAULT.background, surface.getBgRgb(1, 0))
+        assertEquals('X', surface.getChar(1, 1))
+        assertEquals('Y', surface.getChar(1, 2))
+        assertEquals('Z', surface.getChar(1, 3))
+
+        // Zero/negative dimensions and out-of-bounds origins are no-ops
+        val savedCursorRow = surface.cursorRow
+        val savedCursorCol = surface.cursorCol
+        surface.blitScreenState(state, destRow = 0, destCol = 0, height = 0, width = 4)
+        surface.blitScreenState(state, destRow = 0, destCol = 0, height = 2, width = 0)
+        surface.blitScreenState(state, destRow = 2, destCol = 0, height = 2, width = 4)
+        surface.blitScreenState(state, destRow = 0, destCol = 4, height = 2, width = 4)
+        surface.blitScreenState(state, destRow = -4, destCol = 0, height = 2, width = 4)
+        surface.blitScreenState(state, destRow = 0, destCol = -4, height = 2, width = 2)
+        assertEquals('C', surface.getChar(0, 0))
+        assertEquals(savedCursorRow, surface.cursorRow)
+        assertEquals(savedCursorCol, surface.cursorCol)
+    }
+
+    @Test
+    fun testBlitScreenStateRgbReverseRunsAndDynamicPaletteOverrides() {
+        val buffer = ScreenBuffer(initialRows = 1, initialCols = 8)
+        buffer.setTextAttributes(
+            foreground = TerminalColor.Rgb(0x12, 0x34, 0x56),
+            background = TerminalColor.Rgb(0x78, 0x9A, 0xBC),
+            reverse = true,
+        )
+        buffer.writeText("RR")
+        buffer.setTextAttributes(
+            foreground = TerminalColor.Rgb(0x12, 0x34, 0x56),
+            background = TerminalColor.Rgb(0x78, 0x9A, 0xBC),
+            reverse = false,
+        )
+        buffer.writeText("NN")
+        buffer.setTextAttributes(
+            foreground = TerminalColor.Standard(2),
+            background = TerminalColor.Palette256(200),
+            reverse = false,
+        )
+        buffer.writeText("SP")
+        buffer.setTextAttributes(
+            foreground = TerminalColor.Standard(2),
+            background = TerminalColor.Palette256(200),
+            reverse = true,
+        )
+        buffer.writeText("PS")
+
+        val state = TerminalScreenState.from(buffer).copy(
+            dynamicPaletteOverrides = mapOf(
+                2 to 0x224466,
+                200 to 0x664422,
+            ),
+        )
+        val surface = TuiSurface(rows = 1, cols = 8)
+        surface.blitScreenState(state, destRow = 0, destCol = 0, height = 1, width = 8)
+
+        assertEquals(0x789ABC, surface.getFgRgb(0, 0))
+        assertEquals(0x123456, surface.getBgRgb(0, 0))
+        assertEquals(0x789ABC, surface.getFgRgb(0, 1))
+        assertEquals(0x123456, surface.getBgRgb(0, 1))
+
+        assertEquals(0x123456, surface.getFgRgb(0, 2))
+        assertEquals(0x789ABC, surface.getBgRgb(0, 2))
+        assertEquals(0x123456, surface.getFgRgb(0, 3))
+        assertEquals(0x789ABC, surface.getBgRgb(0, 3))
+
+        assertEquals(0x224466, surface.getFgRgb(0, 4))
+        assertEquals(0x664422, surface.getBgRgb(0, 4))
+        assertEquals(0x664422, surface.getFgRgb(0, 6))
+        assertEquals(0x224466, surface.getBgRgb(0, 6))
+    }
+
+    @Test
+    fun testFillRectClipsCleanlyAndClearsExtraMetadata() {
+        val surface = TuiSurface(rows = 4, cols = 4)
+        surface.setCell(
+            row = 1,
+            col = 1,
+            char = 'e',
+            fgRgb = 0xFFFFFF,
+            bgRgb = 0x000000,
+            underlineRgb = 0xFF0000,
+            hyperlinkUrl = "https://example.com",
+            extraCluster = "\u0301",
+            kittyPlaceholderInfo = 42,
+        )
+        surface.fillRect(row = -1, col = -1, height = 3, width = 3, char = '.', fgRgb = 0x111111, bgRgb = 0x222222)
+        assertEquals('.', surface.getChar(1, 1))
+        assertEquals(0x111111, surface.getFgRgb(1, 1))
+        assertEquals(0x222222, surface.getBgRgb(1, 1))
+        assertEquals(-1, surface.getUnderlineRgb(1, 1))
+        assertNull(surface.getHyperlink(1, 1))
+        assertNull(surface.getExtraCluster(1, 1))
+        assertEquals(0, surface.getKittyPlaceholderInfo(1, 1))
+        assertEquals(' ', surface.getChar(2, 2))
+    }
+
+    @Test
+    fun testGetUnderlineStyleCoversAllEntriesAndInvalidOrdinal() {
+        for (entry in UnderlineStyle.entries) {
+            val style = TuiCellStyle.withUnderlineStyle(TuiCellStyle.NONE, entry)
+            assertEquals(entry, TuiCellStyle.getUnderlineStyle(style))
+        }
+        val invalidOrd = 7 shl TuiCellStyle.UNDERLINE_STYLE_SHIFT
+        assertEquals(UnderlineStyle.NONE, TuiCellStyle.getUnderlineStyle(invalidOrd))
+        assertEquals(
+            UnderlineStyle.SINGLE,
+            TuiCellStyle.getUnderlineStyle(invalidOrd or TuiCellStyle.UNDERLINE),
+        )
+    }
 }

@@ -3,6 +3,8 @@ package com.johnan.terminal.tui
 import com.johnan.terminal.core.CursorShape
 import com.johnan.terminal.core.TerminalConfig
 import com.johnan.terminal.core.TerminalEmulator
+import com.johnan.terminal.core.TerminalImage
+import com.johnan.terminal.core.TerminalImagePlacement
 import com.johnan.terminal.core.UnderlineStyle
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -270,5 +272,137 @@ class TuiAnsiRendererTest {
         assertEquals(warningEmoji, state.rows[1][3].glyphString())
         assertTrue(state.rows[1][4].isWideSpacer)
         assertEquals("!", state.rows[1][5].glyphString())
+    }
+
+    @Test
+    fun testDiffWideCharSpacerToAsciiAndBackSyncsPrevSurface() {
+        val renderer = TuiAnsiRenderer()
+        val surface = TuiSurface(rows = 1, cols = 6)
+        surface.drawText(0, 0, "AB", 0xFFFFFF, 0x000000)
+
+        val outer = TerminalEmulator(TerminalConfig(initialRows = 1, initialCols = 6))
+        outer.processOutputSync(renderer.render(surface))
+        assertEquals(
+            "AB",
+            outer.snapshotScreenState().rows[0][0].glyphString() +
+                outer.snapshotScreenState().rows[0][1].glyphString()
+        )
+
+        // Overwrite "AB" with wide char '中' (col 1 becomes spacer cp=0)
+        surface.drawText(0, 0, "中", 0xFFFFFF, 0x000000)
+        val diffToWide = renderer.render(surface)
+        assertFalse(diffToWide.contains("\u001b[2J"))
+        assertTrue(diffToWide.contains("中"))
+        outer.processOutputSync(diffToWide)
+        assertEquals("中", outer.snapshotScreenState().rows[0][0].glyphString())
+        assertTrue(outer.snapshotScreenState().rows[0][1].isWideSpacer)
+
+        // Identical frame must emit no redraw of '中'
+        val noChangeWide = renderer.render(surface)
+        assertFalse(noChangeWide.contains("中"))
+
+        // Overwrite '中' spacer pair back to "XY" (verifies prev cp=0 was synced in-place)
+        surface.drawText(0, 0, "XY", 0xFFFFFF, 0x000000)
+        val diffToAscii = renderer.render(surface)
+        assertFalse(diffToAscii.contains("\u001b[2J"))
+        assertTrue(diffToAscii.contains("XY"))
+        outer.processOutputSync(diffToAscii)
+        assertEquals("X", outer.snapshotScreenState().rows[0][0].glyphString())
+        assertEquals("Y", outer.snapshotScreenState().rows[0][1].glyphString())
+        assertFalse(outer.snapshotScreenState().rows[0][1].isWideSpacer)
+
+        // Verify unchanged diff after reverting from spacer emits nothing for col 1
+        val noChangeAscii = renderer.render(surface)
+        assertFalse(noChangeAscii.contains("Y"))
+    }
+
+    @Test
+    fun testVirtualPlacementAddUpdateAndWildcardDeletePackedKeys() {
+        val renderer = TuiAnsiRenderer()
+        val surface = TuiSurface(rows = 2, cols = 6)
+        val image = TerminalImage(
+            id = 55,
+            widthPx = 1,
+            heightPx = 1,
+            rgbaBytes = byteArrayOf(255.toByte(), 0, 0, 255.toByte()),
+            version = 1L,
+        )
+        surface.setKittyImage(image)
+        surface.addKittyVirtualPlacement(
+            TerminalImagePlacement(
+                imageId = 55,
+                placementId = 0,
+                anchorLine = 0,
+                col = 0,
+                cols = 2,
+                rows = 1,
+                isVirtual = true,
+            ),
+        )
+        surface.addKittyVirtualPlacement(
+            TerminalImagePlacement(
+                imageId = 55,
+                placementId = 7,
+                anchorLine = 0,
+                col = 0,
+                cols = 3,
+                rows = 2,
+                isVirtual = true,
+            ),
+        )
+
+        val frame1 = renderer.render(surface)
+        assertTrue(frame1.contains("\u001b_Ga=p,U=1,q=2,i=55,c=2,r=1\u001b\\"))
+        assertTrue(frame1.contains("\u001b_Ga=p,U=1,q=2,i=55,p=7,c=3,r=2\u001b\\"))
+
+        // Update placement 7 size without touching wildcard placement 0
+        surface.addKittyVirtualPlacement(
+            TerminalImagePlacement(
+                imageId = 55,
+                placementId = 7,
+                anchorLine = 0,
+                col = 0,
+                cols = 4,
+                rows = 2,
+                isVirtual = true,
+            ),
+        )
+        val frame2 = renderer.render(surface)
+        assertFalse(frame2.contains("\u001b_Ga=p,U=1,q=2,i=55,c=2,r=1\u001b\\"))
+        assertTrue(frame2.contains("\u001b_Ga=p,U=1,q=2,i=55,p=7,c=4,r=2\u001b\\"))
+
+        // Removing wildcard placement 0 deletes all placements for image 55 in transmittedVirtualPlacements
+        surface.clearKittyGraphics()
+        surface.setKittyImage(image)
+        val frame3 = renderer.render(surface)
+        assertTrue(frame3.contains("\u001b_Ga=d,d=i,q=2,i=55\u001b\\"))
+        assertFalse(frame3.contains("\u001b_Ga=d,d=i,q=2,i=55,p=7\u001b\\"))
+        assertFalse(frame3.contains("\u001b_Ga=d,d=I,q=2,i=55\u001b\\"))
+
+        // Re-adding placement 7 must re-transmit it since wildcard delete cleared it from state
+        surface.addKittyVirtualPlacement(
+            TerminalImagePlacement(
+                imageId = 55,
+                placementId = 7,
+                anchorLine = 0,
+                col = 0,
+                cols = 4,
+                rows = 2,
+                isVirtual = true,
+            ),
+        )
+        val frame4 = renderer.render(surface)
+        assertTrue(frame4.contains("\u001b_Ga=p,U=1,q=2,i=55,p=7,c=4,r=2\u001b\\"))
+    }
+
+    @Test
+    fun testCursorPositionExceedingByteCacheFallback() {
+        val renderer = TuiAnsiRenderer()
+        val surface = TuiSurface(rows = 1, cols = 2)
+        surface.cursorRow = 300
+        surface.cursorCol = 260
+
+        val output = renderer.render(surface)
+        assertTrue(output.contains("\u001b[301;261H"))
     }
 }
