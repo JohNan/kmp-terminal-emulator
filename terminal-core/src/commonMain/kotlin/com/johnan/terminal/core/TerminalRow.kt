@@ -766,52 +766,86 @@ internal class TerminalRow(
     ) {
         require(sourceRow !== this) { "copyRangeFrom does not support aliasing sourceRow === this" }
         if (sourceEnd <= sourceStart) return
-        sourceRow.codepoints.copyInto(codepoints, destOffset, sourceStart, sourceEnd)
-        sourceRow.fgRaw.copyInto(fgRaw, destOffset, sourceStart, sourceEnd)
-        sourceRow.bgRaw.copyInto(bgRaw, destOffset, sourceStart, sourceEnd)
-        sourceRow.attrs.copyInto(attrs, destOffset, sourceStart, sourceEnd)
-
-        val delta = destOffset - sourceStart
-        val count = sourceEnd - sourceStart
-        clearSideTableRange(underlineColors, destOffset, destOffset + count)
-        clearSideTableRange(kittyPlaceholderInfos, destOffset, destOffset + count)
-        clearSideTableRange(hyperlinks, destOffset, destOffset + count)
-        clearSideTableRange(extraClusters, destOffset, destOffset + count)
-
-        sourceRow.underlineColors?.let { src ->
-            for ((k, v) in src) {
-                if (k in sourceStart until sourceEnd) {
-                    val dst = underlineColors ?: HashMap<Int, Int>(src.size).also { underlineColors = it }
-                    dst[k + delta] = v
-                }
-            }
-        }
-        sourceRow.kittyPlaceholderInfos?.let { src ->
-            for ((k, v) in src) {
-                if (k in sourceStart until sourceEnd) {
-                    val dst = kittyPlaceholderInfos ?: HashMap<Int, Int>(src.size).also { kittyPlaceholderInfos = it }
-                    dst[k + delta] = v
-                }
-            }
-        }
-        sourceRow.hyperlinks?.let { src ->
-            for ((k, v) in src) {
-                if (k in sourceStart until sourceEnd) {
-                    val dst = hyperlinks ?: HashMap<Int, String>(src.size).also { hyperlinks = it }
-                    dst[k + delta] = v
-                }
-            }
-        }
-        sourceRow.extraClusters?.let { src ->
-            for ((k, v) in src) {
-                if (k in sourceStart until sourceEnd) {
-                    val dst = extraClusters ?: HashMap<Int, String>(src.size).also { extraClusters = it }
-                    dst[k + delta] = v
-                }
-            }
-        }
-        pruneEmptySideTables()
+        copyRangeUnchecked(sourceRow, sourceStart, destOffset, sourceEnd - sourceStart)
         recalculateNonDefaultCells()
+    }
+
+    /**
+     * Copies a contiguous slice `[srcStart, srcStart + length)` from [src] into this row at [dstStart]
+     * without bounds checks, version bumps, or [nonDefaultCells] updates. Caller must finalize with
+     * [recalculateNonDefaultCells] and [incrementVersion].
+     */
+    internal fun copyRangeUnchecked(
+        src: TerminalRow,
+        srcStart: Int,
+        dstStart: Int,
+        length: Int,
+    ) {
+        if (length <= 0) return
+        val srcEnd = srcStart + length
+        val dstEnd = dstStart + length
+        src.codepoints.copyInto(codepoints, dstStart, srcStart, srcEnd)
+        src.fgRaw.copyInto(fgRaw, dstStart, srcStart, srcEnd)
+        src.bgRaw.copyInto(bgRaw, dstStart, srcStart, srcEnd)
+        src.attrs.copyInto(attrs, dstStart, srcStart, srcEnd)
+
+        val srcUc = src.underlineColors
+        val dstUc = underlineColors
+        if (srcUc != null || dstUc != null) {
+            underlineColors = copySideTableRange(srcUc, dstUc, srcStart, srcEnd, dstStart, dstEnd)
+        }
+        val srcKitty = src.kittyPlaceholderInfos
+        val dstKitty = kittyPlaceholderInfos
+        if (srcKitty != null || dstKitty != null) {
+            kittyPlaceholderInfos = copySideTableRange(srcKitty, dstKitty, srcStart, srcEnd, dstStart, dstEnd)
+        }
+        val srcHl = src.hyperlinks
+        val dstHl = hyperlinks
+        if (srcHl != null || dstHl != null) {
+            hyperlinks = copySideTableRange(srcHl, dstHl, srcStart, srcEnd, dstStart, dstEnd)
+        }
+        val srcExtra = src.extraClusters
+        val dstExtra = extraClusters
+        if (srcExtra != null || dstExtra != null) {
+            extraClusters = copySideTableRange(srcExtra, dstExtra, srcStart, srcEnd, dstStart, dstEnd)
+        }
+    }
+
+    /**
+     * Copies a single cell from [src] at [srcCol] into this row at [dstCol] without bounds checks,
+     * version bumps, or [nonDefaultCells] updates. Caller must finalize with
+     * [recalculateNonDefaultCells] and [incrementVersion].
+     */
+    internal fun copyCellUnchecked(
+        src: TerminalRow,
+        srcCol: Int,
+        dstCol: Int,
+    ) {
+        codepoints[dstCol] = src.codepoints[srcCol]
+        fgRaw[dstCol] = src.fgRaw[srcCol]
+        bgRaw[dstCol] = src.bgRaw[srcCol]
+        attrs[dstCol] = src.attrs[srcCol]
+
+        val srcUc = src.underlineColors
+        val dstUc = underlineColors
+        if (srcUc != null || dstUc != null) {
+            underlineColors = copySideTableCell(srcUc, dstUc, srcCol, dstCol)
+        }
+        val srcKitty = src.kittyPlaceholderInfos
+        val dstKitty = kittyPlaceholderInfos
+        if (srcKitty != null || dstKitty != null) {
+            kittyPlaceholderInfos = copySideTableCell(srcKitty, dstKitty, srcCol, dstCol)
+        }
+        val srcHl = src.hyperlinks
+        val dstHl = hyperlinks
+        if (srcHl != null || dstHl != null) {
+            hyperlinks = copySideTableCell(srcHl, dstHl, srcCol, dstCol)
+        }
+        val srcExtra = src.extraClusters
+        val dstExtra = extraClusters
+        if (srcExtra != null || dstExtra != null) {
+            extraClusters = copySideTableCell(srcExtra, dstExtra, srcCol, dstCol)
+        }
     }
 
     /**
@@ -867,10 +901,40 @@ internal class TerminalRow(
      * Recalculates occupied non-default cell count following bulk operations.
      */
     fun recalculateNonDefaultCells() {
+        val cpArr = codepoints
+        val fgArr = fgRaw
+        val bgArr = bgRaw
+        val attrArr = attrs
+        val spaceCode = ' '.code
+        val defaultColor = TerminalColor.RAW_COLOR_DEFAULT
         var count = 0
-        for (i in 0 until cols) {
-            if (!isCellDefault(i)) {
-                count++
+        val ucMap = underlineColors
+        val kittyMap = kittyPlaceholderInfos
+        val hlMap = hyperlinks
+        val extraMap = extraClusters
+        if (ucMap == null && kittyMap == null && hlMap == null && extraMap == null) {
+            for (i in 0 until cols) {
+                if (cpArr[i] != spaceCode ||
+                    fgArr[i] != defaultColor ||
+                    bgArr[i] != defaultColor ||
+                    attrArr[i] != 0
+                ) {
+                    count++
+                }
+            }
+        } else {
+            for (i in 0 until cols) {
+                if (cpArr[i] != spaceCode ||
+                    fgArr[i] != defaultColor ||
+                    bgArr[i] != defaultColor ||
+                    attrArr[i] != 0 ||
+                    ucMap?.containsKey(i) == true ||
+                    kittyMap?.containsKey(i) == true ||
+                    hlMap?.containsKey(i) == true ||
+                    extraMap?.containsKey(i) == true
+                ) {
+                    count++
+                }
             }
         }
         nonDefaultCells = count
@@ -1001,6 +1065,67 @@ internal class TerminalRow(
                 iter.remove()
             }
         }
+    }
+
+    private fun <V> copySideTableRange(
+        srcMap: MutableMap<Int, V>?,
+        dstMap: MutableMap<Int, V>?,
+        srcStart: Int,
+        srcEnd: Int,
+        dstStart: Int,
+        dstEnd: Int,
+    ): MutableMap<Int, V>? {
+        if (srcMap == null) {
+            if (dstMap != null) {
+                clearSideTableRange(dstMap, dstStart, dstEnd)
+                if (dstMap.isEmpty()) return null
+            }
+            return dstMap
+        }
+        var target = dstMap
+        if (target != null) {
+            clearSideTableRange(target, dstStart, dstEnd)
+        }
+        val count = srcEnd - srcStart
+        val delta = dstStart - srcStart
+        if (count < srcMap.size) {
+            for (k in srcStart until srcEnd) {
+                val v = srcMap[k] ?: continue
+                if (target == null) {
+                    target = HashMap(minOf(srcMap.size, count))
+                }
+                target[k + delta] = v
+            }
+        } else {
+            for ((k, v) in srcMap) {
+                if (k in srcStart until srcEnd) {
+                    if (target == null) {
+                        target = HashMap(minOf(srcMap.size, count))
+                    }
+                    target[k + delta] = v
+                }
+            }
+        }
+        return if (target == null || target.isEmpty()) null else target
+    }
+
+    private fun <V> copySideTableCell(
+        srcMap: MutableMap<Int, V>?,
+        dstMap: MutableMap<Int, V>?,
+        srcCol: Int,
+        dstCol: Int,
+    ): MutableMap<Int, V>? {
+        val value = srcMap?.get(srcCol)
+        if (value == null) {
+            if (dstMap != null) {
+                dstMap.remove(dstCol)
+                if (dstMap.isEmpty()) return null
+            }
+            return dstMap
+        }
+        val target = dstMap ?: HashMap(4)
+        target[dstCol] = value
+        return target
     }
 
     private fun pruneEmptySideTables() {

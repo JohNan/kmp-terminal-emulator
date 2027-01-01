@@ -145,7 +145,7 @@ object TerminalSelectionLogic {
     fun exitCopyMode(): SelectionState = SelectionState.None
 
     fun selectAll(buffer: ScreenBuffer): SelectionState {
-        val totalRows = buffer.getScrollback().size + buffer.rows
+        val totalRows = buffer.scrollbackSize + buffer.rows
         val totalCols = buffer.cols
         val selection =
             TerminalSelection(

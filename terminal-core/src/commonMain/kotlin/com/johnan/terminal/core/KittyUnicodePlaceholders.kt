@@ -323,6 +323,7 @@ object KittyUnicodePlaceholders {
      * @return 0 until DIACRITICS.size if found, or -1 if not a recognized Kitty diacritic mark.
      */
     fun diacriticToIndex(codepoint: Int): Int {
+        if (codepoint < 0x0305 || codepoint > 0x1D244) return -1
         var low = 0
         var high = DIACRITICS.size - 1
         while (low <= high) {

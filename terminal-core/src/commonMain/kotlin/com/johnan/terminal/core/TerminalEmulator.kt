@@ -205,9 +205,11 @@ class TerminalEmulator(
     var dynamicCursorRgb: Int? = null
         internal set
     private val dynamicPaletteOverrides = IntArray(256) { -1 }
+    private var dynamicPaletteOverrideCount: Int = 0
+    private val packedAnsiRgbScratch = IntArray(16)
 
     fun getDynamicPaletteColor(index: Int): Int? =
-        if (index in 0..255 && dynamicPaletteOverrides[index] != -1) {
+        if (dynamicPaletteOverrideCount != 0 && index in 0..255 && dynamicPaletteOverrides[index] != -1) {
             dynamicPaletteOverrides[index]
         } else {
             null
@@ -215,15 +217,24 @@ class TerminalEmulator(
 
     internal fun setDynamicPaletteColor(index: Int, rgb: Int) {
         if (index in 0..255) {
+            if (dynamicPaletteOverrides[index] == -1) {
+                dynamicPaletteOverrideCount++
+            }
             dynamicPaletteOverrides[index] = rgb and 0xFFFFFF
         }
     }
 
     internal fun resetDynamicPaletteColor(index: Int? = null) {
         if (index == null) {
-            dynamicPaletteOverrides.fill(-1)
+            if (dynamicPaletteOverrideCount != 0) {
+                dynamicPaletteOverrides.fill(-1)
+                dynamicPaletteOverrideCount = 0
+            }
         } else if (index in 0..255) {
-            dynamicPaletteOverrides[index] = -1
+            if (dynamicPaletteOverrides[index] != -1) {
+                dynamicPaletteOverrides[index] = -1
+                dynamicPaletteOverrideCount--
+            }
         }
     }
 
@@ -231,7 +242,10 @@ class TerminalEmulator(
         dynamicForegroundRgb = null
         dynamicBackgroundRgb = null
         dynamicCursorRgb = null
-        dynamicPaletteOverrides.fill(-1)
+        if (dynamicPaletteOverrideCount != 0) {
+            dynamicPaletteOverrides.fill(-1)
+            dynamicPaletteOverrideCount = 0
+        }
     }
 
     fun getEffectiveForegroundRgb(palette: TerminalPalette = TerminalPalette.DEFAULT): Int =
@@ -532,6 +546,7 @@ class TerminalEmulator(
         clone.dynamicBackgroundRgb = dynamicBackgroundRgb
         clone.dynamicCursorRgb = dynamicCursorRgb
         dynamicPaletteOverrides.copyInto(clone.dynamicPaletteOverrides)
+        clone.dynamicPaletteOverrideCount = dynamicPaletteOverrideCount
         clone.synchronizedOutputEnabled = synchronizedOutputEnabled
         if (synchronizedOutputEnabled) {
             clone._screenState.value = _screenState.value
@@ -690,17 +705,17 @@ class TerminalEmulator(
     }
 
     private fun buildDynamicPaletteOverridesSnapshot(): Map<Int, Int> {
-        var map: LinkedHashMap<Int, Int>? = null
+        if (dynamicPaletteOverrideCount == 0) return emptyMap()
+        val map = LinkedHashMap<Int, Int>(dynamicPaletteOverrideCount)
+        var remaining = dynamicPaletteOverrideCount
         for (i in dynamicPaletteOverrides.indices) {
             val rgb = dynamicPaletteOverrides[i]
             if (rgb != -1) {
-                if (map == null) {
-                    map = LinkedHashMap()
-                }
                 map[i] = rgb
+                if (--remaining == 0) break
             }
         }
-        return map ?: emptyMap()
+        return map
     }
 
     /**
@@ -850,11 +865,148 @@ class TerminalEmulator(
         isDark: Boolean = true,
     ): Int {
         val maxCells = outBuffer.size / PACKED_CELL_INTS
-        return packGridCells(maxCells, palette, isDark) { outOffset, codepoint, fgRgb, bgRgb, attrs ->
-            outBuffer[outOffset] = codepoint
-            outBuffer[outOffset + 1] = fgRgb
-            outBuffer[outOffset + 2] = bgRgb
-            outBuffer[outOffset + 3] = attrs
+        if (maxCells <= 0) return 0
+        val totalRows = screenBuffer.rows
+        val totalCols = screenBuffer.cols
+        val defaultFgRgb = dynamicForegroundRgb ?: palette.foreground
+        val defaultBgRgb = dynamicBackgroundRgb ?: palette.background
+        val hasDynOverrides = dynamicPaletteOverrideCount > 0
+        val ansiRgb = fillEffectiveAnsiRgb(palette, hasDynOverrides)
+        val paletteFg = palette.foreground
+        val dynOverrides = dynamicPaletteOverrides
+
+        var cellsWritten = 0
+        var outOffset = 0
+        for (r in 0 until totalRows) {
+            val remaining = maxCells - cellsWritten
+            val rowLimit = if (totalCols < remaining) totalCols else remaining
+            packResolvedRowToBuffer(
+                termRow = screenBuffer.getTerminalRow(r),
+                outBuffer = outBuffer,
+                startOffset = outOffset,
+                rowLimit = rowLimit,
+                defaultFgRgb = defaultFgRgb,
+                defaultBgRgb = defaultBgRgb,
+                paletteFg = paletteFg,
+                ansiRgb = ansiRgb,
+                dynOverrides = dynOverrides,
+                hasDynOverrides = hasDynOverrides,
+            )
+            outOffset += rowLimit * PACKED_CELL_INTS
+            cellsWritten += rowLimit
+            if (cellsWritten >= maxCells) return cellsWritten
+        }
+        return cellsWritten
+    }
+
+    private fun packResolvedRowToBuffer(
+        termRow: TerminalRow,
+        outBuffer: IntArray,
+        startOffset: Int,
+        rowLimit: Int,
+        defaultFgRgb: Int,
+        defaultBgRgb: Int,
+        paletteFg: Int,
+        ansiRgb: IntArray,
+        dynOverrides: IntArray,
+        hasDynOverrides: Boolean,
+    ) {
+        val inBoundsLimit = if (termRow.cols < rowLimit) termRow.cols else rowLimit
+        val wrappedBit = if (termRow.isWrapped) ATTR_ROW_WRAPPED else 0
+        val extraClusters = termRow.extraClusters
+        val codepoints = termRow.codepoints
+        val fgRawArr = termRow.fgRaw
+        val bgRawArr = termRow.bgRaw
+        val rowAttrs = termRow.attrs
+
+        var lastRawFg = TerminalColor.RAW_COLOR_DEFAULT
+        var lastRawBg = TerminalColor.RAW_COLOR_DEFAULT
+        var lastRevBit = 0
+        var lastFgRgb = defaultFgRgb
+        var lastBgRgb = defaultBgRgb
+        var outOffset = startOffset
+
+        if (extraClusters == null) {
+            for (c in 0 until inBoundsLimit) {
+                val rawFg = fgRawArr[c]
+                val rawBg = bgRawArr[c]
+                val cellAttrs = rowAttrs[c]
+                val revBit = cellAttrs and ATTR_REVERSE
+                if (rawFg != lastRawFg || rawBg != lastRawBg || revBit != lastRevBit) {
+                    val isReverse = revBit != 0
+                    val effFg = if (isReverse) rawBg else rawFg
+                    val effBg = if (isReverse) rawFg else rawBg
+                    lastFgRgb = resolvePackedRawColorRgb(
+                        rawColor = effFg,
+                        defaultRgb = if (isReverse) defaultBgRgb else defaultFgRgb,
+                        paletteFg = paletteFg,
+                        ansiRgb = ansiRgb,
+                        dynOverrides = dynOverrides,
+                        hasDynOverrides = hasDynOverrides,
+                    )
+                    lastBgRgb = resolvePackedRawColorRgb(
+                        rawColor = effBg,
+                        defaultRgb = if (isReverse) defaultFgRgb else defaultBgRgb,
+                        paletteFg = paletteFg,
+                        ansiRgb = ansiRgb,
+                        dynOverrides = dynOverrides,
+                        hasDynOverrides = hasDynOverrides,
+                    )
+                    lastRawFg = rawFg
+                    lastRawBg = rawBg
+                    lastRevBit = revBit
+                }
+                outBuffer[outOffset] = codepoints[c]
+                outBuffer[outOffset + 1] = lastFgRgb
+                outBuffer[outOffset + 2] = lastBgRgb
+                outBuffer[outOffset + 3] = cellAttrs or wrappedBit
+                outOffset += PACKED_CELL_INTS
+            }
+        } else {
+            for (c in 0 until inBoundsLimit) {
+                val rawFg = fgRawArr[c]
+                val rawBg = bgRawArr[c]
+                val cellAttrs = rowAttrs[c]
+                val revBit = cellAttrs and ATTR_REVERSE
+                if (rawFg != lastRawFg || rawBg != lastRawBg || revBit != lastRevBit) {
+                    val isReverse = revBit != 0
+                    val effFg = if (isReverse) rawBg else rawFg
+                    val effBg = if (isReverse) rawFg else rawBg
+                    lastFgRgb = resolvePackedRawColorRgb(
+                        rawColor = effFg,
+                        defaultRgb = if (isReverse) defaultBgRgb else defaultFgRgb,
+                        paletteFg = paletteFg,
+                        ansiRgb = ansiRgb,
+                        dynOverrides = dynOverrides,
+                        hasDynOverrides = hasDynOverrides,
+                    )
+                    lastBgRgb = resolvePackedRawColorRgb(
+                        rawColor = effBg,
+                        defaultRgb = if (isReverse) defaultFgRgb else defaultBgRgb,
+                        paletteFg = paletteFg,
+                        ansiRgb = ansiRgb,
+                        dynOverrides = dynOverrides,
+                        hasDynOverrides = hasDynOverrides,
+                    )
+                    lastRawFg = rawFg
+                    lastRawBg = rawBg
+                    lastRevBit = revBit
+                }
+                val clusterBit = if (extraClusters.containsKey(c)) ATTR_HAS_EXTRA_CLUSTER else 0
+                outBuffer[outOffset] = codepoints[c]
+                outBuffer[outOffset + 1] = lastFgRgb
+                outBuffer[outOffset + 2] = lastBgRgb
+                outBuffer[outOffset + 3] = cellAttrs or wrappedBit or clusterBit
+                outOffset += PACKED_CELL_INTS
+            }
+        }
+
+        for (c in inBoundsLimit until rowLimit) {
+            outBuffer[outOffset] = ' '.code
+            outBuffer[outOffset + 1] = defaultFgRgb
+            outBuffer[outOffset + 2] = defaultBgRgb
+            outBuffer[outOffset + 3] = wrappedBit
+            outOffset += PACKED_CELL_INTS
         }
     }
 
@@ -863,11 +1015,10 @@ class TerminalEmulator(
         palette: TerminalPalette,
         isDark: Boolean,
         writeCell: (outOffset: Int, codepoint: Int, fgRgb: Int, bgRgb: Int, attrs: Int) -> Unit,
-    ): Int = packViewportCells(
+    ): Int = packViewportResolvedCells(
         maxCells = maxCells,
         scrollbackOffset = 0,
         palette = palette,
-        isDark = isDark,
         writeCell = writeCell,
     )
 
@@ -877,6 +1028,16 @@ class TerminalEmulator(
         palette: TerminalPalette?,
         isDark: Boolean,
         writeCell: (outOffset: Int, codepoint: Int, fgRgb: Int, bgRgb: Int, attrs: Int) -> Unit,
+    ): Int = if (palette == null) {
+        packViewportRawCells(maxCells, scrollbackOffset, writeCell)
+    } else {
+        packViewportResolvedCells(maxCells, scrollbackOffset, palette, writeCell)
+    }
+
+    internal inline fun packViewportRawCells(
+        maxCells: Int,
+        scrollbackOffset: Int,
+        writeCell: (outOffset: Int, codepoint: Int, fgRgb: Int, bgRgb: Int, attrs: Int) -> Unit,
     ): Int {
         if (maxCells <= 0) return 0
         val totalRows = screenBuffer.rows
@@ -884,6 +1045,7 @@ class TerminalEmulator(
         val sbSize = if (screenBuffer.isUsingAlternateScreen()) 0 else screenBuffer.scrollbackSize
         val clampedOffset = scrollbackOffset.coerceIn(0, sbSize)
         val startLine = sbSize - clampedOffset
+        val defaultColor = TerminalColor.RAW_COLOR_DEFAULT
 
         var cellsWritten = 0
         var outOffset = 0
@@ -894,55 +1056,185 @@ class TerminalEmulator(
             } else {
                 screenBuffer.getTerminalRow(lineIdx - sbSize)
             }
+            val remaining = maxCells - cellsWritten
+            val rowLimit = if (totalCols < remaining) totalCols else remaining
+            val inBoundsLimit = if (termRow.cols < rowLimit) termRow.cols else rowLimit
             val wrappedBit = if (termRow.isWrapped) ATTR_ROW_WRAPPED else 0
             val extraClusters = termRow.extraClusters
-            val rowCols = termRow.cols
             val codepoints = termRow.codepoints
             val fgRawArr = termRow.fgRaw
             val bgRawArr = termRow.bgRaw
             val rowAttrs = termRow.attrs
-            for (c in 0 until totalCols) {
-                if (cellsWritten >= maxCells) return cellsWritten
-                val inBounds = c < rowCols
-                val codepoint = if (inBounds) codepoints[c] else ' '.code
-                val rawFg = if (inBounds) fgRawArr[c] else TerminalColor.RAW_COLOR_DEFAULT
-                val rawBg = if (inBounds) bgRawArr[c] else TerminalColor.RAW_COLOR_DEFAULT
-                val cellAttrs = if (inBounds) rowAttrs[c] else 0
-                val clusterBit =
-                    if (inBounds && extraClusters != null && extraClusters.containsKey(c)) {
-                        ATTR_HAS_EXTRA_CLUSTER
-                    } else {
-                        0
-                    }
-                val isReverse = (cellAttrs and ATTR_REVERSE) != 0
-                val fgRgb = if (palette == null) {
-                    rawFg
-                } else {
-                    val effFg = if (isReverse) rawBg else rawFg
-                    resolveDynamicRawColorRgb(
-                        rawColor = effFg,
-                        palette = palette,
-                        isDark = isDark,
-                        isBackground = isReverse,
+
+            if (extraClusters != null) {
+                for (c in 0 until inBoundsLimit) {
+                    val clusterBit = if (extraClusters.containsKey(c)) ATTR_HAS_EXTRA_CLUSTER else 0
+                    writeCell(
+                        outOffset,
+                        codepoints[c],
+                        fgRawArr[c],
+                        bgRawArr[c],
+                        rowAttrs[c] or wrappedBit or clusterBit,
                     )
+                    outOffset += PACKED_CELL_INTS
                 }
-                val bgRgb = if (palette == null) {
-                    rawBg
-                } else {
-                    val effBg = if (isReverse) rawFg else rawBg
-                    resolveDynamicRawColorRgb(
-                        rawColor = effBg,
-                        palette = palette,
-                        isDark = isDark,
-                        isBackground = !isReverse,
+            } else {
+                for (c in 0 until inBoundsLimit) {
+                    writeCell(
+                        outOffset,
+                        codepoints[c],
+                        fgRawArr[c],
+                        bgRawArr[c],
+                        rowAttrs[c] or wrappedBit,
                     )
+                    outOffset += PACKED_CELL_INTS
                 }
-                writeCell(outOffset, codepoint, fgRgb, bgRgb, cellAttrs or wrappedBit or clusterBit)
-                outOffset += PACKED_CELL_INTS
-                cellsWritten++
             }
+            for (c in inBoundsLimit until rowLimit) {
+                writeCell(outOffset, ' '.code, defaultColor, defaultColor, wrappedBit)
+                outOffset += PACKED_CELL_INTS
+            }
+            cellsWritten += rowLimit
+            if (cellsWritten >= maxCells) return cellsWritten
         }
         return cellsWritten
+    }
+
+    internal inline fun packViewportResolvedCells(
+        maxCells: Int,
+        scrollbackOffset: Int,
+        palette: TerminalPalette,
+        writeCell: (outOffset: Int, codepoint: Int, fgRgb: Int, bgRgb: Int, attrs: Int) -> Unit,
+    ): Int {
+        if (maxCells <= 0) return 0
+        val totalRows = screenBuffer.rows
+        val totalCols = screenBuffer.cols
+        val sbSize = if (screenBuffer.isUsingAlternateScreen()) 0 else screenBuffer.scrollbackSize
+        val clampedOffset = scrollbackOffset.coerceIn(0, sbSize)
+        val startLine = sbSize - clampedOffset
+
+        val defaultFgRgb = dynamicForegroundRgb ?: palette.foreground
+        val defaultBgRgb = dynamicBackgroundRgb ?: palette.background
+        val hasDynOverrides = dynamicPaletteOverrideCount > 0
+        val ansiRgb = fillEffectiveAnsiRgb(palette, hasDynOverrides)
+        val paletteFg = palette.foreground
+        val dynOverrides = dynamicPaletteOverrides
+
+        var lastRawFg = TerminalColor.RAW_COLOR_DEFAULT
+        var lastRawBg = TerminalColor.RAW_COLOR_DEFAULT
+        var lastRevBit = 0
+        var lastFgRgb = defaultFgRgb
+        var lastBgRgb = defaultBgRgb
+
+        var cellsWritten = 0
+        var outOffset = 0
+        for (r in 0 until totalRows) {
+            val lineIdx = startLine + r
+            val termRow = if (lineIdx < sbSize) {
+                screenBuffer.getScrollbackTerminalRow(lineIdx)
+            } else {
+                screenBuffer.getTerminalRow(lineIdx - sbSize)
+            }
+            val remaining = maxCells - cellsWritten
+            val rowLimit = if (totalCols < remaining) totalCols else remaining
+            val inBoundsLimit = if (termRow.cols < rowLimit) termRow.cols else rowLimit
+            val wrappedBit = if (termRow.isWrapped) ATTR_ROW_WRAPPED else 0
+            val extraClusters = termRow.extraClusters
+            val codepoints = termRow.codepoints
+            val fgRawArr = termRow.fgRaw
+            val bgRawArr = termRow.bgRaw
+            val rowAttrs = termRow.attrs
+
+            for (c in 0 until inBoundsLimit) {
+                val rawFg = fgRawArr[c]
+                val rawBg = bgRawArr[c]
+                val cellAttrs = rowAttrs[c]
+                val revBit = cellAttrs and ATTR_REVERSE
+                if (rawFg != lastRawFg || rawBg != lastRawBg || revBit != lastRevBit) {
+                    val isReverse = revBit != 0
+                    val effFg = if (isReverse) rawBg else rawFg
+                    val effBg = if (isReverse) rawFg else rawBg
+                    lastFgRgb = resolvePackedRawColorRgb(
+                        rawColor = effFg,
+                        defaultRgb = if (isReverse) defaultBgRgb else defaultFgRgb,
+                        paletteFg = paletteFg,
+                        ansiRgb = ansiRgb,
+                        dynOverrides = dynOverrides,
+                        hasDynOverrides = hasDynOverrides,
+                    )
+                    lastBgRgb = resolvePackedRawColorRgb(
+                        rawColor = effBg,
+                        defaultRgb = if (isReverse) defaultFgRgb else defaultBgRgb,
+                        paletteFg = paletteFg,
+                        ansiRgb = ansiRgb,
+                        dynOverrides = dynOverrides,
+                        hasDynOverrides = hasDynOverrides,
+                    )
+                    lastRawFg = rawFg
+                    lastRawBg = rawBg
+                    lastRevBit = revBit
+                }
+                val clusterBit = if (extraClusters != null && extraClusters.containsKey(c)) {
+                    ATTR_HAS_EXTRA_CLUSTER
+                } else {
+                    0
+                }
+                writeCell(
+                    outOffset,
+                    codepoints[c],
+                    lastFgRgb,
+                    lastBgRgb,
+                    cellAttrs or wrappedBit or clusterBit,
+                )
+                outOffset += PACKED_CELL_INTS
+            }
+            for (c in inBoundsLimit until rowLimit) {
+                writeCell(outOffset, ' '.code, defaultFgRgb, defaultBgRgb, wrappedBit)
+                outOffset += PACKED_CELL_INTS
+            }
+            cellsWritten += rowLimit
+            if (cellsWritten >= maxCells) return cellsWritten
+        }
+        return cellsWritten
+    }
+
+    internal fun fillEffectiveAnsiRgb(
+        palette: TerminalPalette,
+        hasDynOverrides: Boolean,
+    ): IntArray {
+        val dst = packedAnsiRgbScratch
+        val dyn = dynamicPaletteOverrides
+        for (code in 0 until 16) {
+            val ov = if (hasDynOverrides) dyn[code] else -1
+            dst[code] = if (ov != -1) ov else palette.getAnsiRgb(code)
+        }
+        return dst
+    }
+
+    internal fun resolvePackedRawColorRgb(
+        rawColor: Int,
+        defaultRgb: Int,
+        paletteFg: Int,
+        ansiRgb: IntArray,
+        dynOverrides: IntArray,
+        hasDynOverrides: Boolean,
+    ): Int = when {
+        rawColor == TerminalColor.RAW_COLOR_DEFAULT -> defaultRgb
+        (rawColor ushr 24) == 0x01 -> {
+            val code = rawColor and 0xFF
+            if (code < 16) {
+                ansiRgb[code]
+            } else {
+                val ov = if (hasDynOverrides) dynOverrides[code] else -1
+                if (ov != -1) ov else paletteFg
+            }
+        }
+        (rawColor ushr 24) == 0x02 -> {
+            val code = rawColor and 0xFF
+            val ov = if (hasDynOverrides) dynOverrides[code] else -1
+            if (ov != -1) ov else TerminalColor.get256Rgb(code)
+        }
+        else -> rawColor and 0x00FF_FFFF
     }
 
     internal fun resolveDynamicRawColorRgb(
@@ -957,7 +1249,7 @@ class TerminalEmulator(
         }
         (rawColor ushr 24) == 0x01 -> {
             val code = rawColor and 0xFF
-            getDynamicPaletteColor(code) ?: palette.getAnsiRgb(code) ?: TerminalColor.getStandardRgb(code, isDark)
+            getDynamicPaletteColor(code) ?: palette.getAnsiRgb(code)
         }
         (rawColor ushr 24) == 0x02 -> {
             val code = rawColor and 0xFF
