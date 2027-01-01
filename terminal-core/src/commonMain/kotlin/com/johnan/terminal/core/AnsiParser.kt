@@ -1839,14 +1839,148 @@ class AnsiParser(
                     sendError("ENOMEM:Animation frame exceeds maxImageMemoryBytes", targetImage.id)
                     return
                 }
-                val canvas = when {
-                    baseFrameNum in 1..targetImage.totalFrameCount -> {
+                val frameIsTransient = ((parseKittyUnsigned(fullHeader["N"]) ?: 0L) and 1L) != 0L
+                val isEditingExisting = editFrameNum in 1..targetImage.totalFrameCount
+                var resultingFrameNum = 0
+                val stored = if (isEditingExisting) {
+                    val existingFrameIdx = editFrameNum - 1
+                    val existingBytes = targetImage.getFrameRgbaBytes(existingFrameIdx)
+                    val existingTracker = targetImage.getFrameDirtyTracker(existingFrameIdx)
+                    val needsCopyFromOtherBase =
+                        baseFrameNum in 1..targetImage.totalFrameCount && baseFrameNum != editFrameNum
+                    if (!existingTracker.isShared) {
+                        var pixelsMutated = false
+                        if (needsCopyFromOtherBase) {
+                            pixelsMutated = true
+                            val baseBytes = targetImage.getFrameRgbaBytes(baseFrameNum - 1)
+                            existingTracker.mutatePixels(0, 0, rootW, rootH) {
+                                baseBytes.copyInto(existingBytes)
+                                if (decodedFrame != null) {
+                                    compositeRgbaFrame(
+                                        dst = existingBytes,
+                                        dstW = rootW,
+                                        dstH = rootH,
+                                        src = decodedFrame.rgbaBytes,
+                                        srcW = decodedFrame.widthPx,
+                                        srcH = decodedFrame.heightPx,
+                                        offsetX = dstX,
+                                        offsetY = dstY,
+                                        replace = composeMode == 1,
+                                    )
+                                }
+                            }
+                        } else if (decodedFrame != null) {
+                            val startX = dstX.coerceAtLeast(0)
+                            val startY = dstY.coerceAtLeast(0)
+                            val endX = minOf(rootW, dstX + decodedFrame.widthPx)
+                            val endY = minOf(rootH, dstY + decodedFrame.heightPx)
+                            val dirtyW = (endX - startX).coerceAtLeast(0)
+                            val dirtyH = (endY - startY).coerceAtLeast(0)
+                            if (dirtyW > 0 && dirtyH > 0) {
+                                pixelsMutated = true
+                                existingTracker.mutatePixels(startX, startY, dirtyW, dirtyH) {
+                                    compositeRgbaFrame(
+                                        dst = existingBytes,
+                                        dstW = rootW,
+                                        dstH = rootH,
+                                        src = decodedFrame.rgbaBytes,
+                                        srcW = decodedFrame.widthPx,
+                                        srcH = decodedFrame.heightPx,
+                                        offsetX = dstX,
+                                        offsetY = dstY,
+                                        replace = composeMode == 1,
+                                    )
+                                }
+                            }
+                        }
+                        screenBuffer.updateImageAnimation(targetImage.id) { current ->
+                            val nextVersion = screenBuffer.nextVersion()
+                            val mergedTransient = current.isTransient || frameIsTransient
+                            if (editFrameNum == 1) {
+                                resultingFrameNum = 1
+                                current.copyWithInPlaceEdit(
+                                    rgbaBytes = existingBytes,
+                                    rootDirtyTracker = existingTracker,
+                                    rootGapMs = gapMs ?: current.rootGapMs,
+                                    version = nextVersion,
+                                    isTransient = mergedTransient,
+                                    clearEncodedPng = pixelsMutated,
+                                )
+                            } else {
+                                resultingFrameNum = editFrameNum
+                                val updatedFrames = current.frames.toMutableList()
+                                val prevFrame = updatedFrames[editFrameNum - 2]
+                                updatedFrames[editFrameNum - 2] = TerminalImageFrame(
+                                    frameNumber = editFrameNum,
+                                    widthPx = rootW,
+                                    heightPx = rootH,
+                                    rgbaBytes = existingBytes,
+                                    gapMs = gapMs ?: prevFrame.gapMs,
+                                    dirtyTracker = existingTracker,
+                                )
+                                current.copyWithInPlaceEdit(
+                                    frames = updatedFrames,
+                                    version = nextVersion,
+                                    isTransient = mergedTransient,
+                                )
+                            }
+                        }
+                    } else {
+                        val baseBytes = if (needsCopyFromOtherBase) {
+                            targetImage.getFrameRgbaBytes(baseFrameNum - 1)
+                        } else {
+                            existingBytes
+                        }
+                        val canvas = baseBytes.copyOf()
+                        if (decodedFrame != null) {
+                            compositeRgbaFrame(
+                                dst = canvas,
+                                dstW = rootW,
+                                dstH = rootH,
+                                src = decodedFrame.rgbaBytes,
+                                srcW = decodedFrame.widthPx,
+                                srcH = decodedFrame.heightPx,
+                                offsetX = dstX,
+                                offsetY = dstY,
+                                replace = composeMode == 1,
+                            )
+                        }
+                        screenBuffer.updateImageAnimation(targetImage.id) { current ->
+                            val nextVersion = screenBuffer.nextVersion()
+                            val mergedTransient = current.isTransient || frameIsTransient
+                            if (editFrameNum == 1) {
+                                resultingFrameNum = 1
+                                current.copyWithInPlaceEdit(
+                                    rgbaBytes = canvas,
+                                    rootDirtyTracker = TerminalImageDirtyTracker(),
+                                    rootGapMs = gapMs ?: current.rootGapMs,
+                                    version = nextVersion,
+                                    isTransient = mergedTransient,
+                                    clearEncodedPng = true,
+                                )
+                            } else {
+                                resultingFrameNum = editFrameNum
+                                val updatedFrames = current.frames.toMutableList()
+                                val prevFrame = updatedFrames[editFrameNum - 2]
+                                updatedFrames[editFrameNum - 2] = TerminalImageFrame(
+                                    frameNumber = editFrameNum,
+                                    widthPx = rootW,
+                                    heightPx = rootH,
+                                    rgbaBytes = canvas,
+                                    gapMs = gapMs ?: prevFrame.gapMs,
+                                )
+                                current.copyWithInPlaceEdit(
+                                    frames = updatedFrames,
+                                    version = nextVersion,
+                                    isTransient = mergedTransient,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    val canvas = if (baseFrameNum in 1..targetImage.totalFrameCount) {
                         targetImage.getFrameRgbaBytes(baseFrameNum - 1).copyOf()
-                    }
-                    editFrameNum in 1..targetImage.totalFrameCount -> {
-                        targetImage.getFrameRgbaBytes(editFrameNum - 1).copyOf()
-                    }
-                    else -> {
+                    } else {
                         ByteArray(canvasSize.toInt()).also { buf ->
                             if (bgFillRgba != null && bgFillRgba != 0L) {
                                 val r = ((bgFillRgba ushr 24) and 0xFF).toByte()
@@ -1863,73 +1997,39 @@ class AnsiParser(
                             }
                         }
                     }
-                }
-
-                if (decodedFrame != null) {
-                    compositeRgbaFrame(
-                        dst = canvas,
-                        dstW = rootW,
-                        dstH = rootH,
-                        src = decodedFrame.rgbaBytes,
-                        srcW = decodedFrame.widthPx,
-                        srcH = decodedFrame.heightPx,
-                        offsetX = dstX,
-                        offsetY = dstY,
-                        replace = composeMode == 1,
-                    )
-                }
-
-                val frameIsTransient = ((parseKittyUnsigned(fullHeader["N"]) ?: 0L) and 1L) != 0L
-                var resultingFrameNum = 0
-                val stored = screenBuffer.updateImageAnimation(targetImage.id) { current ->
-                    val nextVersion = screenBuffer.nextVersion()
-                    val mergedTransient = current.isTransient || frameIsTransient
-                    when {
-                        editFrameNum == 1 -> {
-                            resultingFrameNum = 1
-                            current.copyWithAnimation(
-                                rgbaBytes = canvas,
-                                rootGapMs = gapMs ?: current.rootGapMs,
-                                version = nextVersion,
-                                isTransient = mergedTransient,
-                            )
-                        }
-                        editFrameNum in 2..current.totalFrameCount -> {
-                            resultingFrameNum = editFrameNum
-                            val updatedFrames = current.frames.toMutableList()
-                            val prevFrame = updatedFrames[editFrameNum - 2]
-                            updatedFrames[editFrameNum - 2] = TerminalImageFrame(
-                                frameNumber = editFrameNum,
+                    if (decodedFrame != null) {
+                        compositeRgbaFrame(
+                            dst = canvas,
+                            dstW = rootW,
+                            dstH = rootH,
+                            src = decodedFrame.rgbaBytes,
+                            srcW = decodedFrame.widthPx,
+                            srcH = decodedFrame.heightPx,
+                            offsetX = dstX,
+                            offsetY = dstY,
+                            replace = composeMode == 1,
+                        )
+                    }
+                    screenBuffer.updateImageAnimation(targetImage.id) { current ->
+                        val nextVersion = screenBuffer.nextVersion()
+                        val mergedTransient = current.isTransient || frameIsTransient
+                        val updatedFrames = current.frames.toMutableList()
+                        val newFrameNum = current.totalFrameCount + 1
+                        resultingFrameNum = newFrameNum
+                        updatedFrames.add(
+                            TerminalImageFrame(
+                                frameNumber = newFrameNum,
                                 widthPx = rootW,
                                 heightPx = rootH,
                                 rgbaBytes = canvas,
-                                gapMs = gapMs ?: prevFrame.gapMs,
-                            )
-                            current.copyWithAnimation(
-                                frames = updatedFrames,
-                                version = nextVersion,
-                                isTransient = mergedTransient,
-                            )
-                        }
-                        else -> {
-                            val updatedFrames = current.frames.toMutableList()
-                            val newFrameNum = current.totalFrameCount + 1
-                            resultingFrameNum = newFrameNum
-                            updatedFrames.add(
-                                TerminalImageFrame(
-                                    frameNumber = newFrameNum,
-                                    widthPx = rootW,
-                                    heightPx = rootH,
-                                    rgbaBytes = canvas,
-                                    gapMs = gapMs ?: 40,
-                                ),
-                            )
-                            current.copyWithAnimation(
-                                frames = updatedFrames,
-                                version = nextVersion,
-                                isTransient = mergedTransient,
-                            )
-                        }
+                                gapMs = gapMs ?: 40,
+                            ),
+                        )
+                        current.copyWithInPlaceEdit(
+                            frames = updatedFrames,
+                            version = nextVersion,
+                            isTransient = mergedTransient,
+                        )
                     }
                 }
                 if (!stored) {
@@ -1973,44 +2073,128 @@ class AnsiParser(
 
                 if (copyW > 0 && copyH > 0) {
                     val srcBytes = targetImage.getFrameRgbaBytes(srcFrameNum - 1)
+                    val dstFrameIdx = dstFrameNum - 1
+                    val existingDstBytes = targetImage.getFrameRgbaBytes(dstFrameIdx)
+                    val existingDstTracker = targetImage.getFrameDirtyTracker(dstFrameIdx)
                     val rowBytes = copyW * 4
-                    val rectBuf = ByteArray(rowBytes * copyH)
-                    for (row in 0 until copyH) {
-                        val srcRowStart = ((srcY + row) * rootW + srcX) * 4
-                        srcBytes.copyInto(
-                            destination = rectBuf,
-                            destinationOffset = row * rowBytes,
-                            startIndex = srcRowStart,
-                            endIndex = srcRowStart + rowBytes,
-                        )
+                    val rectBuf = if (srcFrameNum == dstFrameNum) {
+                        ByteArray(rowBytes * copyH).also { buf ->
+                            for (row in 0 until copyH) {
+                                val srcRowStart = ((srcY + row) * rootW + srcX) * 4
+                                srcBytes.copyInto(
+                                    destination = buf,
+                                    destinationOffset = row * rowBytes,
+                                    startIndex = srcRowStart,
+                                    endIndex = srcRowStart + rowBytes,
+                                )
+                            }
+                        }
+                    } else {
+                        null
                     }
-                    val dstCanvas = targetImage.getFrameRgbaBytes(dstFrameNum - 1).copyOf()
-                    compositeRgbaFrame(
-                        dst = dstCanvas,
-                        dstW = rootW,
-                        dstH = rootH,
-                        src = rectBuf,
-                        srcW = copyW,
-                        srcH = copyH,
-                        offsetX = dstX,
-                        offsetY = dstY,
-                        replace = replace,
-                    )
-                    val stored = screenBuffer.updateImageAnimation(targetImage.id) { current ->
-                        val nextVersion = screenBuffer.nextVersion()
-                        if (dstFrameNum == 1) {
-                            current.copyWithAnimation(rgbaBytes = dstCanvas, version = nextVersion)
-                        } else {
-                            val updatedFrames = current.frames.toMutableList()
-                            val prevFrame = updatedFrames[dstFrameNum - 2]
-                            updatedFrames[dstFrameNum - 2] = TerminalImageFrame(
-                                frameNumber = dstFrameNum,
-                                widthPx = rootW,
-                                heightPx = rootH,
-                                rgbaBytes = dstCanvas,
-                                gapMs = prevFrame.gapMs,
+                    val stored = if (!existingDstTracker.isShared) {
+                        existingDstTracker.mutatePixels(dstX, dstY, copyW, copyH) {
+                            if (rectBuf != null) {
+                                compositeRgbaFrame(
+                                    dst = existingDstBytes,
+                                    dstW = rootW,
+                                    dstH = rootH,
+                                    src = rectBuf,
+                                    srcW = copyW,
+                                    srcH = copyH,
+                                    offsetX = dstX,
+                                    offsetY = dstY,
+                                    replace = replace,
+                                )
+                            } else {
+                                compositeRgbaSubRect(
+                                    dst = existingDstBytes,
+                                    dstW = rootW,
+                                    src = srcBytes,
+                                    srcW = rootW,
+                                    srcX = srcX,
+                                    srcY = srcY,
+                                    dstX = dstX,
+                                    dstY = dstY,
+                                    copyW = copyW,
+                                    copyH = copyH,
+                                    replace = replace,
+                                )
+                            }
+                        }
+                        screenBuffer.updateImageAnimation(targetImage.id) { current ->
+                            val nextVersion = screenBuffer.nextVersion()
+                            if (dstFrameNum == 1) {
+                                current.copyWithInPlaceEdit(
+                                    rgbaBytes = existingDstBytes,
+                                    rootDirtyTracker = existingDstTracker,
+                                    version = nextVersion,
+                                    clearEncodedPng = true,
+                                )
+                            } else {
+                                val updatedFrames = current.frames.toMutableList()
+                                val prevFrame = updatedFrames[dstFrameNum - 2]
+                                updatedFrames[dstFrameNum - 2] = TerminalImageFrame(
+                                    frameNumber = dstFrameNum,
+                                    widthPx = rootW,
+                                    heightPx = rootH,
+                                    rgbaBytes = existingDstBytes,
+                                    gapMs = prevFrame.gapMs,
+                                    dirtyTracker = existingDstTracker,
+                                )
+                                current.copyWithInPlaceEdit(frames = updatedFrames, version = nextVersion)
+                            }
+                        }
+                    } else {
+                        val dstCanvas = existingDstBytes.copyOf()
+                        if (rectBuf != null) {
+                            compositeRgbaFrame(
+                                dst = dstCanvas,
+                                dstW = rootW,
+                                dstH = rootH,
+                                src = rectBuf,
+                                srcW = copyW,
+                                srcH = copyH,
+                                offsetX = dstX,
+                                offsetY = dstY,
+                                replace = replace,
                             )
-                            current.copyWithAnimation(frames = updatedFrames, version = nextVersion)
+                        } else {
+                            compositeRgbaSubRect(
+                                dst = dstCanvas,
+                                dstW = rootW,
+                                src = srcBytes,
+                                srcW = rootW,
+                                srcX = srcX,
+                                srcY = srcY,
+                                dstX = dstX,
+                                dstY = dstY,
+                                copyW = copyW,
+                                copyH = copyH,
+                                replace = replace,
+                            )
+                        }
+                        screenBuffer.updateImageAnimation(targetImage.id) { current ->
+                            val nextVersion = screenBuffer.nextVersion()
+                            if (dstFrameNum == 1) {
+                                current.copyWithInPlaceEdit(
+                                    rgbaBytes = dstCanvas,
+                                    rootDirtyTracker = TerminalImageDirtyTracker(),
+                                    version = nextVersion,
+                                    clearEncodedPng = true,
+                                )
+                            } else {
+                                val updatedFrames = current.frames.toMutableList()
+                                val prevFrame = updatedFrames[dstFrameNum - 2]
+                                updatedFrames[dstFrameNum - 2] = TerminalImageFrame(
+                                    frameNumber = dstFrameNum,
+                                    widthPx = rootW,
+                                    heightPx = rootH,
+                                    rgbaBytes = dstCanvas,
+                                    gapMs = prevFrame.gapMs,
+                                )
+                                current.copyWithInPlaceEdit(frames = updatedFrames, version = nextVersion)
+                            }
                         }
                     }
                     if (!stored) {
@@ -2343,47 +2527,85 @@ class AnsiParser(
         val endX = minOf(dstW, offsetX + srcW)
         val endY = minOf(dstH, offsetY + srcH)
         if (startX >= endX || startY >= endY) return
+        val copyW = endX - startX
+        val copyH = endY - startY
+        compositeRgbaSubRect(
+            dst = dst,
+            dstW = dstW,
+            src = src,
+            srcW = srcW,
+            srcX = startX - offsetX,
+            srcY = startY - offsetY,
+            dstX = startX,
+            dstY = startY,
+            copyW = copyW,
+            copyH = copyH,
+            replace = replace,
+        )
+    }
 
-        for (y in startY until endY) {
-            val sy = y - offsetY
-            for (x in startX until endX) {
-                val sx = x - offsetX
-                val sOff = (sy * srcW + sx) * 4
-                val dOff = (y * dstW + x) * 4
-                if (replace) {
+    private fun compositeRgbaSubRect(
+        dst: ByteArray,
+        dstW: Int,
+        src: ByteArray,
+        srcW: Int,
+        srcX: Int,
+        srcY: Int,
+        dstX: Int,
+        dstY: Int,
+        copyW: Int,
+        copyH: Int,
+        replace: Boolean,
+    ) {
+        if (copyW <= 0 || copyH <= 0) return
+        if (replace) {
+            val rowBytes = copyW * 4
+            for (row in 0 until copyH) {
+                val sRowStart = ((srcY + row) * srcW + srcX) * 4
+                val dRowStart = ((dstY + row) * dstW + dstX) * 4
+                src.copyInto(
+                    destination = dst,
+                    destinationOffset = dRowStart,
+                    startIndex = sRowStart,
+                    endIndex = sRowStart + rowBytes,
+                )
+            }
+            return
+        }
+
+        for (row in 0 until copyH) {
+            val sRowBase = ((srcY + row) * srcW + srcX) * 4
+            val dRowBase = ((dstY + row) * dstW + dstX) * 4
+            for (col in 0 until copyW) {
+                val sOff = sRowBase + col * 4
+                val dOff = dRowBase + col * 4
+                val sa = src[sOff + 3].toInt() and 0xFF
+                if (sa == 0) continue
+                if (sa == 255) {
                     dst[dOff] = src[sOff]
                     dst[dOff + 1] = src[sOff + 1]
                     dst[dOff + 2] = src[sOff + 2]
-                    dst[dOff + 3] = src[sOff + 3]
+                    dst[dOff + 3] = 0xFF.toByte()
                 } else {
-                    val sa = src[sOff + 3].toInt() and 0xFF
-                    if (sa == 0) continue
-                    if (sa == 255) {
-                        dst[dOff] = src[sOff]
-                        dst[dOff + 1] = src[sOff + 1]
-                        dst[dOff + 2] = src[sOff + 2]
-                        dst[dOff + 3] = 0xFF.toByte()
+                    val sr = src[sOff].toInt() and 0xFF
+                    val sg = src[sOff + 1].toInt() and 0xFF
+                    val sb = src[sOff + 2].toInt() and 0xFF
+                    val dr = dst[dOff].toInt() and 0xFF
+                    val dg = dst[dOff + 1].toInt() and 0xFF
+                    val db = dst[dOff + 2].toInt() and 0xFF
+                    val da = dst[dOff + 3].toInt() and 0xFF
+                    val invA = 255 - sa
+                    val outA = sa + (da * invA + 127) / 255
+                    if (outA == 0) {
+                        dst[dOff] = 0
+                        dst[dOff + 1] = 0
+                        dst[dOff + 2] = 0
+                        dst[dOff + 3] = 0
                     } else {
-                        val sr = src[sOff].toInt() and 0xFF
-                        val sg = src[sOff + 1].toInt() and 0xFF
-                        val sb = src[sOff + 2].toInt() and 0xFF
-                        val dr = dst[dOff].toInt() and 0xFF
-                        val dg = dst[dOff + 1].toInt() and 0xFF
-                        val db = dst[dOff + 2].toInt() and 0xFF
-                        val da = dst[dOff + 3].toInt() and 0xFF
-                        val invA = 255 - sa
-                        val outA = sa + (da * invA + 127) / 255
-                        if (outA == 0) {
-                            dst[dOff] = 0
-                            dst[dOff + 1] = 0
-                            dst[dOff + 2] = 0
-                            dst[dOff + 3] = 0
-                        } else {
-                            dst[dOff] = ((sr * sa + dr * da * invA / 255) / outA).coerceIn(0, 255).toByte()
-                            dst[dOff + 1] = ((sg * sa + dg * da * invA / 255) / outA).coerceIn(0, 255).toByte()
-                            dst[dOff + 2] = ((sb * sa + db * da * invA / 255) / outA).coerceIn(0, 255).toByte()
-                            dst[dOff + 3] = outA.coerceIn(0, 255).toByte()
-                        }
+                        dst[dOff] = ((sr * sa + dr * da * invA / 255) / outA).coerceIn(0, 255).toByte()
+                        dst[dOff + 1] = ((sg * sa + dg * da * invA / 255) / outA).coerceIn(0, 255).toByte()
+                        dst[dOff + 2] = ((sb * sa + db * da * invA / 255) / outA).coerceIn(0, 255).toByte()
+                        dst[dOff + 3] = outA.coerceIn(0, 255).toByte()
                     }
                 }
             }

@@ -5,6 +5,40 @@ plugins {
     signing
 }
 
+abstract class GenerateTerminalVersionTask : DefaultTask() {
+    @get:Input
+    abstract val libraryVersion: Property<String>
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        val escaped = libraryVersion.get().replace("\\", "\\\\").replace("\"", "\\\"")
+        val targetFile = outputDir.file("com/johnan/terminal/core/TerminalCoreBuildConfig.kt").get().asFile
+        targetFile.parentFile.mkdirs()
+        targetFile.writeText(
+            """
+            package com.johnan.terminal.core
+
+            internal object TerminalCoreBuildConfig {
+                const val VERSION: String = "$escaped"
+            }
+
+            """.trimIndent(),
+        )
+    }
+}
+
+val terminalCoreVersion = providers.gradleProperty("version")
+    .map { it.takeIf { v -> v.isNotBlank() && v != "unspecified" } ?: "1.3.2-dev" }
+    .orElse("1.3.2-dev")
+
+val generateTerminalVersion = tasks.register<GenerateTerminalVersionTask>("generateTerminalVersion") {
+    libraryVersion.set(terminalCoreVersion)
+    outputDir.set(layout.buildDirectory.dir("generated/source/terminalVersion/commonMain"))
+}
+
 group = "io.github.johnan"
 version = providers.gradleProperty("version").orNull.takeIf { !it.isNullOrBlank() && it != "unspecified" } ?: "0.1.0"
 
@@ -53,9 +87,12 @@ kotlin {
     }
 
     sourceSets {
-        commonMain.dependencies {
-            implementation(libs.kotlinx.coroutines.core)
-            implementation(libs.kotlinx.datetime)
+        commonMain {
+            kotlin.srcDir(generateTerminalVersion.map { it.outputDir })
+            dependencies {
+                implementation(libs.kotlinx.coroutines.core)
+                implementation(libs.kotlinx.datetime)
+            }
         }
 
         commonTest.dependencies {

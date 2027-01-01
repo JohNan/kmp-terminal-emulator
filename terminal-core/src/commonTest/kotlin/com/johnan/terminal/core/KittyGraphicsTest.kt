@@ -6,6 +6,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class KittyGraphicsTest {
@@ -1481,5 +1482,124 @@ class KittyGraphicsTest {
         assertTrue(restored.promptMarks.isNotEmpty())
         assertEquals(1, restored.imagePlacements.count { it.imageId == 800 })
         assertTrue(restored.imagePlacements.none { it.imageId == 900 })
+    }
+
+    @Test
+    fun `testInPlaceFrameEditDirtyBoundsAndMetadataIsolation`() {
+        val emulator = TerminalEmulator(config = TerminalConfig(initialRows = 10, initialCols = 20))
+        val rootRgba = ByteArray(4 * 4 * 4) { 0xFF.toByte() }
+        // Transmit 4x4 RGBA image (with encoded PNG bytes check via raw or mock)
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=4,v=4,i=501;${base64Encode(rootRgba)}\u001B\\")
+        val initial = emulator.snapshotScreenState().images[501]!!
+        val initialBuf = initial.rgbaBytes
+        val tracker = initial.getFrameDirtyTracker(0)
+        val initialPv = tracker.pixelVersion
+        val rect = IntArray(4)
+
+        // First partial edit: 1x1 red pixel at (1, 2)
+        val red = byteArrayOf(-1, 0, 0, -1)
+        emulator.processOutputSync("\u001B_Ga=f,f=32,s=1,v=1,i=501,r=1,x=1,y=2,X=1,q=2;${base64Encode(red)}\u001B\\")
+        val afterEdit1 = emulator.snapshotScreenState().images[501]!!
+        assertSame(initialBuf, afterEdit1.rgbaBytes)
+        assertNull(afterEdit1.encodedPngBytes)
+        val pv1 = tracker.pixelVersion
+        assertEquals(initialPv + 1L, pv1)
+        assertEquals(1, tracker.computeDirtyBoundsInto(initialPv, pv1, rect))
+        assertEquals(listOf(1, 2, 1, 1), rect.toList())
+
+        // Second partial edit: 1x1 green pixel at (3, 1) -> union should be (1, 1, 3, 2)
+        val green = byteArrayOf(0, -1, 0, -1)
+        emulator.processOutputSync("\u001B_Ga=f,f=32,s=1,v=1,i=501,r=1,x=3,y=1,X=1,q=2;${base64Encode(green)}\u001B\\")
+        val pv2 = tracker.pixelVersion
+        assertEquals(initialPv + 2L, pv2)
+        assertEquals(1, tracker.computeDirtyBoundsInto(initialPv, pv2, rect))
+        assertEquals(listOf(1, 1, 3, 2), rect.toList())
+
+        // Metadata-only a=a update bumps image.version WITHOUT bumping pixelVersion
+        val versionBeforeMeta = emulator.snapshotScreenState().images[501]!!.version
+        emulator.processOutputSync("\u001B_Ga=a,i=501,s=3,v=2,r=1,z=100,q=2\u001B\\")
+        val afterMeta = emulator.snapshotScreenState().images[501]!!
+        assertTrue(afterMeta.version > versionBeforeMeta)
+        assertEquals(pv2, tracker.pixelVersion)
+        assertEquals(0, tracker.computeDirtyBoundsInto(pv2, tracker.pixelVersion, rect))
+
+        // Ring overflow (> 16 edits) returns -1 (full upload fallback)
+        repeat(TerminalImageDirtyTracker.RING_CAPACITY + 2) {
+            emulator.processOutputSync(
+                "\u001B_Ga=f,f=32,s=1,v=1,i=501,r=1,x=0,y=0,X=1,q=2;${base64Encode(red)}\u001B\\"
+            )
+        }
+        assertEquals(-1, tracker.computeDirtyBoundsInto(initialPv, tracker.pixelVersion, rect))
+    }
+
+    @Test
+    fun `testActionCopyInPlaceSelfOverlapAndCrossFrame`() {
+        val emulator = TerminalEmulator(config = TerminalConfig(initialRows = 10, initialCols = 20))
+        // 4x2 RGBA image with unique red channel per pixel = (y * 4 + x + 1) * 10
+        val rootRgba = ByteArray(4 * 2 * 4)
+        for (i in 0 until 8) {
+            rootRgba[i * 4] = ((i + 1) * 10).toByte()
+            rootRgba[i * 4 + 3] = 0xFF.toByte()
+        }
+        emulator.processOutputSync("\u001B_Ga=t,f=32,s=4,v=2,i=502;${base64Encode(rootRgba)}\u001B\\")
+        val img = emulator.snapshotScreenState().images[502]!!
+        val origBuf = img.rgbaBytes
+        val tracker = img.getFrameDirtyTracker(0)
+        val pv0 = tracker.pixelVersion
+
+        // Overlapping self-copy: copy (0,0)-(2,1) -> (1,0) with C=1 (replace)
+        emulator.processOutputSync("\u001B_Ga=c,i=502,r=1,c=1,X=0,Y=0,x=1,y=0,w=2,h=1,C=1,q=2\u001B\\")
+        val afterSelf = emulator.snapshotScreenState().images[502]!!
+        assertSame(origBuf, afterSelf.rgbaBytes)
+        val rect = IntArray(4)
+        assertEquals(1, tracker.computeDirtyBoundsInto(pv0, tracker.pixelVersion, rect))
+        assertEquals(listOf(1, 0, 2, 1), rect.toList())
+        // Pixel (0,0)=10, (1,0)=10, (2,0)=20, (3,0)=40
+        assertEquals(10, afterSelf.rgbaBytes[0].toInt() and 0xFF)
+        assertEquals(10, afterSelf.rgbaBytes[4].toInt() and 0xFF)
+        assertEquals(20, afterSelf.rgbaBytes[8].toInt() and 0xFF)
+        assertEquals(40, afterSelf.rgbaBytes[12].toInt() and 0xFF)
+
+        // Append frame 2 and cross-frame copy from frame 2 -> frame 1 at (0,1)
+        val patch = byteArrayOf(99, 88, 77, -1)
+        emulator.processOutputSync("\u001B_Ga=f,f=32,s=1,v=1,i=502,c=1,x=0,y=0,X=1,q=2;${base64Encode(patch)}\u001B\\")
+        val pvBeforeCross = tracker.pixelVersion
+        emulator.processOutputSync("\u001B_Ga=c,i=502,r=2,c=1,X=0,Y=0,x=0,y=1,w=1,h=1,C=1,q=2\u001B\\")
+        val afterCross = emulator.snapshotScreenState().images[502]!!
+        assertSame(origBuf, afterCross.rgbaBytes)
+        assertEquals(1, tracker.computeDirtyBoundsInto(pvBeforeCross, tracker.pixelVersion, rect))
+        assertEquals(listOf(0, 1, 1, 1), rect.toList())
+        val p01 = 4 * 4
+        assertEquals(99, afterCross.rgbaBytes[p01].toInt() and 0xFF)
+    }
+
+    @Test
+    fun `testCopyOnWriteIsolationAfterEmulatorCopy`() {
+        val original = TerminalEmulator(config = TerminalConfig(initialRows = 10, initialCols = 20))
+        val blue = byteArrayOf(0, 0, -1, -1, 0, 0, -1, -1)
+        original.processOutputSync("\u001B_Ga=t,f=32,s=2,v=1,i=503;${base64Encode(blue)}\u001B\\")
+        val clone = original.copy()
+
+        val cloneBufBefore = clone.snapshotScreenState().images[503]!!.rgbaBytes
+        val origBufBefore = original.snapshotScreenState().images[503]!!.rgbaBytes
+        assertSame(origBufBefore, cloneBufBefore)
+
+        // Edit original via a=f -> must trigger COW so clone stays pure blue
+        val red = byteArrayOf(-1, 0, 0, -1)
+        original.processOutputSync("\u001B_Ga=f,f=32,s=1,v=1,i=503,r=1,x=0,y=0,X=1,q=2;${base64Encode(red)}\u001B\\")
+        val origAfter = original.snapshotScreenState().images[503]!!
+        val cloneAfter = clone.snapshotScreenState().images[503]!!
+        assertFalse(origAfter.rgbaBytes === cloneAfter.rgbaBytes)
+        assertEquals(255, origAfter.rgbaBytes[0].toInt() and 0xFF)
+        assertEquals(0, origAfter.rgbaBytes[2].toInt() and 0xFF)
+        assertEquals(0, cloneAfter.rgbaBytes[0].toInt() and 0xFF)
+        assertEquals(255, cloneAfter.rgbaBytes[2].toInt() and 0xFF)
+
+        // Edit clone via a=c -> must also trigger COW and not affect original
+        clone.processOutputSync(
+            "\u001B_Ga=f,f=32,s=1,v=1,i=503,r=1,x=1,y=0,X=1,q=2;${base64Encode(byteArrayOf(0, -1, 0, -1))}\u001B\\"
+        )
+        assertEquals(0, original.snapshotScreenState().images[503]!!.rgbaBytes[5].toInt() and 0xFF)
+        assertEquals(255, clone.snapshotScreenState().images[503]!!.rgbaBytes[5].toInt() and 0xFF)
     }
 }

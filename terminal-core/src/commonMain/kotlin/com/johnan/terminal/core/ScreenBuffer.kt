@@ -153,6 +153,9 @@ class ScreenBuffer(
         clone.currentPackedAttrs = currentPackedAttrs
         clone.savedCursorRow = savedCursorRow
         clone.savedCursorCol = savedCursorCol
+        for (img in images.values) {
+            img.markPixelBuffersShared()
+        }
         clone.images.putAll(images)
         clone.totalImageBytes = totalImageBytes
         clone.nextInternalImageId = nextInternalImageId
